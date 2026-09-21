@@ -1,0 +1,7710 @@
+(() => {
+  'use strict';
+
+  const VERSION = '4.8.1';
+  const DEFAULT_POSITION_DEFS = [
+    { key:'CA_TOP', name:'CA(TOP)' },
+    { key:'AN_TOP', name:'AN(TOP)' },
+    { key:'CA_BOT', name:'CA(BOT)' },
+    { key:'AN_BOT', name:'AN(BOT)' }
+  ];
+  const PAGE_KEY = 'visionqc-v43-active-page';
+  const DB_NAME = 'visionqc-analysis-input-db-v1';
+  const DB_VERSION = 1;
+  const STORE_NAME = 'handles';
+  const NG_ROOT_KEY = 'ng-root';
+  const RESULT_PREFIX = 'result:';
+  const THRESHOLD_KEY = 'visionqc-v439-tool-thresholds';
+  const SIM_CONFIG_KEY = 'visionqc-v4425-simulation-config';
+  const SIM_DEFAULT_KEY = 'visionqc-v4425-simulation-defaults';
+  const SIM_LEGACY_CONFIG_KEY = 'visionqc-v4424-simulation-config';
+  const SIM_LEGACY_DEFAULT_KEY = 'visionqc-v4424-simulation-defaults';
+  const THEME_KEY = 'visionqc-v472-theme';
+  const POSITION_CONFIG_KEY = 'visionqc-v4421-position-config';
+  const NAMING_PROFILE_KEY = 'visionqc-v450-naming-profile';
+  const NAMING_PROFILE_FILE_FORMAT = 'visionqc-naming-profile';
+  const NAMING_PROFILE_FILE_SCHEMA_VERSION = 1;
+  const NG_POSITION_PREFIX = 'ng-position:';
+  const IMG_RE = /\.(png|jpe?g|bmp|gif|webp|tif?f)$/i;
+  const LOCAL_AGENT_URL = 'http://127.0.0.1:17891';
+  const EXPECTED_AGENT_VERSION = '1.4.1';
+  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.1.exe';
+  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.1.zip';
+  // SQLite에는 사용자가 명시적으로 남기려는 두 종류의 결과만 표시한다.
+  // 이전 버전의 단발 검사(single-inspection) 이력은 보존하되 화면 집계에서는 제외한다.
+  const PERSISTED_HISTORY_SOURCE_TYPES = ['simulation', 'csv-import', 'csv-file-stream'];
+  const PICKER_POLL_INTERVAL_MS = 600;
+  const RUNTIME_PRELOAD_TIMEOUT_MS = 15 * 60 * 1000;
+  const NOTIFICATION_KEY = 'visionqc-v4428-notifications';
+  const WORKSPACE_INSPECT_TIMEOUT_MS = 180000;
+  const WORKSPACE_INSPECT_CACHE_MS = 10 * 60 * 1000;
+  const workspaceInspectCache = new Map();
+  const workspaceInspectInflight = new Map();
+  const workspaceInspectStatus = new Map();
+  const workspaceInspectGeneration = new Map();
+  let workspaceInspectQueueTail = Promise.resolve();
+  const safeStorageGet = (key) => { try { return localStorage.getItem(key); } catch (_) { return null; } };
+  const safeStorageSet = (key, value) => { try { localStorage.setItem(key, value); } catch (_) { /* unavailable origin */ } };
+  const safeSessionGet = (key) => { try { return sessionStorage.getItem(key); } catch (_) { return null; } };
+  const safeSessionSet = (key, value) => { try { sessionStorage.setItem(key, value); } catch (_) { /* unavailable origin */ } };
+  const PICKER_CLIENT_KEY = 'visionqc-picker-client-id';
+  const createPickerClientId = () => {
+    const saved = safeSessionGet(PICKER_CLIENT_KEY);
+    if (saved) return saved;
+    const id = globalThis.crypto?.randomUUID?.() || `vq-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    safeSessionSet(PICKER_CLIENT_KEY, id);
+    return id;
+  };
+  const PICKER_CLIENT_ID = createPickerClientId();
+  const safeJsonParse = (value, fallback = {}) => { try { return value ? JSON.parse(value) : fallback; } catch (_) { return fallback; } };
+  const sanitizePositionDefs = (value) => {
+    const source = Array.isArray(value) ? value : [];
+    const seenKeys = new Set(), seenNames = new Set(), out = [];
+    source.forEach((item, index) => {
+      const name = String(item?.name ?? item?.label ?? '').trim();
+      if (!name) return;
+      const nameKey = name.toUpperCase();
+      if (seenNames.has(nameKey)) return;
+      let key = String(item?.key || '').trim().replace(/[^A-Za-z0-9_-]/g, '_');
+      if (!key || seenKeys.has(key.toUpperCase())) key = `POS_${Date.now().toString(36).toUpperCase()}_${index}`;
+      seenKeys.add(key.toUpperCase()); seenNames.add(nameKey);
+      out.push({ key, name });
+    });
+    return out.length ? out : DEFAULT_POSITION_DEFS.map(x => ({...x}));
+  };
+  const initialPositions = sanitizePositionDefs(safeJsonParse(safeStorageGet(POSITION_CONFIG_KEY), DEFAULT_POSITION_DEFS));
+  const defaultNamingProfile = () => ({
+    id:'default', name:'기본 파일명 규칙', version:1, delimiter:'_',
+    cellId:{ mode:'auto', tokenIndex:3, candidateLength:18, extractLength:16, requireLetter:true },
+    dateTime:{ mode:'compact', tokenIndex:3, format:'YYYYMMDDHHMMSS' },
+    date:{ mode:'auto', tokenIndex:1, format:'YYYYMMDD' },
+    time:{ mode:'auto', tokenIndex:2, format:'HHMMSS' }
+  });
+  const asRuleMode = (value) => String(value || '').toLowerCase() === 'token' ? 'token' : 'auto';
+  const safePositiveInt = (value, fallback, max = 999) => {
+    const n = Math.trunc(Number(value));
+    return Number.isFinite(n) && n > 0 ? Math.min(n, max) : fallback;
+  };
+  const sanitizeNamingProfile = (value) => {
+    const defaults = defaultNamingProfile();
+    const source = value && typeof value === 'object' ? value : {};
+    const cell = source.cellId && typeof source.cellId === 'object' ? source.cellId : {};
+    const date = source.date && typeof source.date === 'object' ? source.date : {};
+    const time = source.time && typeof source.time === 'object' ? source.time : {};
+    const dateTime = source.dateTime && typeof source.dateTime === 'object' ? source.dateTime : {};
+    const dateTimeMode = dateTime.mode === 'legacy' || (!source.dateTime && (date.mode === 'token' || time.mode === 'token')) ? 'legacy' : ['compact','split','token'].includes(dateTime.mode) ? dateTime.mode : 'compact';
+    const candidateLength = safePositiveInt(cell.candidateLength, defaults.cellId.candidateLength, 256);
+    const extractLength = Math.min(safePositiveInt(cell.extractLength, defaults.cellId.extractLength, 256), candidateLength);
+    return {
+      id:String(source.id || defaults.id).trim() || defaults.id,
+      name:String(source.name || defaults.name).trim() || defaults.name,
+      version:safePositiveInt(source.version, defaults.version, 9999),
+      delimiter:String(source.delimiter || defaults.delimiter).slice(0, 8) || defaults.delimiter,
+      cellId:{ mode:asRuleMode(cell.mode), tokenIndex:safePositiveInt(cell.tokenIndex, defaults.cellId.tokenIndex), candidateLength, extractLength, requireLetter:cell.requireLetter !== false },
+      dateTime:{ mode:dateTimeMode, tokenIndex:safePositiveInt(dateTime.tokenIndex, defaults.dateTime.tokenIndex), format:dateTimeMode === 'split' ? 'YYYYMMDD_HHMMSS' : 'YYYYMMDDHHMMSS' },
+      date:{ mode:asRuleMode(date.mode), tokenIndex:safePositiveInt(date.tokenIndex, defaults.date.tokenIndex), format:'YYYYMMDD' },
+      time:{ mode:asRuleMode(time.mode), tokenIndex:safePositiveInt(time.tokenIndex, defaults.time.tokenIndex), format:'HHMMSS' }
+    };
+  };
+  const initialNamingProfile = sanitizeNamingProfile(safeJsonParse(safeStorageGet(NAMING_PROFILE_KEY), defaultNamingProfile()));
+  const state = {
+    page: safeStorageGet(PAGE_KEY) || 'classification',
+    theme: safeStorageGet(THEME_KEY) === 'light' ? 'light' : 'dark',
+    positions: initialPositions,
+    namingProfile: initialNamingProfile,
+    namingPreview: null,
+    dashboardDate: '',
+    dashboardModel: null,
+    namingPreviewError: '',
+    menuOpen: false,
+    resultInputs: {},
+    ngRootName: '',
+    ngImages: [],
+    ngFolderNames: {},
+    ngWarnings: [],
+    restoreWarnings: [],
+    model: null,
+    selectedMissPosition: initialPositions[0]?.name || 'CA(TOP)',
+    analysisTool: '',
+    analysisScope: 'TOOL_NG',
+    analysisPosition: 'ALL',
+    analysisScoreCutoff: 0.80,
+    analysisScoreCompare: 'GTE',
+    actualNgOtherToolExclusionScore: 0.80,
+    analysisPoints: [],
+    analysisPointMap: new Map(),
+    analysisLiveRenderPending: false,
+    analysisDropdownOpenKind: '',
+    liveUiPointerActive: false,
+    liveUiRenderPending: false,
+    liveUiRenderTimer: null,
+    liveUiRenderForce: false,
+    liveUiLastRenderAt: 0,
+    historyImporting: false,
+    historyLoaded: false,
+    historyLoading: false,
+    historyAttempted: false,
+    historyLastError: '',
+    historyData: null,
+    historyFilters: { fromDate:'', toDate:'', cellId:'', cellIds:[], position:'', tool:'', workspaceType:'', workspaceKey:'', toolResult:'', totalResult:'', sourceName:'', page:1, pageSize:50 },
+    historyCellDialogOpen: false,
+    historyCellIdDraft: '',
+    historyFileImport: null,
+    modalOverlayPath: '', modalImageView: 'source',
+    simulationMode: 'integrated',
+    simulationAgent: { status: 'idle', version: '-', vpdlAvailable: null, vpdl: '-', installedVpdl: '-', activeVpdlApiVersion: '-', availableVpdl: [], license: '-', gpu: '-', message: 'Local Agent 연결 전' },
+    simulationAgentPollInFlight: false,
+    simulationAgentPollFailures: 0,
+    simulationAgentPollTimer: null,
+    simulationRuntimeChecking: false,
+    simulationRuntimeCheckPromise: null,
+    simulationRuntimeToken: '',
+    simulationRuntimeSignature: '',
+    simulationRuntimeAgentInstance: '',
+    simulationPickerPending: false,
+    simulationPickerRequestId: '',
+    simulationStartPending: false,
+    simulationWorkspaceLoading: false,
+    simulationWorkspaceLoadProgress: { completed:0, total:0 },
+    simulationEvents: null,
+    simulationProgress: { running:false, processed:0, total:0, ok:0, ng:0, current:'-', message:'Ready', error:'' },
+    simulationForm: safeJsonParse(safeStorageGet(SIM_CONFIG_KEY) || safeStorageGet(SIM_LEGACY_CONFIG_KEY), {}),
+    simulationLiveActive: false,
+    simulationLiveRows: 0,
+    simulationLiveRunId: '',
+    simulationSyncedRunId: '',
+    simulationResultSyncPromise: null,
+    simulationResultSyncRetryAt: 0,
+    simulationResultSyncFailureNotifiedRunId: '',
+    simulationDbLiveEnabled: false,
+    simulationDbLiveAfterImageId: 0,
+    simulationDbLiveSyncPromise: null,
+    simulationLiveAccumulator: null,
+    simulationLogs: [],
+    notifications: safeJsonParse(safeStorageGet(NOTIFICATION_KEY), []),
+    notificationPanelOpen: false,
+    simulationAutoScroll: true,
+    simulationOptionsScrollTop: 0,
+    thresholds: safeJsonParse(safeStorageGet(THRESHOLD_KEY), {}),
+    loading: '',
+    modalMissKey: null,
+    modalItem: null,
+    modalSequence: [],
+    modalSequenceIndex: -1,
+    modalSequenceKind: '',
+    modalIndex: 0,
+    modalUrl: '',
+    modalImageRequestKey: '',
+    modalZoom: 1,
+    modalPanX: 0,
+    modalPanY: 0,
+    modalDragging: false,
+    modalMovePending: false,
+    modalDragStartX: 0,
+    modalDragStartY: 0,
+    chartModalZoom: 1,
+    chartModalPanX: 0,
+    chartModalPanY: 0,
+    chartModalDragging: false,
+    chartModalDragStartX: 0,
+    chartModalDragStartY: 0,
+    initialized: false
+  };
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+  const escapeHtml = (value) => String(value ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+  const numberText = (value) => Number(value || 0).toLocaleString('ko-KR');
+  const analysisRecordCount = model => model?.recordCount ?? model?.records?.length ?? 0;
+  const analysisMissCount = model => model?.missCount ?? model?.misses?.length ?? 0;
+  const rateText = (value) => `${(Number(value || 0) * 100).toFixed(2)}%`;
+  const scoreText = (value) => Number.isFinite(value) ? Number(value).toFixed(4) : '-';
+  const normalizeHeader = (value) => String(value ?? '').trim();
+  const normalizeHeaderKey = (value) => normalizeHeader(value).replace(/\s+/g, '').toLowerCase();
+  const normalizePath = (value) => String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const normalizePositionToken = (value) => String(value ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const positionDefs = () => state.positions?.length ? state.positions : DEFAULT_POSITION_DEFS;
+  const positionNames = () => positionDefs().map(x => x.name);
+  const positionDefByKey = (key) => positionDefs().find(x => x.key === key) || null;
+  const positionDefByName = (name) => positionDefs().find(x => x.name === name) || null;
+  const normalizePosition = (value) => {
+    const text = String(value ?? '').trim();
+    if (!text) return null;
+    const exact = positionNames().find(position => position.toUpperCase() === text.toUpperCase());
+    if (exact) return exact;
+    const token = normalizePositionToken(text);
+    return positionNames().find(position => normalizePositionToken(position) === token) || null;
+  };
+  const persistPositions = () => safeStorageSet(POSITION_CONFIG_KEY, JSON.stringify(positionDefs()));
+  const positionColorMap = () => {
+    const palette = ['#2563eb','#ef3340','#0f9f9a','#ff8500','#8b5cf6','#06b6d4','#84cc16','#ec4899','#f59e0b','#14b8a6','#6366f1','#f43f5e'];
+    return Object.fromEntries(positionNames().map((name,index) => [name, palette[index % palette.length]]));
+  };
+  const ngFolderSummary = () => {
+    const rows = positionNames().filter(position => state.ngFolderNames[position]).map(position => `${position}: ${state.ngFolderNames[position]}`);
+    return rows.length ? rows.join(' | ') : (state.ngRootName || '미입력');
+  };
+  const extractCellId = (value) => {
+    const match = String(value ?? '').match(/[JPB][A-Za-z0-9]{15}/);
+    return match ? match[0].toUpperCase() : null;
+  };
+  const normalizeResult = (value) => {
+    const text = String(value ?? '').trim().toUpperCase();
+    if (['OK', 'PASS', 'GOOD'].includes(text)) return 'OK';
+    if (['NG', 'FAIL', 'BAD'].includes(text)) return 'NG';
+    return 'UNKNOWN';
+  };
+  const parseNumber = (value) => {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    const text = String(value ?? '').trim();
+    if (!text) return null;
+    const parsed = Number(text.replace(/,/g, ''));
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+  const mean = (values) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+  function parseCsvScore(value) {
+    const text = String(value ?? '').trim();
+    if (!text) return null;
+    // Older Agents wrote decimal commas under some Windows cultures.
+    const normalized = /^[-+]?\d+,\d+(?:e[-+]?\d+)?$/i.test(text) ? text.replace(',', '.') : text;
+    const score = Number(normalized);
+    if (!Number.isFinite(score) || score < 0 || score > 1) throw new Error(`유효하지 않은 Score: ${text}`);
+    return score;
+  }
+  const median = (values) => {
+    if (!values.length) return null;
+    const sorted = [...values].sort((a, b) => a - b);
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  };
+  const resultKey = (position, cellId) => `${position}|${cellId}`;
+
+  // Cell ID는 날짜가 바뀌어도 다시 사용될 수 있다. 분석 집계에서는 같은 날짜 안의
+  // Cell+Position만 중복으로 묶고, 서로 다른 날짜의 검사는 별도 검사 건으로 유지한다.
+  const datedResultKey = (position, cellId, date) => date ? `${resultKey(position, cellId)}|${date}` : resultKey(position, cellId);
+
+  function analysisRowKey(row) {
+    return datedResultKey(row?.position, row?.cellId, dashboardDateForRow(row));
+  }
+
+  function analysisImageKey(image) {
+    return datedResultKey(image?.position, image?.cellId, dashboardDateForImage(image));
+  }
+
+  function analysisCellKey(record) {
+    const date = dashboardDateForRecord(record);
+    return date ? `${record.cellId}|${date}` : record.cellId;
+  }
+
+  const thresholdKey = (position, tool) => `${position}|${tool}`;
+  const clampScore = (value, fallback = 0.50) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? Math.max(0.50, Math.min(1.00, parsed)) : fallback;
+  };
+  const getThreshold = (position, tool) => clampScore(state.thresholds[thresholdKey(position, tool)], 0.50);
+  const persistThresholds = () => safeStorageSet(THRESHOLD_KEY, JSON.stringify(state.thresholds));
+  const setThreshold = (position, tool, value) => {
+    state.thresholds[thresholdKey(position, tool)] = clampScore(value, 0.50);
+    persistThresholds();
+  };
+
+  function notificationItems() {
+    if (!Array.isArray(state.notifications)) state.notifications = [];
+    return state.notifications;
+  }
+
+  function persistNotifications() {
+    safeStorageSet(NOTIFICATION_KEY, JSON.stringify(notificationItems().slice(-300)));
+  }
+
+  function addNotification(message, level = 'ERROR') {
+    const text = String(message || '').trim();
+    if (!text) return;
+    const normalizedLevel = String(level || 'ERROR').toUpperCase();
+    const items = notificationItems();
+    const previous = items[items.length - 1];
+    if (previous && previous.message === text && previous.level === normalizedLevel && Date.now() - Number(previous.createdAt || 0) < 2000) return;
+    items.push({ id:`n${Date.now()}_${Math.random().toString(36).slice(2,8)}`, createdAt:Date.now(), time:formatSimulationLogTime(new Date()), level:normalizedLevel, message:text, read:false });
+    if (items.length > 300) items.splice(0, items.length - 300);
+    persistNotifications();
+    renderNotificationCenter();
+  }
+
+  function renderNotificationCenter() {
+    const items = notificationItems();
+    const unread = items.filter(item => !item.read).length;
+    const badge = $('#vq43-notification-count');
+    if (badge) {
+      badge.textContent = unread > 99 ? '99+' : String(unread);
+      badge.hidden = unread === 0;
+    }
+    const list = $('#vq43-notification-list');
+    if (list) list.innerHTML = items.length ? [...items].reverse().map(item => `<article class="vq43-notification-row ${escapeHtml(String(item.level || 'info').toLowerCase())}"><header><time>${escapeHtml(item.time || '')}</time><b>[${escapeHtml(item.level || 'INFO')}]</b></header><p>${escapeHtml(item.message || '')}</p></article>`).join('') : '<div class="vq43-notification-empty">기록된 오류·경고가 없습니다.</div>';
+  }
+
+  function openNotificationCenter() {
+    state.notificationPanelOpen = true;
+    notificationItems().forEach(item => { item.read = true; });
+    persistNotifications();
+    $('#vq43-notification-panel')?.classList.add('open');
+    renderNotificationCenter();
+  }
+
+  function closeNotificationCenter() {
+    state.notificationPanelOpen = false;
+    $('#vq43-notification-panel')?.classList.remove('open');
+  }
+
+  function clearNotifications() {
+    state.notifications = [];
+    persistNotifications();
+    renderNotificationCenter();
+  }
+
+  function showToast(message, error = false) {
+    const toast = $('#vq43-toast');
+    if (!toast) return;
+    if (error) addNotification(message, 'ERROR');
+    toast.textContent = message;
+    toast.classList.toggle('error', error);
+    toast.classList.add('show');
+    clearTimeout(showToast.timer);
+    showToast.timer = setTimeout(() => toast.classList.remove('show'), error ? 6500 : 4200);
+  }
+
+  function menuIconSvg() {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>';
+  }
+
+  function railIconSvg(name) {
+    const paths = {
+      main:'<rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="4" rx="1.4"/><rect x="14" y="11" width="7" height="10" rx="1.4"/><rect x="3" y="14" width="7" height="7" rx="1.4"/>',
+      analysis:'<path d="M4 19V5"/><path d="M4 19h16"/><path d="m7 15 4-4 3 2 5-6"/><circle cx="7" cy="15" r="1"/><circle cx="11" cy="11" r="1"/><circle cx="14" cy="13" r="1"/><circle cx="19" cy="7" r="1"/>',
+      classification:'<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1.5"/><path d="m5 17 4-4 3 3 2-2 5 4"/><path d="m15 7 1.5 1.5L19 6"/>',
+      history:'<path d="M7 3h8l3 3v15H7z"/><path d="M15 3v4h4"/><path d="M10 12h5M10 16h5"/>',
+      simulation:'<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/>',
+      settings:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.12 2.12-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.55V20.3h-3v-.09A1.7 1.7 0 0 0 10.68 18.66a1.7 1.7 0 0 0-1.88.34l-.06.06-2.12-2.12.06-.06A1.7 1.7 0 0 0 7.02 15a1.7 1.7 0 0 0-1.55-1.03H5.4v-3h.07A1.7 1.7 0 0 0 7.02 9.94a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.12-2.12.06.06a1.7 1.7 0 0 0 1.88.34A1.7 1.7 0 0 0 11.71 4.73V4.65h3v.08a1.7 1.7 0 0 0 1.03 1.55 1.7 1.7 0 0 0 1.88-.34l.06-.06L19.8 8l-.06.06a1.7 1.7 0 0 0-.34 1.88 1.7 1.7 0 0 0 1.55 1.03h.08v3h-.08A1.7 1.7 0 0 0 19.4 15z"/>',
+      bell:'<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/>',
+      theme:'<circle cx="12" cy="12" r="8.6" fill="#f8fafc" stroke="currentColor"/><path d="M12 3.4a8.6 8.6 0 0 0 0 17.2z" fill="#111827" stroke="currentColor"/><path d="M12 4v16" stroke="#64748b" stroke-width=".8"/>',
+      language:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c3 3 4 6 4 9s-1 6-4 9c-3-3-4-6-4-9s1-6 4-9"/>',
+      login:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>'
+    };
+    return `<svg class="vq43-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || paths.main}</svg>`;
+  }
+
+  function createExtensionDom() {
+    if (!$('#vq43-drawer')) {
+      document.body.insertAdjacentHTML('beforeend', `
+        <aside id="vq43-drawer" class="vq43-side-rail" aria-hidden="false">
+          <div class="vq43-rail-head">
+            <button id="vq43-menu-button" type="button" title="메뉴 펼치기" aria-controls="vq43-drawer" aria-expanded="false">${menuIconSvg()}<span>Menu</span></button>
+            <div class="vq43-rail-brand"><strong>VisionQC</strong><img src="./assets/toptec-logo.png" alt="TOPTEC"><small>WEB v${VERSION} · AGENT v${EXPECTED_AGENT_VERSION}</small></div>
+          </div>
+          <nav class="vq43-nav">
+            ${navItem('main', 'main', '메인', 'Cell · Position · Tool NG율')}
+            ${navItem('analysis', 'analysis', '분석', 'Tool별 Score 세부 분석')}
+            ${navItem('simulation', 'simulation', '시뮬레이션', 'VPDL Local Runtime · GPU')}
+            ${navItem('classification', 'classification', '분류', '이미지 분류')}
+            ${navItem('settings', 'settings', '설정', 'Input · 실제 NG 경로')}
+            ${navItem('history', 'history', '검사 이력', 'SQLite · 날짜별 NG율 · 이미지')}
+          </nav>
+          <div class="vq43-rail-bottom" aria-label="향후 기능">
+            <button type="button" class="vq43-rail-placeholder vq43-notification-item" data-vq-action="notifications-open" title="오류·경고 알림"><span class="vq43-rail-icon">${railIconSvg('bell')}<i id="vq43-notification-count" class="vq43-notification-count" hidden>0</i></span><b>알림</b></button>
+            <button type="button" class="vq43-rail-placeholder vq43-theme-toggle" data-vq-action="theme-toggle" aria-pressed="${state.theme === 'light'}" title="${state.theme === 'light' ? '다크 모드로 전환' : '화이트 모드로 전환'}"><span class="vq43-rail-icon">${railIconSvg('theme')}</span><b data-vq-theme-label>${state.theme === 'light' ? '다크 모드' : '화이트 모드'}</b></button>
+            <button type="button" class="vq43-rail-placeholder" title="Language (추후 지원)"><span class="vq43-rail-icon">${railIconSvg('language')}</span><b>Language</b></button>
+            <button type="button" class="vq43-rail-placeholder" title="Login (추후 지원)"><span class="vq43-rail-icon">${railIconSvg('login')}</span><b>Login</b></button>
+            <div class="vq43-rail-version" title="VisionQC Web ${VERSION} · Local Agent ${EXPECTED_AGENT_VERSION}"><span>v${VERSION}</span><b>Web v${VERSION} · Agent v${EXPECTED_AGENT_VERSION}</b></div>
+          </div>
+        </aside>
+        <section id="vq43-shell"><div id="vq43-page" class="vq43-page"></div></section>
+        <div id="vq43-global-sim-progress" hidden><div><strong>Simulation</strong><span id="vq43-global-sim-current">준비 중</span></div><b id="vq43-global-sim-count">0 / 0</b><em id="vq43-global-sim-percent">0.00%</em><i><span id="vq43-global-sim-bar" style="width:0%"></span></i><button type="button" data-vq-action="simulation-open-page">시뮬레이션 보기</button></div>
+        <div id="vq43-chart-modal"></div>
+        <div id="vq43-modal"></div>
+        <div id="vq43-toast"></div>
+        <aside id="vq43-notification-panel" aria-label="알림 로그"><header><div><strong>알림 로그</strong><small>오류·경고 기록 · 열면 읽음 처리</small></div><div><button type="button" data-vq-notification-action="clear">전체 삭제</button><button type="button" data-vq-notification-action="close">×</button></div></header><div id="vq43-notification-list"></div></aside>
+        <div id="vq43-param-tooltip" role="tooltip"></div>
+      `);
+    }
+
+    const menuButton = $('#vq43-menu-button');
+    const drawer = $('#vq43-drawer');
+    if (menuButton) {
+      menuButton.onclick = (event) => {
+        event.preventDefault(); event.stopPropagation();
+        toggleMenu(!state.menuOpen);
+      };
+    }
+    $$('.vq43-nav-item', drawer || document).forEach((button) => {
+      button.onclick = (event) => {
+        event.preventDefault(); event.stopPropagation();
+        if (button.dataset.vqAction === 'notifications-open') openNotificationCenter();
+        else setPage(button.dataset.vqPage || 'classification');
+      };
+    });
+    const notificationButton = $('[data-vq-action="notifications-open"]', drawer || document);
+    if (notificationButton) notificationButton.onclick = (event) => { event.preventDefault(); event.stopPropagation(); openNotificationCenter(); };
+    $('[data-vq-notification-action="close"]')?.addEventListener('click', closeNotificationCenter);
+    $('[data-vq-notification-action="clear"]')?.addEventListener('click', clearNotifications);
+    $$('.vq43-rail-placeholder:not([data-vq-action])', drawer || document).forEach((button) => {
+      button.onclick = (event) => { event.preventDefault(); event.stopPropagation(); };
+    });
+
+    if (!window.__VISIONQC_V437_GLOBAL_EVENTS_BOUND__) {
+      window.__VISIONQC_V437_GLOBAL_EVENTS_BOUND__ = true;
+      document.body.addEventListener('click', handleDelegatedClick);
+      document.addEventListener('click', () => { closeAnalysisDropdowns(); flushPendingAnalysisRender(); flushPendingLiveUiRender(); });
+      document.addEventListener('pointerdown', (event) => {
+        state.liveUiPointerActive = !!event.target?.closest?.('#vq43-page');
+      }, true);
+      const finishLiveUiPointer = () => {
+        if (!state.liveUiPointerActive) return;
+        state.liveUiPointerActive = false;
+        setTimeout(flushPendingLiveUiRender, 0);
+      };
+      document.addEventListener('pointerup', finishLiveUiPointer, true);
+      document.addEventListener('pointercancel', finishLiveUiPointer, true);
+      window.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') {
+          if (state.notificationPanelOpen) closeNotificationCenter();
+          else if ($('#vq43-modal')?.classList.contains('open')) closeModal();
+          else if ($('#vq43-chart-modal')?.classList.contains('open')) closeChartModal();
+          else if (state.menuOpen) toggleMenu(false);
+        }
+      });
+      window.addEventListener('keydown', (event) => {
+        const target = event.target;
+        const isTyping = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+        if (isTyping || event.ctrlKey || event.metaKey || event.altKey) return;
+        const modalOpen = $('#vq43-modal')?.classList.contains('open');
+        if (modalOpen && ['ArrowLeft','ArrowUp','ArrowRight','ArrowDown'].includes(event.key)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          changeModalImage(event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1);
+          return;
+        }
+        const datePoint = target?.closest?.('.vq43-history-point');
+        if (datePoint && (event.key === 'Enter' || event.key === ' ')) {
+          event.preventDefault(); event.stopImmediatePropagation(); runAction(datePoint); return;
+        }
+        if (state.page === 'classification') return;
+        const classificationKeys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter', ' ', 'Backspace'];
+        if (classificationKeys.includes(event.key) || event.key.length === 1) {
+          event.preventDefault(); event.stopImmediatePropagation();
+        }
+      }, true);
+      window.addEventListener('visionqc:navigate', (event) => setPage(event.detail?.page || 'classification'));
+    }
+    toggleMenu(state.menuOpen);
+    applyTheme();
+    renderNotificationCenter();
+  }
+
+  function applyTheme() {
+    const light = state.theme === 'light';
+    document.body.classList.toggle('vq43-theme-light', light);
+    document.body.dataset.vqTheme = light ? 'light' : 'dark';
+    const button = $('[data-vq-action="theme-toggle"]');
+    if (button) {
+      button.setAttribute('aria-pressed', String(light));
+      button.title = light ? '다크 모드로 전환' : '화이트 모드로 전환';
+      const label = $('[data-vq-theme-label]', button);
+      if (label) label.textContent = light ? '다크 모드' : '화이트 모드';
+    }
+  }
+
+  function toggleTheme() {
+    state.theme = state.theme === 'light' ? 'dark' : 'light';
+    safeStorageSet(THEME_KEY, state.theme);
+    applyTheme();
+    showToast(state.theme === 'light' ? '화이트 모드로 변경했습니다.' : '다크 모드로 변경했습니다.');
+  }
+
+  function installInteractionGuards() {
+    if (window.__VISIONQC_V437_INTERACTION_GUARDS__) return;
+    window.__VISIONQC_V437_INTERACTION_GUARDS__ = true;
+
+    // 기본 동작이나 event propagation은 건드리지 않는다. 외부 클릭이 Options의
+    // 독립 scrollTop을 바꾸는 경우에만 pointerdown 직전 값을 되돌린다.
+    let optionsTopBeforeOutsidePointer = null;
+    document.addEventListener('pointerdown', (event) => {
+      if (state.page !== 'simulation') return;
+      const scroller = $('.vq43-sim-options-scroll');
+      if (!scroller || event.target.closest?.('.vq43-sim-options-scroll')) return;
+      optionsTopBeforeOutsidePointer = scroller.scrollTop;
+      state.simulationOptionsScrollTop = scroller.scrollTop;
+    }, true);
+    const restoreAfterOutsidePointer = (event) => {
+      if (state.page !== 'simulation' || event.target.closest?.('.vq43-sim-options-scroll')) return;
+      const expected = optionsTopBeforeOutsidePointer ?? state.simulationOptionsScrollTop;
+      requestAnimationFrame(() => {
+        if (state.page !== 'simulation') return;
+        const scroller = $('.vq43-sim-options-scroll');
+        if (!scroller) return;
+        if (Math.abs(scroller.scrollTop - expected) > 1) scroller.scrollTop = expected;
+        state.simulationOptionsScrollTop = scroller.scrollTop;
+      });
+    };
+    document.addEventListener('pointerup', restoreAfterOutsidePointer, true);
+    document.addEventListener('click', restoreAfterOutsidePointer, true);
+  }
+
+  function navItem(page, icon, title, subtitle) {
+    return `<button class="vq43-nav-item" data-vq-page="${page}" title="${escapeHtml(title)}"><span class="vq43-nav-icon">${railIconSvg(icon)}</span><span class="vq43-nav-copy"><strong>${title}</strong><small>${subtitle}</small></span><span class="vq43-arrow">›</span></button>`;
+  }
+
+  function toggleMenu(open) {
+    state.menuOpen = Boolean(open);
+    const button = $('#vq43-menu-button');
+    const drawer = $('#vq43-drawer');
+    button?.setAttribute('aria-expanded', String(state.menuOpen));
+    if (button) button.title = state.menuOpen ? '메뉴 접기' : '메뉴 펼치기';
+    drawer?.classList.toggle('open', state.menuOpen);
+    document.body.classList.toggle('vq43-menu-expanded', state.menuOpen);
+  }
+
+  function setPage(page) {
+    if (!['main', 'analysis', 'history', 'classification', 'simulation', 'settings'].includes(page)) page = 'classification';
+    state.page = page;
+    document.body.dataset.vqPage = page;
+    safeStorageSet(PAGE_KEY, page);
+    toggleMenu(false);
+
+    const shell = $('#vq43-shell');
+    const hostMain = $('#root > div > main');
+    const hostHeader = $('#root > div > header');
+    const extensionVisible = page !== 'classification';
+
+    if (page === 'classification') {
+      // 분류 화면은 React 원본 main을 명시적으로 복원합니다.
+      // 이전 분석 화면에서 남은 display/visibility/pointer-events 상태에 의존하지 않습니다.
+      if (shell) {
+        shell.classList.remove('visible');
+        shell.style.setProperty('display', 'none', 'important');
+        shell.style.setProperty('pointer-events', 'none', 'important');
+      }
+      if (hostHeader) {
+        hostHeader.style.setProperty('display', 'flex', 'important');
+        hostHeader.style.setProperty('visibility', 'visible', 'important');
+      }
+      if (hostMain) {
+        hostMain.style.setProperty('display', 'flex', 'important');
+        hostMain.style.setProperty('visibility', 'visible', 'important');
+        hostMain.style.setProperty('pointer-events', 'auto', 'important');
+        hostMain.setAttribute('aria-hidden', 'false');
+      }
+    } else {
+      if (hostHeader) {
+        hostHeader.style.setProperty('display', 'none', 'important');
+        hostHeader.style.setProperty('visibility', 'hidden', 'important');
+      }
+      if (hostMain) {
+        hostMain.style.setProperty('display', 'none', 'important');
+        hostMain.style.setProperty('visibility', 'hidden', 'important');
+        hostMain.style.setProperty('pointer-events', 'none', 'important');
+        hostMain.setAttribute('aria-hidden', 'true');
+      }
+      if (shell) {
+        shell.classList.add('visible');
+        shell.style.setProperty('display', 'block', 'important');
+        shell.style.setProperty('pointer-events', 'auto', 'important');
+        shell.style.zIndex = '1000000';
+      }
+      renderCurrentPage();
+    }
+
+    $$('.vq43-nav-item').forEach((item) => item.classList.toggle('active', item.dataset.vqPage === page));
+    updateGlobalSimulationProgress();
+  }
+
+  function patchReactHeader() {
+    const header = $('#root > div > header');
+    if (!header) return;
+    header.classList.add('vq43-host-header');
+    const children = Array.from(header.children);
+    if (children[0]) children[0].classList.add('vq43-brand');
+    if (children[1]) children[1].classList.add('vq43-stats');
+    if (children[2]) children[2].classList.add('vq43-actions');
+    if (children[0] && !children[0].querySelector('.vq43-brand-display')) {
+      const brand = document.createElement('div');
+      brand.className = 'vq43-brand-display';
+      brand.innerHTML = `<strong>VisionQC</strong><img src="./assets/toptec-logo.png" alt="TOPTEC"><small>INSPECTION TERMINAL V${VERSION}</small>`;
+      children[0].appendChild(brand);
+    }
+    // React 원본 브랜드는 유지하되 표시만 custom brand로 교체합니다.
+    // Chrome 프로필별 저장 상태와 React 재렌더 타이밍 차이로 중복 문구가 생길 수 있어,
+    // 브랜드 표시는 CSS 가상 요소로 고정 렌더링합니다.
+    const actionArea = children[2];
+    if (actionArea) {
+      actionArea.classList.add('vq43-actions-grid');
+      const hiddenLegacyButtons = [];
+      Array.from(actionArea.querySelectorAll('button')).forEach((button) => {
+        const label = (button.textContent || '').replace(/\s+/g, ' ').trim();
+        if (/^(Load Labels|Save Labels)$/i.test(label)) {
+          button.classList.add('vq43-hidden-legacy-label-button');
+          hiddenLegacyButtons.push(button);
+        }
+      });
+      const legacyDivider = hiddenLegacyButtons[0]?.previousElementSibling;
+      if (legacyDivider && legacyDivider.tagName === 'DIV') legacyDivider.classList.add('vq43-hidden-legacy-label-button');
+
+      let resetButton = $('#vq43-reset-labels');
+      if (!resetButton) {
+        resetButton = document.createElement('button');
+        resetButton.id = 'vq43-reset-labels';
+        resetButton.type = 'button';
+        resetButton.className = 'vq43-reset-labels';
+        resetButton.innerHTML = '<span aria-hidden="true">↺</span><span>Label Reset</span>';
+        resetButton.title = '현재 불러온 모든 이미지의 분류 라벨을 초기화합니다.';
+        const zipButton = Array.from(actionArea.querySelectorAll('button')).find((button) => /^(ZIP)$/i.test((button.textContent || '').trim()));
+        actionArea.insertBefore(resetButton, zipButton || null);
+        resetButton.addEventListener('click', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const confirmed = window.confirm('정말 모든 이미지의 라벨을 리셋하시겠습니까?\n\n이 작업은 되돌릴 수 없습니다.');
+          if (!confirmed) return;
+          window.dispatchEvent(new CustomEvent('visionqc:reset-labels'));
+          showToast('모든 이미지 라벨을 초기화했습니다.');
+        });
+      }
+
+      if (!$('#vq43-export-label-cells')) {
+        const button = document.createElement('button'); button.id = 'vq43-export-label-cells';
+        button.type = 'button'; button.className = 'vq43-btn'; button.textContent = 'Cell ID Excel';
+        button.title = '현재 라벨링한 Cell ID를 라벨별 시트로 저장합니다. 이미지는 복사하거나 이동하지 않습니다.';
+        button.onclick = event => { event.stopPropagation(); window.dispatchEvent(new CustomEvent('visionqc:export-label-cells')); };
+        actionArea.appendChild(button);
+      }
+
+      // 상단 버튼을 2줄 고정 구조로 배치하기 위한 역할 지정
+      Array.from(actionArea.querySelectorAll('button, label')).forEach((control) => {
+        const label = (control.textContent || '').replace(/\s+/g, ' ').trim();
+        control.removeAttribute('data-vq-header-role');
+        if (/^Input Cell ID/i.test(label)) control.dataset.vqHeaderRole = 'input';
+        else if (/^Load Folder/i.test(label)) control.dataset.vqHeaderRole = 'folder';
+        else if (/^Load Files/i.test(label)) control.dataset.vqHeaderRole = 'files';
+        else if (/Label Reset/i.test(label)) control.dataset.vqHeaderRole = 'reset';
+        else if (/^ZIP$/i.test(label)) control.dataset.vqHeaderRole = 'zip';
+        else if (/^Organize Folder/i.test(label)) control.dataset.vqHeaderRole = 'organize';
+        else if (/^Export Folder/i.test(label)) control.dataset.vqHeaderRole = 'export';
+        else if (/^Cell ID Excel/i.test(label)) control.dataset.vqHeaderRole = 'cells';
+      });
+    }
+    document.title = `VisionQC DirectExport v${VERSION}`;
+    attachHorizontalWheel(children[1]);
+    attachHorizontalWheel(children[2]);
+
+    // 상단 Header에 이미 있는 Organize Folder와 중복되는 분류 하단 버튼만 숨깁니다.
+    $$('#root > div > main button').forEach((button) => {
+      const label = (button.textContent || '').replace(/\s+/g, ' ').trim();
+      button.classList.toggle('vq43-hidden-duplicate-organize', /^Organize Folder$/i.test(label));
+    });
+  }
+
+  function attachHorizontalWheel(element) {
+    if (!element || element.dataset.vqWheel === '1') return;
+    element.dataset.vqWheel = '1';
+    element.addEventListener('wheel', (event) => {
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      const scrollTarget = element.classList.contains('vq43-stats') ? element.children[1] : element;
+      if (!scrollTarget || scrollTarget.scrollWidth <= scrollTarget.clientWidth) return;
+      event.preventDefault();
+      scrollTarget.scrollLeft += event.deltaY;
+    }, { passive: false });
+  }
+
+  function runAction(control) {
+    if (!control) return;
+    const action = control.dataset.vqAction;
+    if (!action) return;
+    const simulationConfigAction = action.startsWith('simulation-') && !['simulation-stop','simulation-agent-stop','simulation-agent-info','simulation-agent-download','simulation-offline-download','simulation-vpdl-select','simulation-log-clear','simulation-open-page'].includes(action);
+    if (state.simulationProgress?.running && simulationConfigAction && action !== 'simulation-start') {
+      showToast('Simulation 실행 중에는 옵션/Position/Workspace를 변경할 수 없습니다.', true);
+      return;
+    }
+    if (action === 'close-menu') toggleMenu(false);
+    else if (action === 'theme-toggle') toggleTheme();
+    else if (action === 'open-settings') setPage('settings');
+    else if (action === 'simulation-mode') {
+      if (state.simulationProgress?.running) return showToast('Simulation 실행 중에는 모드를 변경할 수 없습니다.', true);
+      state.simulationMode = control.dataset.vqMode || 'integrated';
+      renderSimulationPreserveScroll();
+    }
+    else if (action === 'simulation-agent-launch') launchSimulationAgent();
+    else if (action === 'simulation-vpdl-select') switchSimulationVpdlWorker(control);
+    else if (action === 'simulation-agent-stop') stopSimulationAgent();
+    else if (action === 'simulation-agent-download') downloadAgentInstaller();
+    else if (action === 'simulation-open-page') setPage('simulation');
+    else if (action === 'simulation-offline-download') downloadOfflinePackage();
+    else if (action === 'simulation-agent-info') showToast('VisionQC Web은 GUI만 담당하고 VPDL Runtime · GPU · Workspace 처리는 사용자 PC의 Local Agent가 수행합니다.');
+    else if (action === 'simulation-browse') browseSimulationPath(control);
+    else if (action === 'simulation-runtime-load') loadSelectedRuntimeFiles();
+    else if (action === 'simulation-start') startSimulation();
+    else if (action === 'simulation-stop') stopSimulation();
+    else if (action === 'simulation-add-position') addSimulationPosition();
+    else if (action === 'simulation-remove-position') removeSimulationPosition(control.dataset.simKey || '');
+    else if (action === 'position-add') addCustomPosition();
+    else if (action === 'position-remove') removeCustomPosition(control.dataset.positionKey || '');
+    else if (action === 'naming-profile-save') saveNamingProfileFromSettings();
+    else if (action === 'naming-profile-load') loadNamingProfileFromSettings();
+    else if (action === 'naming-profile-export') exportNamingProfileFromSettings();
+    else if (action === 'naming-profile-import') $('#vq43-naming-import')?.click();
+    else if (action === 'naming-profile-preview') previewNamingProfile();
+    else if (action === 'choose-ng-position') chooseNgPositionFolder(control.closest('[data-vq-position]')?.dataset.vqPosition);
+    else if (action === 'choose-ng-csv') chooseNgCellCsv(control.closest('[data-vq-position]')?.dataset.vqPosition);
+    else if (action === 'remove-ng-position') removeNgPositionFolder(control.closest('[data-vq-position]')?.dataset.vqPosition);
+    else if (action === 'simulation-save-defaults') saveSimulationDefaults();
+    else if (action === 'simulation-restore-defaults') restoreSimulationDefaults();
+    else if (action === 'simulation-tool-add') addSimulationTool();
+    else if (action === 'simulation-tool-remove') removeSelectedSimulationTools();
+    else if (action === 'simulation-tool-reset') resetSimulationTools();
+    else if (action === 'simulation-judgement-add') addSimulationJudgement();
+    else if (action === 'simulation-judgement-remove') removeSimulationJudgement(Number(control.dataset.index));
+    else if (action === 'simulation-judgement-up') moveSimulationJudgement(Number(control.dataset.index), -1);
+    else if (action === 'simulation-judgement-down') moveSimulationJudgement(Number(control.dataset.index), 1);
+    else if (action === 'simulation-fallback-sync') syncSimulationFallbackRows(true);
+    else if (action === 'simulation-fallback-sample') pickSimulationFallbackSample(Number(control.dataset.index));
+    else if (action === 'simulation-fallback-preview') previewSimulationFallback(Number(control.dataset.index));
+    else if (action === 'simulation-preview-close') closeSimulationPreview();
+    else if (action === 'simulation-log-clear') clearSimulationLogs();
+    else if (action === 'choose-result') chooseResultFile(control.closest('[data-vq-position]')?.dataset.vqPosition);
+    else if (action === 'remove-result') removeResultInput(control.closest('[data-vq-position]')?.dataset.vqPosition);
+    else if (action === 'choose-result-excel') chooseResultFile(control.closest('[data-vq-position]')?.dataset.vqPosition,true);
+    else if (action === 'save-csv-history') saveCsvAnalysisHistory();
+    else if (action === 'history-refresh') refreshHistory(true);
+    else if (action === 'history-open') setPage('history');
+    else if (action === 'dashboard-day' || action === 'dashboard-all') {
+      state.dashboardDate = action === 'dashboard-day' ? control.dataset.vqHistoryDay || '' : '';
+      if(state.remoteAnalysis)refreshAgentDashboard({actual:false,thresholds:false});else rebuildModel();
+    }
+    else if (action === 'history-chart-prev' || action === 'history-chart-next' || action === 'history-chart-latest') changeHistoryChartWindow(control.dataset.chartScope, action, undefined, Number(control.dataset.chartStep) || 10);
+    else if (action === 'history-day') { const day = control.dataset.vqHistoryDay || ''; state.historyFilters.fromDate = day; state.historyFilters.toDate = day; refreshHistory(true); }
+    else if (action === 'history-page') changeHistoryPage(Number(control.dataset.vqHistoryPage));
+    else if (action === 'history-open-image') openHistoryImage(Number(control.dataset.vqHistoryImageId));
+    else if (action === 'history-import-file') chooseHistoryCsvImport();
+    else if (action === 'history-delete-all') deleteHistoryDatabase();
+    else if (action === 'history-cell-ids-open') openHistoryCellIdDialog();
+    else if (action === 'history-cell-ids-clear') clearHistoryCellIds();
+    else if (action === 'history-cell-ids-cancel') closeHistoryCellIdDialog();
+    else if (action === 'history-cell-ids-apply') applyHistoryCellIds();
+    else if (action === 'modal-original-image') selectModalOriginalImage();
+    else if (action === 'modal-crop-image') selectModalCropImage();
+    else if (action === 'modal-overlay-image') selectModalOverlayImage(control.dataset.vqModalOverlay || '');
+    else if (action === 'modal-move-delet') moveCurrentActualNgImage();
+    else if (action === 'choose-ng-folder') chooseNgFolder();
+    else if (action === 'clear-inputs') clearAnalysisInputs();
+    else if (action === 'miss-tab') {
+      state.selectedMissPosition = control.closest('[data-vq-position]')?.dataset.vqPosition || state.selectedMissPosition;
+      if(state.remoteAnalysis){loadAgentMissPage().then(()=>{renderDashboard();bindPageControls();}).catch(error=>showToast(error.message,true));return;}
+      renderDashboard();
+      bindPageControls();
+    } else if (action === 'open-miss') {
+      openMissModal(control.closest('[data-vq-key]')?.dataset.vqKey);
+    } else if (action === 'agent-miss-prev' || action === 'agent-miss-next') changeAgentMissPage(action==='agent-miss-prev'?-1:1);
+    else if (action === 'download-misses') downloadMissCsv(state.selectedMissPosition);
+    else if (action === 'save-dashboard-history') saveDashboardHistory();
+    else if (action === 'download-all-results') downloadAllResultsCsv();
+    else if (action === 'export-summary-report') exportSummaryReport();
+    else if (action === 'download-score-filter') downloadScoreFilterCsv();
+    else if (action === 'reset-thresholds') resetThresholds();
+    else if (action === 'open-chart-modal') openChartModal();
+    else if (action === 'close-chart-modal') closeChartModal();
+    else if (action === 'chart-modal-reset') resetChartModalView();
+    else if (action === 'close-modal') closeModal();
+    else if (action === 'modal-prev') changeModalImage(-1);
+    else if (action === 'modal-next') changeModalImage(1);
+    else if (action === 'modal-reset') resetModalView();
+  }
+
+  function isAnalysisDropdownOpen() {
+    return !!state.analysisDropdownOpenKind || !!$('.vq43-dropdown.open');
+  }
+
+  function renderAnalysisPreserveDropdown() {
+    const current = $('.vq43-dropdown.open');
+    const kind = state.analysisDropdownOpenKind || current?.dataset.vqDropdown || '';
+    const menuScrollTop = current?.querySelector('.vq43-dropdown-menu')?.scrollTop || 0;
+    renderAnalysis();
+    bindPageControls();
+    if (!kind) return;
+    const restored = $(`.vq43-dropdown[data-vq-dropdown="${kind}"]`);
+    if (!restored) { state.analysisDropdownOpenKind = ''; return; }
+    restored.classList.add('open');
+    restored.querySelector('.vq43-dropdown-button')?.setAttribute('aria-expanded', 'true');
+    state.analysisDropdownOpenKind = kind;
+    requestAnimationFrame(() => {
+      const menu = restored.querySelector('.vq43-dropdown-menu');
+      if (menu) menu.scrollTop = menuScrollTop;
+    });
+  }
+
+  function flushPendingAnalysisRender() {
+    if (state.page !== 'analysis' || !state.analysisLiveRenderPending || isAnalysisDropdownOpen()) return;
+    state.analysisLiveRenderPending = false;
+    renderAnalysisPreserveDropdown();
+  }
+
+  function liveUiRenderInterval() {
+    const rows = Number(state.simulationLiveRows || 0);
+    if (!state.simulationProgress?.running) return 0;
+    if (rows >= 200000) return 12000;
+    if (rows >= 50000) return 8000;
+    if (rows >= 10000) return 5000;
+    return 3000;
+  }
+
+  function schedulePendingLiveUiRender(delay) {
+    if (state.liveUiRenderTimer) return;
+    state.liveUiRenderTimer = setTimeout(() => {
+      state.liveUiRenderTimer = null;
+      flushPendingLiveUiRender();
+    }, Math.max(0, Number(delay || 0)));
+  }
+
+  function flushPendingLiveUiRender(force = false) {
+    if (!state.liveUiRenderPending || state.liveUiPointerActive) return;
+    const mustRender = force || state.liveUiRenderForce;
+    const remaining = liveUiRenderInterval() - (Date.now() - Number(state.liveUiLastRenderAt || 0));
+    if (!mustRender && remaining > 0) {
+      schedulePendingLiveUiRender(remaining);
+      return;
+    }
+    state.liveUiRenderPending = false;
+    state.liveUiRenderForce = false;
+    if (state.liveUiRenderTimer) {
+      clearTimeout(state.liveUiRenderTimer);
+      state.liveUiRenderTimer = null;
+    }
+    if (state.page === 'main') {
+      renderDashboard();
+      bindPageControls();
+    } else if (state.page === 'analysis') {
+      if (isAnalysisDropdownOpen()) {
+        state.analysisLiveRenderPending = true;
+        return;
+      }
+      renderAnalysisPreserveDropdown();
+    }
+    state.liveUiLastRenderAt = Date.now();
+  }
+
+  function queueLiveUiRender() {
+    const force = arguments[0] === true;
+    state.liveUiRenderPending = true;
+    state.liveUiRenderForce = state.liveUiRenderForce || force;
+    if (force && state.liveUiRenderTimer) {
+      clearTimeout(state.liveUiRenderTimer);
+      state.liveUiRenderTimer = null;
+    }
+    schedulePendingLiveUiRender(force ? 0 : 100);
+  }
+
+  function closeAnalysisDropdowns(except = null) {
+    $$('.vq43-dropdown.open').forEach((dropdown) => {
+      if (dropdown === except) return;
+      dropdown.classList.remove('open');
+      dropdown.querySelector('.vq43-dropdown-button')?.setAttribute('aria-expanded', 'false');
+    });
+    state.analysisDropdownOpenKind = except?.classList.contains('open') ? (except.dataset.vqDropdown || '') : '';
+  }
+
+  function setAnalysisFilter(kind, value) {
+    if (kind === 'position') state.analysisPosition = value;
+    else if (kind === 'tool') state.analysisTool = value;
+    else if (kind === 'scope') state.analysisScope = value;
+    else if (kind === 'compare') state.analysisScoreCompare = value;
+    else return;
+    state.analysisLiveRenderPending = false;
+    state.analysisDropdownOpenKind = '';
+    closeAnalysisDropdowns();
+    renderAnalysis();
+    bindPageControls();
+  }
+
+  function bindAnalysisDropdowns() {
+    $$('.vq43-dropdown').forEach((dropdown) => {
+      const button = dropdown.querySelector('.vq43-dropdown-button');
+      if (!button) return;
+      button.onclick = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const nextOpen = !dropdown.classList.contains('open');
+        closeAnalysisDropdowns(dropdown);
+        dropdown.classList.toggle('open', nextOpen);
+        button.setAttribute('aria-expanded', String(nextOpen));
+        state.analysisDropdownOpenKind = nextOpen ? (dropdown.dataset.vqDropdown || '') : '';
+        if (!nextOpen) flushPendingAnalysisRender();
+      };
+      dropdown.querySelectorAll('.vq43-dropdown-option').forEach((option) => {
+        option.onclick = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          setAnalysisFilter(dropdown.dataset.vqDropdown, option.dataset.value || '');
+        };
+      });
+    });
+  }
+
+  // 축소된 Cell별 Score도 확대 화면과 동일하게 마우스/키보드로 이미지를 연다.
+  function bindInlineScoreChartControls(shell) {
+    $$('.vq43-analysis-scatter .vq43-scatter-point', shell).forEach((dot) => {
+      const open = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openScorePointImage(dot.dataset.vqPointKey || '');
+      };
+      dot.addEventListener('click', open);
+      dot.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') open(event);
+      });
+    });
+  }
+
+  function bindPageControls() {
+    const shell = $('#vq43-shell');
+    if (!shell) return;
+
+    $$('[data-vq-action]', shell).forEach((control) => {
+      control.onclick = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        runAction(control);
+      };
+    });
+    $$('[data-history-chart-start]', shell).forEach(input => {
+      input.onclick = () => { try { input.showPicker?.(); } catch (_) {} };
+      input.onkeydown = event => event.stopPropagation();
+      input.onchange = () => changeHistoryChartWindow(input.dataset.historyChartStart, 'date', input.value);
+    });
+    $$('[data-naming-key="mode"]', shell).forEach(select => {
+      select.onchange = () => {
+        const input = select.closest('fieldset')?.querySelector('[data-naming-key="tokenIndex"]');
+        if (input) input.disabled = select.value !== 'token';
+      };
+    });
+    const namingImport = $('#vq43-naming-import', shell);
+    if (namingImport) namingImport.onchange = () => importNamingProfileFile(namingImport);
+    $$('.vq43-history-point', shell).forEach(point => {
+      point.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); runAction(point); } };
+    });
+    bindAnalysisDropdowns();
+    bindInlineScoreChartControls(shell);
+    applyMainDashboardLayout();
+
+    const cutoffInput = $('#vq43-score-cutoff', shell);
+    if (cutoffInput) {
+      cutoffInput.onchange = () => {
+        state.analysisScoreCutoff = clampScore(cutoffInput.value, 0.80);
+        cutoffInput.value = state.analysisScoreCutoff.toFixed(2);
+      };
+    }
+
+    const actualNgExclusionInput = $('#vq43-actual-ng-exclusion-score', shell);
+    if (actualNgExclusionInput) {
+      const syncActualNgExclusion = () => {
+        state.actualNgOtherToolExclusionScore = clampScore(actualNgExclusionInput.value, 0.80);
+        actualNgExclusionInput.value = state.actualNgOtherToolExclusionScore.toFixed(2);
+        rebuildModel(false); renderAnalysis();
+        bindPageControls();
+      };
+      actualNgExclusionInput.onchange = syncActualNgExclusion;
+      actualNgExclusionInput.onkeydown = (event) => {
+        event.stopPropagation();
+        if (event.key === 'Enter') { event.preventDefault(); syncActualNgExclusion(); }
+      };
+      actualNgExclusionInput.onclick = (event) => event.stopPropagation();
+    }
+
+    $$('.vq43-threshold-input', shell).forEach((input) => {
+      let timer = null;
+      const commit = (restoreFocus = false) => {
+        const position = input.dataset.position;
+        const tool = input.dataset.tool;
+        if (!position || !tool) return;
+        const raw = Number(input.value);
+        if (!Number.isFinite(raw)) return;
+        const value = clampScore(raw, 0.50);
+        setThreshold(position, tool, value);
+        rebuildModel();
+        if (restoreFocus) {
+          requestAnimationFrame(() => {
+            const next = $(`.vq43-threshold-input[data-position="${CSS.escape(position)}"][data-tool="${CSS.escape(tool)}"]`);
+            if (next) {
+              next.focus({ preventScroll: true });
+              try { next.select(); } catch (_) { /* number inputs may not expose selection APIs */ }
+            }
+          });
+        }
+      };
+      input.oninput = () => {
+        const raw = Number(input.value);
+        input.classList.toggle('invalid', input.value !== '' && (!Number.isFinite(raw) || raw < 0.50 || raw > 1.00));
+        clearTimeout(timer);
+        if (Number.isFinite(raw) && raw >= 0.50 && raw <= 1.00) timer = setTimeout(() => commit(true), 900);
+      };
+      input.onchange = () => {
+        clearTimeout(timer);
+        commit(false);
+      };
+      input.onkeydown = (event) => {
+        event.stopPropagation();
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          clearTimeout(timer);
+          commit(false);
+        }
+      };
+      input.onclick = (event) => event.stopPropagation();
+    });
+
+    // data-sim-field는 입력 요소뿐 아니라 경로 '선택' 버튼에도 붙어 있습니다.
+    // 버튼까지 여기서 onclick을 덮어쓰면 simulation-browse 액션이 사라지므로
+    // 실제 편집 가능한 입력 요소에만 값 동기화 핸들러를 연결합니다.
+    $$('input[data-sim-field], select[data-sim-field], textarea[data-sim-field]', shell).forEach((input) => {
+      const sync = () => syncSimulationField(input);
+      const syncWorkspaceEdit = (refresh = false) => {
+        sync();
+        const field = input.dataset.simField || '';
+        const key = input.dataset.simKey || '';
+        if (input.dataset.simScope === 'position' && key && (field === 'greenWorkspacePath' || field === 'blueWorkspacePath')) {
+          const kind = field.startsWith('blue') ? 'blue' : 'green';
+          const current = ensureSimulationForm().positions?.[key];
+          if (current) {
+            const info = kind === 'blue' ? current.blueWorkspaceInfo : current.greenWorkspaceInfo;
+            if (info && workspacePathMatches(info.path, input.value)) return;
+            if (kind === 'blue') current.blueWorkspaceInfo = null; else current.greenWorkspaceInfo = null;
+            clearWorkspaceInspectStatus(key, kind, false);
+            persistSimulationForm();
+            if (refresh) refreshWorkspaceInspectionUi(key, kind);
+          }
+        }
+      };
+      if (input.type === 'checkbox' || input.tagName === 'SELECT') {
+        input.oninput = null;
+        input.onchange = sync;
+      } else {
+        const workspacePath = input.dataset.simField === 'greenWorkspacePath' || input.dataset.simField === 'blueWorkspacePath';
+        input.oninput = workspacePath ? () => syncWorkspaceEdit(false) : sync;
+        input.onchange = workspacePath ? () => syncWorkspaceEdit(true) : sync;
+      }
+      input.onclick = (event) => event.stopPropagation();
+      input.onkeydown = (event) => event.stopPropagation();
+    });
+    $$('input[data-sim-active-position]', shell).forEach((input) => {
+      input.onchange = () => syncSimulationActiveCheckbox(input);
+      input.onclick = (event) => event.stopPropagation();
+    });
+    $$('input[data-position-name-key]', shell).forEach((input) => {
+      input.onkeydown = (event) => {
+        event.stopPropagation();
+        if (event.key === 'Enter') { event.preventDefault(); input.blur(); }
+      };
+      input.onchange = () => renameCustomPosition(input.dataset.positionNameKey || '', input.value);
+      ['pointerdown','mousedown','mouseup','click'].forEach(type => input.addEventListener(type, (event) => event.stopPropagation()));
+    });
+    ['#vq43-new-position-name','#vq43-sim-new-position-name'].forEach((selector) => {
+      const input = $(selector, shell);
+      if (!input) return;
+      ['pointerdown','mousedown','mouseup','click'].forEach(type => input.addEventListener(type, (event) => event.stopPropagation()));
+      input.onkeydown = (event) => {
+        event.stopPropagation();
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          if (selector.includes('sim-')) addSimulationPosition(); else addCustomPosition();
+        }
+      };
+    });
+    bindSimulationComplexControls();
+    bindHistoryControls(shell);
+    applySimulationTooltips(shell);
+    applySimulationLockDom();
+  }
+
+  const SIMULATION_TOOLTIPS = {
+    outputRoot:'Simulation 결과와 CSV를 저장할 로컬 폴더입니다.',
+    greenWorkspacePath:'Green Tool이 포함된 VPDL Runtime Workspace 파일입니다.',
+    blueWorkspacePath:'Locate Blue Tool이 포함된 VPDL Runtime Workspace 파일입니다.',
+    greenImageRoot:'Green 검사에 사용할 원본 이미지 폴더입니다.',
+    blueImageRoot:'Blue Crop에 사용할 원본 이미지 폴더입니다.',
+    greenStreamName:'Green Tool을 실행할 Workspace Stream입니다.',
+    blueStreamName:'Blue Tool을 실행할 Workspace Stream입니다.',
+    blueToolName:'Crop 기준점을 찾는 Blue Tool 이름입니다.',
+    cellIdCsvPath:'비워두면 전체 이미지를 검사하며, 지정하면 CSV의 Cell ID만 검사합니다.',
+    keywordMode:'공통 입력 폴더에서 파일명 키워드로 Position 이미지를 구분합니다.',
+    keywordInputRoot:'Keyword 모드가 공통으로 검색할 이미지 루트 폴더입니다.',
+    useGpu:'켜면 지정한 NVIDIA GPU로 VPDL Tool을 실행합니다.',
+    gpuDevices:'사용할 GPU 장치 번호입니다. 여러 장치는 쉼표로 구분합니다.',
+    parallelPositions:'활성 Position마다 독립 Runtime Worker를 준비해 동시에 검사합니다.',
+    autoDistributeGpu:'Agent가 감지한 NVIDIA GPU 번호를 Position Worker에 순서대로 균등 배분합니다.',
+    maxParallelPositions:'동시에 실행할 Position Worker의 최대 개수입니다. 1~10 범위에서 제한합니다.',
+    disableTensorRt:'Green 단독 검사에서 TensorRT를 끕니다. GPU별 최적화 문제를 구분하는 호환 옵션이며 속도·Score가 달라질 수 있습니다. 원본 Workspace는 저장하지 않으며 검사 후 다시 로드해야 합니다.',
+    detailedDiagnostics:'단계별 실행 로그를 서버 내부에 저장합니다. 독립 Green 검사는 원본 SDK 생성자를 유지하며 SDK debug 옵션은 강제하지 않습니다. 기존 실행 방식에서는 SDK debug 로그도 켭니다. 로그 경로는 Agent logs의 cognex-sdk-log-locations.txt에서 확인하세요. 경로 정보가 포함되며 변경 후 Runtime File Load가 필요합니다.',
+    disableOptimizedGpuMemory:'Green 단독 검사에서 GPU 메모리 선할당을 0으로 명시합니다. Green Standard 메모리 문제를 비교하는 선택 옵션이며 해결을 보장하지 않습니다. Workspace와 드라이버는 변경하지 않습니다. 변경 후 Runtime File Load가 필요합니다.',
+    freshRuntime:'Green 단독 검사 시작 때 Runtime을 새로 열어 사전 로드 재사용 영향을 구분합니다. GPU 선택은 유지하며 검사 후 다시 로드해야 합니다.',
+    originalProcess:'Green 검사를 독립 프로세스에서 원본 DL_Simulation 방식으로 실행합니다. Runtime File Load는 구성 확인용이며 검사 시 새로 로드합니다. 저장된 Workspace 설정을 그대로 사용하고 TensorRT·메모리 변경 옵션은 적용하지 않습니다. 검사 종료 후 Runtime File Load를 다시 누르세요.',
+    jpegQuality:'저장 JPEG 품질입니다. 1~100 범위입니다.',
+    printEvery:'이 수만큼 처리할 때마다 상세 결과와 진행률을 Web으로 전송합니다.',
+    keepSubfolders:'입력 폴더의 하위 디렉터리 구조를 출력에도 유지합니다.',
+    saveAsJpeg:'켜면 Blue Crop 결과를 JPEG(.jpg)로 저장하고 JPEG Quality 값을 적용합니다. 끄면 원본 확장자 기준으로 저장합니다.',
+    skipExisting:'켜면 같은 출력 경로에 Crop 파일이 이미 있을 때 Blue Crop을 다시 계산·저장하지 않습니다. 원본 또는 Crop 조건을 바꿨다면 끄고 다시 실행하세요.',
+    heatmapImageSave:'Green 단독 검사에서만 NG 원본 위에 HeatMap을 합성해 결과 폴더에 저장합니다. 원본 파일은 변경하지 않습니다.',
+    forceJet:'회색 HeatMap을 Jet 컬러맵으로 변환해 표시합니다.',
+    heatmapAlpha:'원본 이미지 위 HeatMap의 투명도 비율입니다.',
+    heatmapAlphaCut:'이 밝기보다 낮은 HeatMap 픽셀을 투명하게 처리합니다.',
+    cropWidth:'Blue 기준점을 중심으로 자를 이미지 너비입니다.',
+    cropHeight:'Blue 기준점을 중심으로 자를 이미지 높이입니다.',
+    expectedXMin:'정상으로 인정할 p1-p2 X 거리의 최솟값입니다.',
+    expectedXMax:'정상으로 인정할 p1-p2 X 거리의 최댓값입니다.',
+    maxYDiff:'정상으로 인정할 p1-p2 Y 거리 차이의 최댓값입니다.',
+    fallbackShiftX:'Blue 기준점 검출 실패 시 사용할 X 이동값입니다.',
+    fallbackShiftY:'Blue 기준점 검출 실패 시 사용할 Y 이동값입니다.',
+    previewRoiX:'미리보기 ROI의 시작 X 좌표입니다.',
+    previewRoiY:'미리보기 ROI의 시작 Y 좌표입니다.',
+    previewRoiW:'미리보기 ROI 너비입니다.',
+    previewRoiH:'미리보기 ROI 높이입니다.',
+    sampleImagePath:'Fallback Crop과 ROI를 확인할 샘플 이미지입니다.',
+    selected:'제거할 Tool 행을 선택합니다.',
+    toolName:'Workspace Stream 안의 실제 Green Tool 이름입니다.',
+    threshold:'이 점수 기준으로 Tool의 OK/NG를 판정합니다.',
+    judgement:'이 Tool이 NG일 때 적용할 최종 판정 이름입니다.',
+    priority:'여러 Tool이 NG일 때 우선 적용할 판정 순서입니다.',
+    name:'결과 CSV와 화면에 표시할 판정 이름입니다.'
+  };
+
+  function applySimulationTooltips(root = document) {
+    if (state.page !== 'simulation') return;
+    $$('input,select,textarea,button,label.vq43-sim-check', root).forEach((element) => {
+      if (!element.closest('.vq43-sim-page')) return;
+      const input = element.matches('label.vq43-sim-check') ? element.querySelector('input') : element;
+      const field = input?.dataset.simFallbackField || input?.dataset.simToolField || input?.dataset.simJudgementField || input?.dataset.simField;
+      const action = element.dataset.vqAction;
+      const originalGreen = state.simulationMode === 'green' && ensureSimulationForm().green.originalProcess;
+      const actionText = action === 'simulation-runtime-load' ? (originalGreen ? '선택한 Workspace 구성을 확인합니다. 검사는 독립 프로세스에서 새 Runtime으로 실행합니다.' : '선택한 Workspace를 VPDL Runtime에 실제로 로드해 Simulation 시작 시 재사용합니다.')
+        : action === 'simulation-start' ? (originalGreen ? '독립 Green 프로세스에서 Runtime 생성·Workspace 로드 후 검사를 시작합니다.' : '사전 로드된 Runtime으로 즉시 Simulation을 시작합니다.')
+        : action === 'simulation-tool-remove' ? '선택 열에 체크된 Tool 행을 설정에서 삭제합니다.'
+        : action === 'simulation-browse' ? 'Windows 파일 또는 폴더 선택 창을 엽니다.' : '';
+      const text = element.dataset.vqTooltip || input?.dataset.vqTooltip || SIMULATION_TOOLTIPS[field] || actionText;
+      if (!text) return;
+      element.dataset.vqTooltip = text;
+      if (element.dataset.vqTooltipBound === '1') return;
+      element.dataset.vqTooltipBound = '1';
+      element.addEventListener('pointerenter', () => showSimulationTooltip(element));
+      element.addEventListener('pointerleave', hideSimulationTooltip);
+      element.addEventListener('focus', () => showSimulationTooltip(element));
+      element.addEventListener('blur', hideSimulationTooltip);
+    });
+  }
+
+  function showSimulationTooltip(element) {
+    const tooltip = $('#vq43-param-tooltip');
+    const text = element?.dataset?.vqTooltip;
+    if (!tooltip || !text) return;
+    tooltip.textContent = text;
+    tooltip.classList.add('show');
+    const rect = element.getBoundingClientRect();
+    const maxLeft = Math.max(12, window.innerWidth - tooltip.offsetWidth - 12);
+    tooltip.style.left = `${Math.max(12, Math.min(maxLeft, rect.left))}px`;
+    const above = rect.top - tooltip.offsetHeight - 9;
+    tooltip.style.top = `${above >= 8 ? above : Math.min(window.innerHeight - tooltip.offsetHeight - 8, rect.bottom + 9)}px`;
+  }
+
+  function hideSimulationTooltip() {
+    $('#vq43-param-tooltip')?.classList.remove('show');
+  }
+
+  function handleDelegatedClick(event) {
+    const hostLoadControl = event.target.closest?.('.vq43-actions button, .vq43-actions label');
+    if (hostLoadControl) {
+      const label = (hostLoadControl.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/^(Input Cell ID|Load Folder|Load Files)/i.test(label)) setPage('classification');
+    }
+
+    // body[data-vq-page]는 현재 화면을 CSS에 알리는 상태값이다. 이를 navigation으로
+    // 오인하면 Simulation 내부의 모든 click이 setPage()를 호출해 전체 DOM을 교체한다.
+    const pageButton = event.target.closest?.('.vq43-nav-item[data-vq-page]');
+    if (pageButton) {
+      event.preventDefault();
+      setPage(pageButton.dataset.vqPage);
+      return;
+    }
+    const actionTarget = event.target.closest?.('[data-vq-action]');
+    if (!actionTarget) return;
+    event.preventDefault();
+    runAction(actionTarget);
+  }
+
+  function handleDelegatedChange(event) {
+    if (event.target.id === 'vq43-analysis-tool') state.analysisTool = event.target.value;
+    else if (event.target.id === 'vq43-analysis-scope') state.analysisScope = event.target.value;
+    else if (event.target.id === 'vq43-analysis-position') state.analysisPosition = event.target.value;
+    else return;
+    renderAnalysis();
+  }
+
+  function openDatabase() {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME, { keyPath: 'key' });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error('IndexedDB open failed.'));
+      request.onblocked = () => reject(new Error('IndexedDB가 다른 탭에서 사용 중입니다.'));
+    });
+  }
+
+  function requestPromise(request) {
+    return new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error('IndexedDB request failed.'));
+    });
+  }
+
+  function transactionDone(transaction) {
+    return new Promise((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error('IndexedDB transaction failed.'));
+      transaction.onabort = () => reject(transaction.error || new Error('IndexedDB transaction aborted.'));
+    });
+  }
+
+  async function saveHandle(key, handle) {
+    const db = await openDatabase();
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put({ key, handle, name: handle?.name || '', updatedAt: Date.now() });
+      await transactionDone(tx);
+    } finally { db.close(); }
+  }
+
+  async function loadHandleByKey(key) {
+    const db = await openDatabase();
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const value = await requestPromise(tx.objectStore(STORE_NAME).get(key));
+      await transactionDone(tx);
+      return value?.handle || null;
+    } finally { db.close(); }
+  }
+
+  async function deleteHandle(key) {
+    const db = await openDatabase();
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).delete(key);
+      await transactionDone(tx);
+    } finally { db.close(); }
+  }
+
+  async function clearHandles() {
+    const db = await openDatabase();
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).clear();
+      await transactionDone(tx);
+    } finally { db.close(); }
+  }
+
+  async function loadHandles() {
+    const db = await openDatabase();
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const values = await requestPromise(tx.objectStore(STORE_NAME).getAll());
+      await transactionDone(tx);
+      return values || [];
+    } finally { db.close(); }
+  }
+
+  async function hasPermission(handle) {
+    if (!handle?.queryPermission) return true;
+    return (await handle.queryPermission({ mode: 'read' })) === 'granted';
+  }
+
+  const ANALYSIS_SNAPSHOT_KEY = 'analysis-snapshot-v1';
+  let snapshotReady = false, snapshotTimer = null, snapshotWrites = Promise.resolve();
+  function scheduleAnalysisSnapshot() {
+    if (!snapshotReady || state.simulationLiveActive) return;
+    clearTimeout(snapshotTimer);
+    snapshotTimer = setTimeout(async () => { if (state.simulationLiveActive) return; try { await saveAnalysisSnapshot(); } catch (error) { showToast('분석 정보 보관 실패: ' + error.message, true); } }, 500);
+  }
+  function saveAnalysisSnapshot() {
+    clearTimeout(snapshotTimer);
+    const remote=state.remoteAnalysis;
+    const reference=remote ? {analysisId:remote.analysisId,runId:remote.runId,inputs:remote.inputs,filePaths:remote.filePaths,excludedPositions:remote.excludedPositions,saved:!!remote.saved,live:!!remote.live} : null;
+    const data = structuredClone({ remoteAnalysis:reference,resultInputs:state.resultInputs, ngImages:state.ngImages,
+      ngRootName:state.ngRootName, ngFolderNames:state.ngFolderNames, ngWarnings:state.ngWarnings,
+      thresholds:state.thresholds, dashboardDate:state.dashboardDate, page:state.page });
+    const write = snapshotWrites.catch(()=>{}).then(()=>saveHandle(ANALYSIS_SNAPSHOT_KEY, data));
+    snapshotWrites = write;
+    return write;
+  }
+
+  async function restoreInputs() {
+    try {
+      const handles = await loadHandles();
+      const snapshot = handles.find(item=>item.key===ANALYSIS_SNAPSHOT_KEY)?.handle;
+      if (snapshot?.resultInputs && Array.isArray(snapshot.ngImages)) {
+        Object.assign(state, snapshot);
+        state.simulationLiveActive = false;
+        if(state.remoteAnalysis){state.remoteAnalysis.needsRestore=true;if(state.remoteAnalysis.live)state.simulationLiveRunId=state.remoteAnalysis.runId;}
+        return;
+      }
+      for (const position of positionNames()) {
+        const saved = handles.find((item) => item.key === `${RESULT_PREFIX}${position}`);
+        if (saved?.handle) {
+          if (!(await hasPermission(saved.handle))) state.restoreWarnings.push(`${position}: 저장된 결과 파일 권한이 해제되어 다시 선택해야 합니다.`);
+          else {
+            try {
+              const file = await saved.handle.getFile();
+              state.resultInputs[position] = await parsePositionFile(file, position, saved.handle);
+            } catch (error) { state.restoreWarnings.push(`${position}: ${error.message || '복원 실패'}`); }
+          }
+        }
+      }
+
+      const ngSaved = handles.find((item) => item.key === NG_ROOT_KEY);
+      if (ngSaved?.handle) {
+        if (await hasPermission(ngSaved.handle)) {
+          try {
+            const scanned = await scanNgDirectory(ngSaved.handle, false);
+            state.ngRootName = scanned.rootName;
+            state.ngImages = scanned.images;
+            state.ngWarnings = scanned.warnings;
+            positionNames().forEach(position => {
+              if (scanned.images.some(image => image.position === position)) state.ngFolderNames[position] = `${scanned.rootName} / ${position}`;
+            });
+          } catch (error) { state.restoreWarnings.push(error.message || '실제 NG 폴더 복원 실패'); }
+        } else {
+          state.ngRootName = ngSaved.name || '';
+          state.restoreWarnings.push('저장된 실제 NG 폴더 권한이 해제되어 다시 선택해야 합니다.');
+        }
+      }
+
+      for (const position of positionNames()) {
+        const saved = handles.find((item) => item.key === `${NG_POSITION_PREFIX}${position}`);
+        if (!saved?.handle) continue;
+        if (!(await hasPermission(saved.handle))) {
+          state.restoreWarnings.push(`${position}: 저장된 실제 NG 폴더 권한이 해제되어 다시 선택해야 합니다.`);
+          continue;
+        }
+        try {
+          const scanned = await scanNgDirectoryForPosition(saved.handle, position, false);
+          state.ngImages = state.ngImages.filter(image => image.position !== position).concat(scanned.images);
+          state.ngFolderNames[position] = scanned.rootName;
+          state.ngWarnings.push(...scanned.warnings.map(w => `${position}: ${w}`));
+        } catch (error) { state.restoreWarnings.push(`${position}: ${error.message || '실제 NG 폴더 복원 실패'}`); }
+      }
+    } catch (error) {
+      console.error(error);
+    } finally {
+      snapshotReady = true;
+      state.initialized = true;
+      rebuildModel();
+      setPage(state.page);
+    }
+  }
+
+  function parseCsv(text) {
+    const rows = [];
+    let row = [], cell = '', quoted = false, closed = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const char = text[i], next = text[i + 1];
+      if (char === '"') {
+        if (quoted && next === '"') { cell += '"'; i += 1; }
+        else if (quoted) { quoted = false; closed = true; }
+        else {
+          if (closed || cell.length) throw new Error('CSV 따옴표 형식이 잘못되었습니다.');
+          quoted = true;
+        }
+      } else if (!quoted && char === ',') {
+        row.push(cell); cell = ''; closed = false;
+      } else if (!quoted && (char === '\n' || char === '\r')) {
+        if (char === '\r' && next === '\n') i += 1;
+        row.push(cell); cell = ''; closed = false;
+        if (row.some((item) => String(item).trim())) rows.push(row);
+        row = [];
+      } else {
+        if (closed) throw new Error('CSV 닫는 따옴표 뒤의 문자가 잘못되었습니다.');
+        cell += char;
+      }
+    }
+    if (quoted) throw new Error('CSV 따옴표가 닫히지 않았습니다.');
+    row.push(cell);
+    if (row.some((item) => String(item).trim())) rows.push(row);
+    return rows;
+  }
+
+  function columnIndex(letters) {
+    let value = 0;
+    for (const char of letters.toUpperCase()) value = value * 26 + char.charCodeAt(0) - 64;
+    return value - 1;
+  }
+
+  async function parseXlsx(file) {
+    if (!window.JSZip) throw new Error('XLSX 모듈을 불러오지 못했습니다.');
+    const zip = await window.JSZip.loadAsync(await file.arrayBuffer());
+    const workbookText = await zip.file('xl/workbook.xml')?.async('text');
+    const relsText = await zip.file('xl/_rels/workbook.xml.rels')?.async('text');
+    if (!workbookText || !relsText) throw new Error('XLSX workbook 정보를 읽을 수 없습니다.');
+    const parser = new DOMParser();
+    const workbookDoc = parser.parseFromString(workbookText, 'application/xml');
+    const relsDoc = parser.parseFromString(relsText, 'application/xml');
+    const firstSheet = workbookDoc.querySelector('sheet');
+    const relId = firstSheet?.getAttribute('r:id') || firstSheet?.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+    const relationship = Array.from(relsDoc.querySelectorAll('Relationship')).find((node) => node.getAttribute('Id') === relId);
+    const target = relationship?.getAttribute('Target');
+    if (!target) throw new Error('XLSX 첫 시트 경로를 찾지 못했습니다.');
+    const shared = [];
+    const sharedText = await zip.file('xl/sharedStrings.xml')?.async('text');
+    if (sharedText) {
+      const sharedDoc = parser.parseFromString(sharedText, 'application/xml');
+      Array.from(sharedDoc.querySelectorAll('si')).forEach((node) => shared.push(Array.from(node.querySelectorAll('t')).map((part) => part.textContent || '').join('')));
+    }
+    let sheetPath = target.replace(/^\//, '');
+    if (!sheetPath.startsWith('xl/')) sheetPath = `xl/${sheetPath.replace(/^\.\//, '')}`;
+    const sheetText = await zip.file(sheetPath)?.async('text');
+    if (!sheetText) throw new Error('XLSX 첫 시트를 읽지 못했습니다.');
+    const sheetDoc = parser.parseFromString(sheetText, 'application/xml');
+    const rows = [];
+    Array.from(sheetDoc.querySelectorAll('sheetData > row')).forEach((rowNode) => {
+      const output = [];
+      Array.from(rowNode.children).filter((node) => node.localName === 'c').forEach((cellNode) => {
+        const reference = cellNode.getAttribute('r') || 'A1';
+        const letters = reference.match(/[A-Z]+/i)?.[0] || 'A';
+        const index = columnIndex(letters);
+        const type = cellNode.getAttribute('t') || '';
+        const valueNode = Array.from(cellNode.children).find((node) => node.localName === 'v');
+        const inlineNode = Array.from(cellNode.querySelectorAll('is t')).map((node) => node.textContent || '').join('');
+        const raw = valueNode?.textContent ?? inlineNode;
+        let value = raw;
+        if (type === 's') value = shared[Number(raw)] ?? '';
+        else if (type === 'b') value = raw === '1';
+        else if (!['inlineStr', 'str'].includes(type) && raw !== '' && Number.isFinite(Number(raw))) value = Number(raw);
+        while (output.length <= index) output.push('');
+        output[index] = value;
+      });
+      if (output.some((item) => String(item ?? '').trim())) rows.push(output);
+    });
+    return rows;
+  }
+
+  async function parseTableFile(file) {
+    const ext = file.name.split('.').pop().toLowerCase();
+    if (ext === 'xlsx') return parseXlsx(file);
+    if (ext === 'csv') {
+      const buffer = await file.arrayBuffer();
+      let text = new TextDecoder('utf-8').decode(buffer);
+      if (text.includes('\uFFFD')) {
+        try { text = new TextDecoder('euc-kr').decode(buffer); } catch (_) { /* keep UTF-8 */ }
+      }
+      return parseCsv(text.replace(/^\uFEFF/, ''));
+    }
+    throw new Error('CSV 또는 XLSX 파일만 지원합니다.');
+  }
+
+  function csvFullPathValue(value) {
+    const path = String(value ?? '').trim().replace(/^"|"$/g, '');
+    // 드라이브 경로와 UNC만 FullPath로 인정한다. 일반적인 "Path" 열의 짧은 값은 오인하지 않는다.
+    return /^[a-z]:[\\/]/i.test(path) || /^\\\\[^\\]+\\[^\\]+/.test(path) ? path : '';
+  }
+
+  function findFullPathColumn(keys) {
+    const aliases = new Set(['fullpath','imagepath','filepath','sourceimagepath','sourcefilepath']);
+    return keys.findIndex((key) => aliases.has(key));
+  }
+
+  function findProcessedPathColumn(keys) {
+    const aliases = new Set(['processedpath','greeninputpath','bluecroppath','croppath']);
+    return keys.findIndex((key) => aliases.has(key));
+  }
+
+  async function parsePositionFile(file, selectedPosition, handle) {
+    const table = await parseTableFile(file);
+    const headerRow = table.findIndex((row) => row.some((value) => normalizeHeaderKey(value) === 'cellid') && row.some((value) => normalizeHeaderKey(value) === 'total_result'));
+    if (headerRow < 0) throw new Error('Cell ID와 Total_result 열을 찾지 못했습니다.');
+    const headers = table[headerRow].map(normalizeHeader);
+    const keys = headers.map(normalizeHeaderKey);
+    if (new Set(keys).size !== keys.length) throw new Error('CSV/XLSX 열 이름이 중복되었습니다.');
+    const cellIndex = keys.indexOf('cellid');
+    const positionIndex = keys.indexOf('position');
+    const totalIndex = keys.indexOf('total_result');
+    const fullPathIndex = findFullPathColumn(keys);
+    const processedPathIndex = findProcessedPathColumn(keys);
+    const timestampIndex = keys.findIndex(key => ['capturetimestamp','capture_timestamp','datetime','timestamp'].includes(key));
+    const dateIndex = keys.findIndex(key => ['date','capturedate','capture_date'].includes(key));
+    const timeIndex = keys.findIndex(key => ['time','capturetime','capture_time'].includes(key));
+    const resultColumns = [];
+    const scoreMap = new Map();
+    headers.forEach((header, index) => {
+      const resultMatch = header.match(/^(.*?)_result$/i);
+      if (resultMatch && normalizeHeaderKey(header) !== 'total_result') resultColumns.push({ tool: resultMatch[1].trim(), index });
+      const scoreMatch = header.match(/^(.*?)_score$/i);
+      if (scoreMatch) scoreMap.set(scoreMatch[1].trim().toLowerCase(), index);
+    });
+    const warnings = [];
+    if (!resultColumns.length) warnings.push('Tool별 *_result 열이 없습니다.');
+    let invalidCell = 0, mismatch = 0;
+    const rows = [];
+    table.slice(headerRow + 1).forEach((row, offset) => {
+      if (!row.some((value) => String(value ?? '').trim())) return;
+      if (/\.csv$/i.test(file.name) && row.length !== headers.length) throw new Error(`CSV ${headerRow + offset + 2}행의 열 수가 일치하지 않습니다.`);
+      const cellId = extractCellId(row[cellIndex]);
+      if (!cellId) { invalidCell += 1; return; }
+      const inFilePosition = positionIndex >= 0 ? normalizePosition(row[positionIndex]) : null;
+      if (inFilePosition && inFilePosition !== selectedPosition) mismatch += 1;
+      const tools = {};
+      resultColumns.forEach((column) => {
+        const scoreIndex = scoreMap.get(column.tool.toLowerCase());
+        tools[column.tool] = { tool: column.tool, result: normalizeResult(row[column.index]), score: scoreIndex === undefined ? null : parseCsvScore(row[scoreIndex]) };
+      });
+      const dateValue = dateIndex >= 0 ? String(row[dateIndex] || '').trim() : '';
+      const timeValue = timeIndex >= 0 ? String(row[timeIndex] || '').trim() : '';
+      const captureTimestamp = strictCaptureTimestamp(timestampIndex >= 0 ? row[timestampIndex] : '') ||
+        (fullPathIndex >= 0 && csvFullPathValue(row[fullPathIndex]) && !(keys.includes('inspectiondate') || /^\d{4}-\d{2}-\d{2}$/.test(dateValue)) ? '' :
+          strictCaptureTimestamp(dateValue && timeValue ? dateValue + (dateValue.includes('-') ? 'T' : '_') + timeValue : dateValue));
+      const metadata = {};
+      for (const [field, column] of Object.entries({ workspaceType:'workspacetype', workspaceName:'workspacename', workspaceKey:'workspacekey' })) {
+        const index = keys.indexOf(column);
+        metadata[field] = index >= 0 ? String(row[index] ?? '') : '';
+      }
+      rows.push({ ...metadata, captureTimestamp, sourceFileName: file.name, sourceRowNumber: headerRow + offset + 2, fullPath: fullPathIndex >= 0 ? csvFullPathValue(row[fullPathIndex]) : '', processedPath: processedPathIndex >= 0 ? csvFullPathValue(row[processedPathIndex]) : '', cellId, position: selectedPosition, totalResult: normalizeResult(row[totalIndex]), tools });
+    });
+    if (invalidCell) warnings.push(`Cell ID 추출 실패 ${numberText(invalidCell)}행 제외`);
+    if (mismatch) warnings.push(`Position 불일치 ${numberText(mismatch)}행을 ${selectedPosition}으로 처리`);
+    if (!rows.length) warnings.push('분석 가능한 데이터가 없습니다.');
+    return { position: selectedPosition, fileName: file.name, fileSize: file.size, rows, warnings, handle, updatedAt: Date.now() };
+  }
+
+  async function analysisApi(path, body, timeout = 30000) {
+    const result = await agentFetch(`/api/analysis/${path}`, {method:'POST', body, timeout});
+    if (!result?.ok) throw Object.assign(new Error(result?.error || '분석 요청 실패'), {busy:!!result?.busy});
+    return result;
+  }
+
+  async function waitAnalysisOperation(started, onProgress = null) {
+    let status = started;
+    const operationId = started.operationId;
+    while (status.running) {
+      if (onProgress) onProgress(status);
+      await new Promise(resolve=>setTimeout(resolve, 250));
+      status = await analysisApi('status', {analysisId:started.analysisId}, 8000);
+      if (operationId && status.operationId !== operationId) throw new Error('분석 요청이 교체되었습니다. 현재 결과를 다시 조회하세요.');
+    }
+    if (!status.completed) throw new Error(status.error || '분석을 완료하지 못했습니다.');
+    return status;
+  }
+
+  async function agentAnalysisOperation(path, body, onProgress) {
+    const started = await analysisApi(path, body);
+    return waitAnalysisOperation(started, onProgress);
+  }
+
+  function emptyRemoteModel(data) {
+    return {...data, records:[], misses:[], duplicates:[], recordMap:new Map(), actualMap:new Map(),
+      detectedActual:new Set(), resultCellIdSamples:[], actualCellIdSamples:[]};
+  }
+
+  async function syncAgentActualNg(analysisId) {
+    const batchId = crypto.randomUUID().replaceAll('-', '');
+    await analysisApi('actual-ng', {analysisId,batchId,action:'begin'});
+    for (let offset=0; offset<state.ngImages.length; offset+=1000) {
+      const actualNg=state.ngImages.slice(offset,offset+1000).map(image=>({
+        day:dashboardDateForImage(image),cell:image.cellId,position:image.position,
+        path:image.fullPath || image.relativePath || image.name || '',wildcard:!!image.csvOnly
+      }));
+      await analysisApi('actual-ng', {analysisId,batchId,action:'append',actualNg});
+    }
+    await analysisApi('actual-ng', {analysisId,batchId,action:'commit'});
+  }
+
+  async function fetchAgentDashboard(analysisId, date='') {
+    const status=await agentAnalysisOperation('dashboard',{analysisId,date,exclusionThreshold:state.actualNgOtherToolExclusionScore});
+    return emptyRemoteModel(status.result);
+  }
+
+  async function chooseAgentResultFiles(position) {
+    if (state.loading) return;
+    const previous=state.remoteAnalysis;
+    try {
+      const picked=await requestSimulationPicker('/api/pick/file',{fileType:'csv',multiple:true});
+      const chosen=picked?.paths?.length ? picked.paths : picked?.path ? [picked.path] : [];
+      if (!picked?.ok || !chosen.length) return;
+      if((previous?.live || (!previous && Object.values(state.resultInputs).some(input=>input?.rows?.length))) && !window.confirm('선택한 CSV로 현재 분석 결과를 교체합니다. 원본 로그와 저장한 DB 이력은 유지됩니다. 계속할까요?'))return;
+      state.loading=`result:${position}`;renderSettings();
+      const progressBar=document.createElement('div');progressBar.id='vq43-analysis-import-progress';progressBar.className='vq43-agent-import-progress';
+      progressBar.innerHTML='<span>CSV 분석을 준비하고 있습니다…</span><button class="vq43-btn">취소</button>';document.body.append(progressBar);
+      const inputs={...(previous?.inputs || {}),[position]:chosen};
+      const excludedPositions=(previous?.excludedPositions||[]).filter(value=>value!==position);
+      const filePaths=[...new Set(Object.values(inputs).flat())];
+      const filePositions=Object.fromEntries(Object.entries(inputs).flatMap(([key,paths])=>paths.map(path=>[path,key])));
+      const imported=await agentAnalysisOperation('import/start',{
+        filePaths,filePositions,excludedPositions,options:{defaultPosition:position,namingProfile:state.namingProfile,webVersion:VERSION,mode:'csv-analysis'}
+      }, status=>{
+        const progress=$('#vq43-analysis-import-progress');
+        if(progress){progress.querySelector('span').textContent=`읽기 ${numberText(status.imported)}행 · 집계 ${numberText(status.projectedCursor)}행`;
+          progress.querySelector('button').onclick=()=>analysisApi('cancel',{analysisId:status.analysisId}).catch(error=>showToast(error.message,true));}
+      });
+      await syncAgentActualNg(imported.analysisId);
+      const thresholds=Object.entries(state.thresholds).map(([key,value])=>{const split=key.indexOf('|');return {position:key.slice(0,split),tool:key.slice(split+1),value};});
+      await agentAnalysisOperation('thresholds',{analysisId:imported.analysisId,thresholds});
+      const model=await fetchAgentDashboard(imported.analysisId);
+      // Publish only after the entire import and projection succeed. The old view survives failure.
+      state.remoteAnalysis={analysisId:imported.analysisId,runId:imported.runId,inputs,filePaths,excludedPositions};
+      state.resultInputs=Object.fromEntries(model.positionSummaries.filter(p=>p.input).map(p=>[p.position,{
+        position:p.position,remote:true,rowCount:p.rawRows ?? p.total,rows:[],warnings:[],fileName:filePaths.map(p=>p.split(/[\\/]/).pop()).join(', '),updatedAt:Date.now()
+      }]));
+      state.dashboardDate='';state.model=model;state.dashboardModel=model;
+      state.remoteAnalysis.dateWindow=(await analysisApi('dates',{analysisId:imported.analysisId})).page;
+      if(!model.tools.includes(state.analysisTool))state.analysisTool=model.tools[0]||'';
+      await loadAgentMissPage();
+      scheduleAnalysisSnapshot();
+      showToast(`${numberText(model.rawRowCount)}행을 에이전트에서 분석했습니다.`);
+    } catch(error) {showToast(`결과 파일 분석 실패: ${error.message}`,true);}
+    finally {$('#vq43-analysis-import-progress')?.remove();state.loading='';renderSettings();}
+  }
+
+  async function loadAgentMissPage(afterDay='',afterCell='') {
+    const remote=state.remoteAnalysis;if(!remote)return;
+    const positions=(state.dashboardModel || state.model)?.positionSummaries || [];
+    if(!positions.some(p=>p.position===state.selectedMissPosition))state.selectedMissPosition=positions[0]?.position||'';
+    const position=state.selectedMissPosition;
+    const selection=`${state.dashboardDate}|${position}`;
+    if(remote.missSelection!==selection){remote.missSelection=selection;remote.missCursors=[];}
+    if(!afterDay&&!afterCell)remote.missCursors=[];
+    const response=await analysisApi('misses',{analysisId:remote.analysisId,date:state.dashboardDate,position,afterDay,afterCell,pageSize:100});
+    if(state.remoteAnalysis!==remote || selection!==`${state.dashboardDate}|${state.selectedMissPosition}`)return;
+    remote.missPage=response.page;
+    remote.missCursor={day:afterDay,cell:afterCell};
+    const model=state.dashboardModel || state.model;
+    model.misses=(response.page?.records || []).map(row=>{
+      const key=datedResultKey(row.position,row.cellId,row.day);
+      const record={key,cellId:row.cellId,position:row.position,totalResult:'OK',tools:Object.fromEntries((row.tools||[]).map(tool=>[tool.tool,tool])),sourceRows:[]};
+      return {key,day:row.day,position:row.position,cellId:row.cellId,record,images:[]};
+    });
+  }
+
+  async function changeAgentMissPage(direction) {
+    const remote=state.remoteAnalysis;if(!remote||remote.missLoading)return false;
+    const stack=remote.missCursors||[];
+    if(direction>0&&!remote.missPage?.hasMore)return false;
+    if(direction<0&&!stack.length)return false;
+    remote.missLoading=true;
+    try{
+      const cursor=direction>0?{day:remote.missPage.nextDay,cell:remote.missPage.nextCell}:stack[stack.length-1];
+      const nextStack=direction>0?[...stack,remote.missCursor]:stack.slice(0,-1);
+      await loadAgentMissPage(cursor.day,cursor.cell);
+      remote.missCursors=nextStack;renderCurrentPage();return true;
+    }catch(error){showToast(error.message,true);return false;}
+    finally{remote.missLoading=false;}
+  }
+
+  async function hydrateAgentMiss(miss, afterId=null) {
+    if(miss.hydrated&&afterId===null)return miss;
+    const remote=state.remoteAnalysis;
+    const response=await analysisApi('detail',{analysisId:remote.analysisId,day:miss.day,cellId:miss.cellId,position:miss.position,afterId:afterId||0,pageSize:200});
+    if(state.remoteAnalysis!==remote)return null;
+    const page=response.page;
+    miss.record.sourceRows=(page.records||[]).map(row=>({...row,tools:Object.fromEntries((row.tools||[]).map(tool=>[tool.tool,tool]))}));
+    // Keep original FileSystem handles so excluding an image remains available.
+    miss.images=state.ngImages.filter(image=>image.position===miss.position&&image.cellId===miss.cellId&&(image.csvOnly||dashboardDateForImage(image)===miss.day));
+    miss.hydrated=true;miss.detailPage=page;miss.detailCursor=afterId||0;
+    return miss;
+  }
+
+  async function refreshAgentDashboard({actual=true,thresholds=true}={}) {
+    const remote=state.remoteAnalysis;if(!remote)return;
+    // Queue one update at a time and coalesce rapid edits into the newest requested state.
+    remote.revision=(remote.revision||0)+1;
+    remote.syncActual=remote.syncActual||actual;remote.syncThresholds=remote.syncThresholds||thresholds;
+    if(remote.refreshing)return remote.refreshing;
+    remote.refreshing=(async()=>{
+      remote.error='';
+      let applied=-1;
+      while(state.remoteAnalysis===remote && applied!==remote.revision) {
+        const revision=remote.revision;
+        await waitAnalysisOperation(await analysisApi('status',{analysisId:remote.analysisId}));
+        if(remote.syncActual){remote.syncActual=false;
+          if(remote.actualInput!==state.ngImages||remote.actualInputCount!==state.ngImages.length){await syncAgentActualNg(remote.analysisId);remote.actualInput=state.ngImages;remote.actualInputCount=state.ngImages.length;}}
+        if(remote.syncThresholds){
+          remote.syncThresholds=false;
+          const values=Object.entries(state.thresholds).map(([key,value])=>{const split=key.indexOf('|');return {position:key.slice(0,split),tool:key.slice(split+1),value};});
+          const signature=JSON.stringify(values);
+          if(remote.thresholdSignature!==signature){await agentAnalysisOperation('thresholds',{analysisId:remote.analysisId,thresholds:values});remote.thresholdSignature=signature;}
+        }
+        const full=await fetchAgentDashboard(remote.analysisId);
+        const selected=state.dashboardDate?await fetchAgentDashboard(remote.analysisId,state.dashboardDate):full;
+        if(revision!==remote.revision)continue;
+        state.model=full;state.dashboardModel=selected;if(!full.tools.includes(state.analysisTool))state.analysisTool=full.tools[0]||'';await loadAgentMissPage();applied=revision;remote.needsRestore=false;
+        remote.dateWindow=(await analysisApi('dates',{analysisId:remote.analysisId,dateStart:remote.dateWindow?.start ?? -1})).page;
+        scheduleAnalysisSnapshot();if(state.page!=='classification')renderCurrentPage();
+      }
+    })().catch(error=>{remote.error=error.message;showToast(`분석 갱신 실패: ${error.message}`,true);}).finally(()=>{remote.refreshing=null;if(state.remoteAnalysis===remote&&state.page==='analysis'&&!remote.error)renderCurrentPage();});
+    return remote.refreshing;
+  }
+
+  async function chooseResultFile(position, legacyExcel=false) {
+    if(!legacyExcel&&state.simulationAgent.analysisApiVersion>=1)return chooseAgentResultFiles(position);
+    if (state.loading) return;
+    try {
+      let file, handle;
+      if (window.showOpenFilePicker) {
+        try {
+          [handle] = await window.showOpenFilePicker({ multiple: false, types: [{ description: 'Simulation Result', accept: { 'text/csv': ['.csv'], 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'] } }] });
+          file = await handle.getFile();
+        } catch (error) {
+          if (error.name === 'AbortError') return;
+          throw error;
+        }
+      } else file = await pickFile('.csv,.xlsx');
+      state.loading = `result:${position}`;
+      renderSettings();
+      if(file.size>50*1024*1024)throw new Error('50MB를 초과하는 결과 파일은 Agent CSV 분석을 사용해 주세요. Excel은 CSV로 저장한 뒤 여러 파일을 함께 선택할 수 있습니다.');
+      const parsed=await parsePositionFile(file, position, handle);
+      if(state.remoteAnalysis){
+        if(!window.confirm('Excel 브라우저 분석으로 전환하여 현재 대시보드 입력을 교체합니다. 원본 파일과 저장한 DB 이력은 유지됩니다. 계속할까요?'))return;
+        state.remoteAnalysis=null;state.resultInputs={};
+      }
+      state.resultInputs[position] = parsed;
+      if (handle) await saveHandle(`${RESULT_PREFIX}${position}`, handle);
+      state.dashboardDate = '';
+      rebuildModel();
+      showToast(`${position} 결과 파일 ${numberText(state.resultInputs[position].rows.length)}행을 불러왔습니다.`);
+    } catch (error) {
+      console.error(error);
+      showToast(`결과 파일을 읽지 못했습니다: ${error.message || error}`, true);
+    } finally {
+      state.loading = '';
+      renderSettings();
+    }
+  }
+
+  function pickFile(accept, directory = false) {
+    return new Promise((resolve, reject) => {
+      const input = document.createElement('input');
+      input.type = 'file'; input.accept = accept || ''; input.multiple = directory;
+      if (directory) { input.webkitdirectory = true; input.setAttribute('directory', ''); }
+      input.onchange = () => directory ? resolve(Array.from(input.files || [])) : resolve(input.files?.[0]);
+      input.oncancel = () => reject(new DOMException('Cancelled', 'AbortError'));
+      input.click();
+    });
+  }
+
+  async function removeResultInput(position) {
+    if(state.remoteAnalysis){
+      const previous=state.remoteAnalysis;
+      if(state.simulationProgress?.running)return showToast('시뮬레이션 완료 후 입력을 제거할 수 있습니다.',true);
+      if(state.loading)return;
+      state.loading=`result:${position}`;renderSettings();
+      try{
+        const done=await agentAnalysisOperation('remove-position',{analysisId:previous.analysisId,position});
+        const inputs={...previous.inputs};delete inputs[position];
+        state.remoteAnalysis={analysisId:done.analysisId,runId:done.runId,inputs,filePaths:[...new Set(Object.values(inputs).flat())],excludedPositions:[...new Set([...(previous.excludedPositions||[]),position])]};
+        state.dashboardDate='';delete state.resultInputs[position];
+        await refreshAgentDashboard();
+      }catch(error){state.remoteAnalysis=previous;showToast(`입력 제거 실패: ${error.message}`,true);}
+      finally{state.loading='';renderSettings();}return;
+    }
+    delete state.resultInputs[position];
+    try { await deleteHandle(`${RESULT_PREFIX}${position}`); } catch (error) { console.error(error); }
+    state.dashboardDate = '';
+    rebuildModel();
+    renderSettings();
+  }
+
+  function dashboardHistoryContext() {
+    if(state.remoteAnalysis)return {inputs:Object.values(state.resultInputs),runId:state.remoteAnalysis.runId,saved:!!state.remoteAnalysis.saved,
+      disabled:!analysisRecordCount(state.model)||!!state.simulationProgress?.running||state.historyImporting||!!state.remoteAnalysis.saved};
+    const inputs = Object.values(state.resultInputs || {}).filter(input=>input?.rows?.length);
+    const runId = inputs[0]?.simulationRunId || '';
+    const exactRun = !!runId && inputs.every(input=>input.simulationRunId === runId) && state.simulationProgress?.simulationRunId === runId;
+    const savedInputs = state.historySavedInputs || [];
+    const saved = (exactRun && state.simulationProgress.historyDecision === 'saved') || (inputs.length > 0 && savedInputs.length === inputs.length && inputs.every(input=>savedInputs.some(s=>s.input === input && s.rows === input.rows && s.count === input.rows.length)));
+    const incomplete = inputs.some(input=>input.fileName === 'LIVE Simulation' && !input.simulationRunId);
+    return {inputs,runId:exactRun ? runId : '',saved,disabled:!inputs.length || state.simulationProgress?.running || state.historyImporting || saved || incomplete};
+  }
+
+  function dashboardHistorySaveButton() {
+    const context = dashboardHistoryContext();
+    return `<button class="vq43-btn vq43-btn-green" data-vq-action="save-dashboard-history" ${context.disabled?'disabled':''}>${state.historyImporting?'DB 저장 중…':context.saved?'DB 저장 완료':'현재 결과 DB 저장'}</button>`;
+  }
+
+  async function saveDashboardHistory() {
+    if(state.remoteAnalysis)return saveAgentAnalysisHistory();
+    const context = dashboardHistoryContext();
+    if (context.disabled) return;
+    if (!context.runId) return saveCsvAnalysisHistory();
+    state.historyImporting = true; renderCurrentPage();
+    try {
+      const response = await agentFetch('/api/simulation/history-decision',{method:'POST',timeout:120000,body:{runId:context.runId,decision:'save'}});
+      if (!response?.ok || response.historyDecision !== 'saved') throw new Error(response?.error || 'Agent 업데이트 후 다시 저장하세요.');
+      if (state.simulationProgress?.simulationRunId === context.runId) state.simulationProgress.historyDecision = 'saved';
+      state.historyLoaded = false;
+      offerSimulationHistorySave(state.simulationProgress);
+      showToast('현재 시뮬레이션 결과를 검사 이력 DB에 저장했습니다.');
+    } catch (error) { showToast(`DB 저장 실패: ${error.message}`,true); }
+    finally { state.historyImporting = false; renderCurrentPage(); }
+  }
+
+  async function saveCsvAnalysisHistory() {
+    if(state.remoteAnalysis)return saveAgentAnalysisHistory();
+    if (state.historyImporting) return;
+    const inputs = Object.values(state.resultInputs || {}).filter((input) => Array.isArray(input?.rows) && input.rows.length);
+    const total = inputs.reduce((sum, input) => sum + input.rows.length, 0);
+    if (!total) return showToast('SQLite에 저장할 CSV 분석 행이 없습니다.', true);
+
+    const importId = `csv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const sourceName = inputs.map((input) => input.fileName || input.position || 'CSV').join(' / ').slice(0, 500);
+    const toRecord = (row) => ({
+      sourceFileName:String(row.sourceFileName || ''), sourceRowNumber:Number(row.sourceRowNumber || 0),
+      fullPath:String(row.fullPath || ''), processedPath:String(row.processedPath || ''), cellId:String(row.cellId || ''), position:String(row.position || ''),
+      totalResult:String(row.totalResult || ''), judgement:String(row.judgement || ''),
+      captureTimestamp:String(row.captureTimestamp || ''), workspaceType:String(row.workspaceType || ''), workspaceName:String(row.workspaceName || ''), workspaceKey:String(row.workspaceKey || ''),
+      tools:Object.values(row.tools || {}).map((tool) => ({ tool:String(tool.tool || ''), result:String(tool.result || ''), score:Number.isFinite(tool.score) ? tool.score : null, overlayPath:String(tool.overlayPath || '') }))
+    });
+    let saved = 0;
+    let started = false;
+    state.historyImporting = true;
+    renderCurrentPage();
+    try {
+      let batch = [];
+      const send = async (records, complete = false) => {
+        const response = await agentFetch('/api/history/import', {
+          method:'POST', timeout:60000,
+          body:{ importId, begin:!started, complete, sourceName, mode:'csv-analysis', webVersion:VERSION, namingProfile:state.namingProfile, records }
+        });
+        if (!response?.ok) throw new Error(response?.error || 'CSV 이력 저장 응답을 확인하지 못했습니다.');
+        started = true;
+        saved = Number(response.saved || saved + records.length);
+      };
+      for (const input of inputs) {
+        for (const row of input.rows) {
+          batch.push(toRecord(row));
+          if (batch.length >= 200) { await send(batch); batch = []; }
+        }
+      }
+      await send(batch, true);
+      state.historyLoaded = false;
+      state.historySavedInputs = inputs.map(input=>({input,rows:input.rows,count:input.rows.length}));
+      showToast(`CSV 분석 이력 ${numberText(saved)}행을 SQLite에 저장했습니다. 원본 이미지는 복사하지 않고 경로만 기록합니다.`);
+    } catch (error) {
+      console.error(error);
+      showToast(`SQLite 이력 저장 실패: ${error.message || error}`, true);
+    } finally {
+      state.historyImporting = false;
+      renderCurrentPage();
+    }
+  }
+
+  async function chooseNgFolder() {
+    if (state.loading) return;
+    try {
+      state.loading = 'ng'; renderSettings();
+      if (window.showDirectoryPicker) {
+        let handle;
+        try { handle = await window.showDirectoryPicker({ mode: 'read' }); }
+        catch (error) { if (error.name === 'AbortError') return; throw error; }
+        const scanned = await scanNgDirectory(handle, true);
+        state.ngRootName = scanned.rootName; state.ngImages = scanned.images; state.ngWarnings = scanned.warnings;
+        state.ngFolderNames = {};
+        positionNames().forEach(position => {
+          if (scanned.images.some(image => image.position === position)) state.ngFolderNames[position] = `${scanned.rootName} / ${position}`;
+        });
+        await saveHandle(NG_ROOT_KEY, handle);
+        for (const position of positionNames()) {
+          try { for (const entry of await loadHandles()) if (entry.key===`${NG_POSITION_PREFIX}${position}` || entry.key.startsWith(`${NG_POSITION_PREFIX}${position}:`)) await deleteHandle(entry.key); } catch (_) { }
+        }
+      } else {
+        const files = await pickFile('image/*', true);
+        const scanned = scanNgFiles(files);
+        state.ngRootName = scanned.rootName; state.ngImages = scanned.images; state.ngWarnings = [...scanned.warnings, '새로고침 후 NG 폴더를 다시 선택해야 할 수 있습니다.'];
+        state.ngFolderNames = {};
+        positionNames().forEach(position => {
+          if (scanned.images.some(image => image.position === position)) state.ngFolderNames[position] = `${scanned.rootName} / ${position}`;
+        });
+      }
+      rebuildModel();
+      showToast(`실제 NG 이미지 ${numberText(state.ngImages.length)}개를 불러왔습니다.`);
+    } catch (error) {
+      if (error.name !== 'AbortError') { console.error(error); showToast(`NG 폴더를 읽지 못했습니다: ${error.message || error}`, true); }
+    } finally { state.loading = ''; renderSettings(); }
+  }
+
+  async function scanNgDirectory(rootHandle, requestPermission = true) {
+    if (rootHandle.queryPermission) {
+      let permission = await rootHandle.queryPermission({ mode: 'read' });
+      if (permission !== 'granted' && requestPermission && rootHandle.requestPermission) permission = await rootHandle.requestPermission({ mode: 'read' });
+      if (permission !== 'granted') throw new Error('실제 NG 폴더 접근 권한이 없습니다.');
+    }
+    const images = [], warnings = [];
+    // Index matching Cell IDs without reading image bytes; retain every date and image.
+    // 실제 NG 원본을 미리 getFile()로 읽지 않아 대용량 루트의 메모리/지연을 크게 줄인다.
+    const pendingTargets = actualNgTargetKeys();
+    const limitToLoadedResults = pendingTargets.size > 0;
+    let invalidCell = 0, unknownPosition = 0;
+    async function walk(directory, parts) {
+      for await (const [name, handle] of directory.entries()) {
+        const next = [...parts, name];
+        if (handle.kind === 'directory') {
+          if (name.toUpperCase() === 'DELET') continue;
+          await walk(handle, next);
+        }
+        else if (handle.kind === 'file' && IMG_RE.test(name)) {
+          const position = next.map(normalizePosition).find(Boolean);
+          if (!position) { unknownPosition += 1; continue; }
+          const cellId = extractCellId(name) || extractCellId(next.join('/'));
+          if (!cellId) { invalidCell += 1; continue; }
+          const targetKey = resultKey(position, cellId);
+          if (limitToLoadedResults && !pendingTargets.has(targetKey)) continue;
+          const relativePath = normalizePath(next.join('/'));
+          images.push({ key: `${position}|${cellId}|${relativePath.toLowerCase()}`, position, cellId, fileHandle:handle, relativePath });
+        }
+      }
+    }
+    await walk(rootHandle, [rootHandle.name || '']);
+    if (invalidCell) warnings.push(`Cell ID 추출 실패 이미지 ${numberText(invalidCell)}개 제외`);
+    if (unknownPosition) warnings.push(`Position 폴더 밖 이미지 ${numberText(unknownPosition)}개 제외`);
+    if (limitToLoadedResults) warnings.push(`불러온 결과 CSV에 있는 Cell ID만 빠르게 색인했습니다 (${numberText(images.length)}개).`);
+    if (!images.length) warnings.push('분석 가능한 실제 NG 이미지가 없습니다.');
+    images.forEach((image) => { image.actualNg = true; image.rootHandleKey = NG_ROOT_KEY; });
+    return { rootName: rootHandle.name || 'NG Images', images, warnings };
+  }
+
+
+  async function scanNgDirectoryForPosition(rootHandle, position, requestPermission = true) {
+    if (!position) throw new Error('Position이 없습니다.');
+    if (rootHandle.queryPermission) {
+      let permission = await rootHandle.queryPermission({ mode:'read' });
+      if (permission !== 'granted' && requestPermission && rootHandle.requestPermission) permission = await rootHandle.requestPermission({ mode:'read' });
+      if (permission !== 'granted') throw new Error('실제 NG 폴더 접근 권한이 없습니다.');
+    }
+    const images = [], warnings = [];
+    const pendingTargets = actualNgTargetKeys(position);
+    const limitToLoadedResults = pendingTargets.size > 0;
+    let invalidCell = 0;
+    async function walk(directory, parts) {
+      for await (const [name, handle] of directory.entries()) {
+        const next = [...parts, name];
+        if (handle.kind === 'directory') {
+          if (name.toUpperCase() === 'DELET') continue;
+          await walk(handle, next);
+        }
+        else if (handle.kind === 'file' && IMG_RE.test(name)) {
+          const cellId = extractCellId(name) || extractCellId(next.join('/'));
+          if (!cellId) { invalidCell += 1; continue; }
+          const targetKey = resultKey(position, cellId);
+          if (limitToLoadedResults && !pendingTargets.has(targetKey)) continue;
+          const relativePath = normalizePath(next.join('/'));
+          images.push({ key:`${position}|${cellId}|${relativePath.toLowerCase()}`, position, cellId, fileHandle:handle, relativePath });
+        }
+      }
+    }
+    await walk(rootHandle, [rootHandle.name || '']);
+    if (invalidCell) warnings.push(`Cell ID 추출 실패 이미지 ${numberText(invalidCell)}개 제외`);
+    if (limitToLoadedResults) warnings.push(`불러온 결과 CSV에 있는 Cell ID만 빠르게 색인했습니다 (${numberText(images.length)}개).`);
+    if (!images.length) warnings.push('분석 가능한 실제 NG 이미지가 없습니다.');
+    images.forEach((image) => { image.actualNg = true; image.rootHandleKey = `${NG_POSITION_PREFIX}${position}`; });
+    return { rootName:rootHandle.name || position, images, warnings };
+  }
+
+  function actualNgTargetKeys(position = '') {
+    const targets = new Set();
+    Object.entries(state.resultInputs || {}).forEach(([name, input]) => {
+      if (position && name !== position) return;
+      (input?.rows || []).forEach((row) => {
+        const cellId = String(row?.cellId || '').trim().toUpperCase();
+        const rowPosition = normalizePosition(row?.position) || name;
+        if (cellId && rowPosition) targets.add(resultKey(rowPosition, cellId));
+      });
+    });
+    return targets;
+  }
+
+  function csvNgImagesForRows(images, rows) {
+    const targets = new Map(images.filter(image=>image.csvOnly).map(image=>[resultKey(image.position,image.cellId),image]));
+    if (!targets.size) return images;
+    const expanded = new Map();
+    const matched = new Set();
+    rows.forEach(row=>{
+      const target = targets.get(resultKey(row.position,row.cellId));
+      if (!target) return;
+      matched.add(resultKey(row.position,row.cellId));
+      const key=analysisRowKey(row);
+      expanded.set(key,{...target,key:`csv:${key}`,captureTimestamp:dashboardDateForRow(row)});
+    });
+    return images.filter(image=>!image.csvOnly || !matched.has(resultKey(image.position,image.cellId))).concat([...expanded.values()]);
+  }
+  async function importNgCellCsv(file, position) {
+    const table = await parseTableFile(file);
+    const column = (table[0] || []).findIndex(value=>String(value).trim().replace(/^\uFEFF/,'').toLowerCase()==='cell id');
+    if (column < 0) throw new Error('첫 행에 Cell ID 열이 필요합니다.');
+    const ids = [...new Set(table.slice(1).map(row=>String(row[column] ?? '').trim()).filter(Boolean))];
+    if (!ids.length) throw new Error('Cell ID 데이터가 없습니다.');
+    const images = ids.map(cellId=>({key:`csv:${position}|${cellId}`,position,cellId,csvOnly:true,actualNg:true,sourceFileName:file.name}));
+    state.ngImages = [...new Map([...state.ngImages,...images].map(image=>[image.key,image])).values()];
+    state.ngFolderNames[position]=[state.ngFolderNames[position],file.name].filter(Boolean).join(' / ');
+    rebuildModel();
+    await saveAnalysisSnapshot();
+    return ids.length;
+  }
+  async function chooseNgCellCsv(position) {
+    if (!position || state.loading) return;
+    try {
+      const file=await pickFile('.csv'); if (!file) return;
+      const count=await importNgCellCsv(file,position);
+      showToast(`${position}: 실제 NG Cell ID ${numberText(count)}개를 추가했습니다.`);
+    } catch(error) { if(error.name!=='AbortError') showToast(error.message || String(error),true); }
+  }
+
+  async function chooseNgPositionFolder(position) {
+    if (!position || state.loading) return;
+    try {
+      state.loading = `ng:${position}`;
+      renderSettings(); bindPageControls();
+      let handle;
+      if (window.showDirectoryPicker) {
+        try { handle = await window.showDirectoryPicker({ mode:'read' }); }
+        catch (error) { if (error.name === 'AbortError') return; throw error; }
+        const saved = await loadHandles();
+        const existing = [];
+        for (const entry of saved.filter(entry=>(entry.key===`${NG_POSITION_PREFIX}${position}` || entry.key.startsWith(`${NG_POSITION_PREFIX}${position}:`)))) {
+          if (entry.handle?.isSameEntry && await entry.handle.isSameEntry(handle)) existing.push(entry.key);
+        }
+        const rootKey = existing[0] || `${NG_POSITION_PREFIX}${position}:${crypto.randomUUID()}`;
+        const scanned = await scanNgDirectoryForPosition(handle, position, true);
+        scanned.images.forEach(image=>{image.rootHandleKey=rootKey;image.key=`${rootKey}|${image.key}`;});
+        state.ngImages = state.ngImages.filter(image=>!existing.includes(image.rootHandleKey)).concat(scanned.images);
+        state.ngFolderNames[position] = [...new Set([state.ngFolderNames[position],scanned.rootName].filter(Boolean))].join(' / ');
+        if (!state.ngRootName) state.ngRootName = 'Position별 개별 폴더';
+        state.ngWarnings.push(...scanned.warnings.map(w=>`${position}: ${w}`));
+        await saveHandle(rootKey, handle);
+      } else {
+        const files = await pickFile('image/*', true);
+        const scanned = scanNgFilesForPosition(files, position);
+        state.ngImages = [...new Map([...state.ngImages,...scanned.images].map(image=>[image.key,image])).values()];
+        state.ngFolderNames[position] = [state.ngFolderNames[position],scanned.rootName].filter(Boolean).join(" / ");
+        if (!state.ngRootName) state.ngRootName = 'Position별 개별 폴더';
+        state.ngWarnings = state.ngWarnings.filter(w => !String(w).startsWith(`${position}:`)).concat(scanned.warnings.map(w => `${position}: ${w}`));
+      }
+      rebuildModel();
+      showToast(`${position} 실제 NG 이미지 ${numberText(state.ngImages.filter(x => x.position === position).length)}개를 불러왔습니다.`);
+    } catch (error) {
+      if (error.name !== 'AbortError') { console.error(error); showToast(`${position} NG 폴더를 읽지 못했습니다: ${error.message || error}`, true); }
+    } finally {
+      state.loading = '';
+      renderSettings(); bindPageControls();
+    }
+  }
+
+  async function removeNgPositionFolder(position) {
+    if (!position) return;
+    state.ngImages = state.ngImages.filter(image => image.position !== position);
+    delete state.ngFolderNames[position];
+    state.ngWarnings = state.ngWarnings.filter(w => !String(w).startsWith(`${position}:`));
+    try { for (const entry of await loadHandles()) if (entry.key===`${NG_POSITION_PREFIX}${position}` || entry.key.startsWith(`${NG_POSITION_PREFIX}${position}:`)) await deleteHandle(entry.key); } catch (_) { }
+    rebuildModel();
+    renderSettings(); bindPageControls();
+  }
+
+  function scanNgFilesForPosition(files, position) {
+    const images = [], warnings = [];
+    let invalidCell = 0;
+    files.forEach(file => {
+      const relativePath = normalizePath(file.webkitRelativePath || file.name);
+      const cellId = extractCellId(file.name) || extractCellId(relativePath);
+      if (!cellId) { invalidCell += 1; return; }
+      images.push({ key:`${position}|${cellId}|${relativePath.toLowerCase()}`, position, cellId, file, relativePath });
+    });
+    if (invalidCell) warnings.push(`Cell ID 추출 실패 이미지 ${numberText(invalidCell)}개 제외`);
+    const firstPath = files[0]?.webkitRelativePath || '';
+    return { rootName:firstPath.split('/')[0] || position, images, warnings };
+  }
+
+  function scanNgFiles(files) {
+    const images = [], warnings = [];
+    let invalidCell = 0, unknownPosition = 0;
+    files.forEach((file) => {
+      const relativePath = normalizePath(file.webkitRelativePath || file.name);
+      const position = relativePath.split('/').map(normalizePosition).find(Boolean);
+      if (!position) { unknownPosition += 1; return; }
+      const cellId = extractCellId(file.name) || extractCellId(relativePath);
+      if (!cellId) { invalidCell += 1; return; }
+      images.push({ key: `${position}|${cellId}|${relativePath.toLowerCase()}`, position, cellId, file, relativePath });
+    });
+    if (invalidCell) warnings.push(`Cell ID 추출 실패 이미지 ${numberText(invalidCell)}개 제외`);
+    if (unknownPosition) warnings.push(`Position 폴더 밖 이미지 ${numberText(unknownPosition)}개 제외`);
+    const firstPath = files[0]?.webkitRelativePath || '';
+    return { rootName: firstPath.split('/')[0] || 'NG Images', images, warnings };
+  }
+
+  async function clearAnalysisInputs() {
+    if (!window.confirm('Position 결과 파일과 실제 NG 이미지 설정을 모두 초기화할까요?')) return;
+    state.remoteAnalysis=null;
+    state.resultInputs = {}; state.ngRootName = ''; state.ngImages = []; state.ngFolderNames = {}; state.ngWarnings = []; state.restoreWarnings = [];
+    try { await clearHandles(); } catch (error) { console.error(error); }
+    state.dashboardDate = '';
+    rebuildModel(); renderSettings();
+  }
+
+  function aggregateRows(rows) {
+    const groups = new Map();
+    rows.forEach((row) => {
+      const key = analysisRowKey(row);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    });
+    return Array.from(groups.entries()).map(([key, sourceRows]) => {
+      const toolNames = [...new Set(sourceRows.flatMap((row) => Object.keys(row.tools)))];
+      const tools = {};
+      toolNames.forEach((tool) => {
+        const observations = sourceRows.map((row) => row.tools[tool]).filter(Boolean);
+        const baseResult = observations.some((item) => item.result === 'NG') ? 'NG' : observations.some((item) => item.result === 'OK') ? 'OK' : 'UNKNOWN';
+        const scores = observations.map((item) => item.score).filter(Number.isFinite);
+        const ngScores = observations.filter((item) => item.result === 'NG' && Number.isFinite(item.score)).map((item) => item.score);
+        const okScores = observations.filter((item) => item.result === 'OK' && Number.isFinite(item.score)).map((item) => item.score);
+        const representative = baseResult === 'NG' ? ngScores : baseResult === 'OK' ? okScores : scores;
+        const overlayPath = observations.map((item) => String(item.overlayPath || '').trim()).find(Boolean) || '';
+        tools[tool] = {
+          tool,
+          baseResult,
+          result: baseResult,
+          scores,
+          ngScores,
+          okScores,
+          representativeScore: representative.length ? Math.min(...representative) : null,
+          overlayPath,
+          threshold: 0.50
+        };
+      });
+      const baseTotalResult = sourceRows.some((row) => row.totalResult === 'NG') ? 'NG' : sourceRows.some((row) => row.totalResult === 'OK') ? 'OK' : 'UNKNOWN';
+      return { key, cellId: sourceRows[0].cellId, position: sourceRows[0].position, baseTotalResult, totalResult: baseTotalResult, tools, sourceRows, duplicateCount: Math.max(0, sourceRows.length - 1) };
+    });
+  }
+
+  function applyThresholdSimulation(records) {
+    records.forEach((record) => {
+      Object.values(record.tools).forEach((tool) => {
+        const threshold = getThreshold(record.position, tool.tool);
+        tool.threshold = threshold;
+        if (tool.baseResult === 'NG') {
+          // CSV의 Score는 선택된 결과에 대한 confidence이므로, 원래 NG인 결과만 Threshold로 거릅니다.
+          // 원래 OK였던 결과를 NG로 뒤집지는 않습니다.
+          tool.result = tool.ngScores.length ? (tool.ngScores.some((score) => score >= threshold) ? 'NG' : 'OK') : 'NG';
+        } else {
+          tool.result = tool.baseResult;
+        }
+      });
+      const toolValues = Object.values(record.tools);
+      record.totalResult = toolValues.length
+        ? (toolValues.some((tool) => tool.result === 'NG') ? 'NG' : 'OK')
+        : record.baseTotalResult;
+    });
+  }
+
+  function buildAnalysisModel(rows, ngImages = state.ngImages) {
+    ngImages = csvNgImagesForRows(ngImages, rows);
+    const positions = positionNames();
+    const records = aggregateRows(rows);
+    applyThresholdSimulation(records);
+    const recordMap = new Map(records.map((record) => [record.key, record]));
+    const actualMap = new Map();
+    ngImages.forEach((image) => {
+      const key = analysisImageKey(image);
+      if (!actualMap.has(key)) actualMap.set(key, []);
+      actualMap.get(key).push(image);
+    });
+    const cells = new Map();
+    records.forEach((record) => {
+      const key = analysisCellKey(record);
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push(record);
+    });
+    const ngCellCount = Array.from(cells.values()).filter((items) => items.some((item) => item.totalResult === 'NG')).length;
+    const misses = [], detectedActual = new Set();
+    actualMap.forEach((images, key) => {
+      const record = recordMap.get(key);
+      if (!record) return;
+      if (record.totalResult === 'OK') misses.push({ key, cellId: record.cellId, position: record.position, record, images });
+      if (record.totalResult === 'NG') detectedActual.add(key);
+    });
+    misses.sort((a, b) => positions.indexOf(a.position) - positions.indexOf(b.position) || a.cellId.localeCompare(b.cellId));
+    const tools = [...new Set(records.flatMap((record) => Object.keys(record.tools)))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+    const positionSummaries = positions.map((position) => {
+      const positionRecords = records.filter((record) => record.position === position);
+      const actualKeys = Array.from(actualMap.keys()).filter((key) => key.startsWith(`${position}|`));
+      const ng = positionRecords.filter((record) => record.totalResult === 'NG').length;
+      const ok = positionRecords.filter((record) => record.totalResult === 'OK').length;
+      return { position, input: !!state.resultInputs[position], total: positionRecords.length, ng, ok, ngRate: positionRecords.length ? ng / positionRecords.length : 0, actualNg: actualKeys.length, detected: actualKeys.filter((key) => detectedActual.has(key)).length, misses: misses.filter((item) => item.position === position).length, unmatched: actualKeys.filter((key) => !recordMap.has(key)).length };
+    });
+    const positionToolSummaries = positions.map((position) => {
+      const positionRecords = records.filter((record) => record.position === position);
+      const positionNgRecords = positionRecords.filter((record) => record.totalResult === 'NG');
+      const positionTools = [...new Set(positionRecords.flatMap((record) => Object.keys(record.tools)))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+      return {
+        position,
+        input: !!state.resultInputs[position],
+        totalNg: positionNgRecords.length,
+        tools: positionTools.map((tool) => {
+          const ng = positionNgRecords.filter((record) => record.tools[tool]?.result === 'NG').length;
+          const actualMatchedRecords = positionRecords.filter((record) => actualMap.has(record.key));
+          const actualNgScores = actualNgScoreCandidates(actualMatchedRecords, tool, state.actualNgOtherToolExclusionScore);
+          return {
+            tool,
+            ng,
+            denominator: positionNgRecords.length,
+            rate: positionNgRecords.length ? ng / positionNgRecords.length : 0,
+            minNgScore: actualNgScores.eligible.length ? Math.min(...actualNgScores.eligible) : null,
+            excludedActualNgScoreCount: actualNgScores.excluded.length,
+            actualNgExclusionThreshold: actualNgScores.threshold,
+            threshold: getThreshold(position, tool)
+          };
+        })
+      };
+    });
+    const actualKeys = Array.from(actualMap.keys());
+    const matchedActualKeys = actualKeys.filter((key) => recordMap.has(key));
+    const unmatchedActualKeys = actualKeys.filter((key) => !recordMap.has(key));
+    const resultCellIdSamples = [...new Set(records.map((record) => record.cellId))].slice(0, 3);
+    const actualCellIdSamples = [...new Set(ngImages.map((image) => image.cellId))].slice(0, 3);
+    return {
+      records,
+      recordMap,
+      actualMap,
+      uniqueCellCount: cells.size,
+      ngCellCount,
+      ngCellRate: cells.size ? ngCellCount / cells.size : 0,
+      misses,
+      detectedActual,
+      tools,
+      positionSummaries,
+      positionToolSummaries,
+      actualUniqueCount: actualKeys.length,
+      matchedActualCount: matchedActualKeys.length,
+      unmatchedActualCount: unmatchedActualKeys.length,
+      resultCellIdSamples,
+      actualCellIdSamples,
+      duplicates: records.filter((record) => record.duplicateCount > 0)
+    };
+  }
+
+  function adjustLiveCount(map, key, delta) {
+    const next = Number(map.get(key) || 0) + delta;
+    if (next > 0) map.set(key, next);
+    else map.delete(key);
+    return next;
+  }
+
+  function livePositionStats(accumulator, position) {
+    if (!accumulator.positionStats.has(position)) {
+      accumulator.positionStats.set(position, {
+        total:0, ng:0, ok:0, toolRefs:new Map(), toolNg:new Map(),
+        matchedActual:new Set(), detectedActual:new Set(), misses:new Set()
+      });
+    }
+    return accumulator.positionStats.get(position);
+  }
+
+  function updateLiveCellStats(accumulator, cellId, isNg, delta) {
+    const previous = accumulator.cellStats.get(cellId) || { records:0, ng:0 };
+    const hadNg = previous.ng > 0;
+    const next = { records:previous.records + delta, ng:previous.ng + (isNg ? delta : 0) };
+    if (next.records > 0) accumulator.cellStats.set(cellId, next);
+    else accumulator.cellStats.delete(cellId);
+    const hasNg = next.records > 0 && next.ng > 0;
+    if (hadNg !== hasNg) accumulator.ngCellCount += hasNg ? 1 : -1;
+  }
+
+  function liveScoreBucket(accumulator, position, tool) {
+    const key = `${position}\u0000${tool}`;
+    if (!accumulator.actualScores.has(key)) {
+      accumulator.actualScores.set(key, {
+        eligible:new Map(), excluded:new Map(), eligibleMin:null,
+        eligibleCount:0, excludedCount:0
+      });
+    }
+    return accumulator.actualScores.get(key);
+  }
+
+  function adjustLiveScore(bucket, group, score, delta) {
+    if (!Number.isFinite(score)) return;
+    const values = bucket[group];
+    adjustLiveCount(values, score, delta);
+    const countKey = `${group}Count`;
+    bucket[countKey] = Math.max(0, Number(bucket[countKey] || 0) + delta);
+    if (group !== 'eligible') return;
+    if (delta > 0 && (!Number.isFinite(bucket.eligibleMin) || score < bucket.eligibleMin)) bucket.eligibleMin = score;
+    else if (delta < 0 && score === bucket.eligibleMin && !values.has(score)) {
+      bucket.eligibleMin = values.size ? Math.min(...values.keys()) : null;
+    }
+  }
+
+  function createLiveAnalysisAccumulator(ngImages = state.ngImages) {
+    const csvTargets = new Map((ngImages || []).filter(image=>image.csvOnly).map(image=>[resultKey(image.position,image.cellId),image]));
+    ngImages=csvNgImagesForRows(ngImages,Object.values(state.resultInputs).flatMap(input=>input.rows || []));
+    const actualMap = new Map(), actualCountByPosition = new Map();
+    (ngImages || []).forEach((image) => {
+      const key = analysisImageKey(image);
+      if (!actualMap.has(key)) {
+        actualMap.set(key, []);
+        adjustLiveCount(actualCountByPosition, image.position, 1);
+      }
+      actualMap.get(key).push(image);
+    });
+    return {
+      records:[], recordMap:new Map(), actualMap, csvTargets,
+      actualCountByPosition, positionStats:new Map(), globalToolRefs:new Map(),
+      cellStats:new Map(), ngCellCount:0, totalRecordNg:0, actualScores:new Map(),
+      matchedActual:new Set(), detectedActual:new Set(), missMap:new Map(),
+      duplicateMap:new Map(), resultCellIdSamples:[],
+      actualCellIdSamples:[...new Set((ngImages || []).map((image) => image.cellId))].slice(0, 3),
+      dashboardDates:new Map(), dashboardUnknownRows:0,
+      appendedRows:0
+    };
+  }
+
+  function updateLiveRecordContribution(accumulator, record, delta) {
+    const stats = livePositionStats(accumulator, record.position);
+    stats.total += delta;
+    if (record.totalResult === 'NG') stats.ng += delta;
+    if (record.totalResult === 'OK') stats.ok += delta;
+    if (record.totalResult === 'NG') accumulator.totalRecordNg += delta;
+    updateLiveCellStats(accumulator, analysisCellKey(record), record.totalResult === 'NG', delta);
+
+    Object.values(record.tools).forEach((tool) => {
+      adjustLiveCount(accumulator.globalToolRefs, tool.tool, delta);
+      adjustLiveCount(stats.toolRefs, tool.tool, delta);
+      if (record.totalResult === 'NG' && tool.result === 'NG') adjustLiveCount(stats.toolNg, tool.tool, delta);
+    });
+
+    if (record.duplicateCount > 0) {
+      if (delta > 0) accumulator.duplicateMap.set(record.key, record);
+      else accumulator.duplicateMap.delete(record.key);
+    }
+
+    if (!accumulator.actualMap.has(record.key)) return;
+    if (delta > 0) {
+      accumulator.matchedActual.add(record.key);
+      stats.matchedActual.add(record.key);
+      if (record.totalResult === 'NG') {
+        accumulator.detectedActual.add(record.key);
+        stats.detectedActual.add(record.key);
+      } else if (record.totalResult === 'OK') {
+        const miss = { key:record.key, cellId:record.cellId, position:record.position, record, images:accumulator.actualMap.get(record.key) };
+        accumulator.missMap.set(record.key, miss);
+        stats.misses.add(record.key);
+      }
+    } else {
+      accumulator.matchedActual.delete(record.key);
+      accumulator.detectedActual.delete(record.key);
+      accumulator.missMap.delete(record.key);
+      stats.matchedActual.delete(record.key);
+      stats.detectedActual.delete(record.key);
+      stats.misses.delete(record.key);
+    }
+
+    Object.keys(record.tools).forEach((tool) => {
+      const scores = actualNgScoreCandidates([record], tool, state.actualNgOtherToolExclusionScore);
+      const bucket = liveScoreBucket(accumulator, record.position, tool);
+      scores.eligible.forEach((score) => adjustLiveScore(bucket, 'eligible', score, delta));
+      scores.excluded.forEach((score) => adjustLiveScore(bucket, 'excluded', score, delta));
+    });
+  }
+
+  function appendRowToLiveDashboardDates(accumulator, row) {
+    const date = dashboardDateForRow(row);
+    if (!date) {
+      accumulator.dashboardUnknownRows += 1;
+      return;
+    }
+    if (!accumulator.dashboardDates.has(date))
+      accumulator.dashboardDates.set(date, { recordMap:new Map(), total:0, ng:0 });
+    const bucket = accumulator.dashboardDates.get(date);
+    const key = analysisRowKey(row);
+    const previous = bucket.recordMap.get(key);
+    const record = aggregateRows(previous ? previous.sourceRows.concat(row) : [row])[0];
+    applyThresholdSimulation([record]);
+    if (!previous) bucket.total += 1;
+    else if (previous.totalResult === 'NG') bucket.ng -= 1;
+    if (record.totalResult === 'NG') bucket.ng += 1;
+    bucket.recordMap.set(key, record);
+  }
+
+  function appendRowsToLiveAnalysisAccumulator(accumulator, rows) {
+    (rows || []).forEach((row) => {
+      appendRowToLiveDashboardDates(accumulator, row);
+      const key = analysisRowKey(row);
+      const target=accumulator.csvTargets?.get(resultKey(row.position,row.cellId));
+      if (target && !accumulator.actualMap.has(key)) {
+        const undated=resultKey(row.position,row.cellId);
+        const existing=accumulator.actualMap.get(undated);
+        if (key!==undated && existing?.every(image=>image.csvOnly) && !accumulator.recordMap.has(undated)) {
+          accumulator.actualMap.delete(undated);adjustLiveCount(accumulator.actualCountByPosition,row.position,-1);
+        }
+        accumulator.actualMap.set(key,[{...target,key:`csv:${key}`,captureTimestamp:dashboardDateForRow(row)}]);
+        adjustLiveCount(accumulator.actualCountByPosition,row.position,1);
+      }
+      const previous = accumulator.recordMap.get(key);
+      if (previous) updateLiveRecordContribution(accumulator, previous, -1);
+      const record = aggregateRows(previous ? previous.sourceRows.concat(row) : [row])[0];
+      applyThresholdSimulation([record]);
+      if (previous) {
+        Object.defineProperty(record, '_liveIndex', { value:previous._liveIndex, enumerable:false });
+        accumulator.records[previous._liveIndex] = record;
+      }
+      else {
+        Object.defineProperty(record, '_liveIndex', { value:accumulator.records.length, enumerable:false });
+        accumulator.records.push(record);
+        if (accumulator.resultCellIdSamples.length < 3 && !accumulator.resultCellIdSamples.includes(record.cellId))
+          accumulator.resultCellIdSamples.push(record.cellId);
+      }
+      accumulator.recordMap.set(key, record);
+      updateLiveRecordContribution(accumulator, record, 1);
+      accumulator.appendedRows += 1;
+    });
+  }
+
+  function liveAnalysisModel(accumulator) {
+    const positions = positionNames();
+    const tools = [...accumulator.globalToolRefs.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric:true, sensitivity:'base' }));
+    const misses = [...accumulator.missMap.values()].sort((a, b) => positions.indexOf(a.position) - positions.indexOf(b.position) || a.cellId.localeCompare(b.cellId));
+    const positionSummaries = positions.map((position) => {
+      const stats = livePositionStats(accumulator, position);
+      const actualNg = Number(accumulator.actualCountByPosition.get(position) || 0);
+      return {
+        position, input:!!state.resultInputs[position], total:stats.total, ng:stats.ng, ok:stats.ok,
+        ngRate:stats.total ? stats.ng / stats.total : 0, actualNg,
+        detected:stats.detectedActual.size, misses:stats.misses.size,
+        unmatched:Math.max(0, actualNg - stats.matchedActual.size)
+      };
+    });
+    const positionToolSummaries = positions.map((position) => {
+      const stats = livePositionStats(accumulator, position);
+      const positionTools = [...stats.toolRefs.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric:true, sensitivity:'base' }));
+      return {
+        position, input:!!state.resultInputs[position], totalNg:stats.ng,
+        tools:positionTools.map((tool) => {
+          const bucket = liveScoreBucket(accumulator, position, tool);
+          const ng = Number(stats.toolNg.get(tool) || 0);
+          return {
+            tool, ng, denominator:stats.ng, rate:stats.ng ? ng / stats.ng : 0,
+            minNgScore:Number.isFinite(bucket.eligibleMin) ? bucket.eligibleMin : null,
+            excludedActualNgScoreCount:bucket.excludedCount,
+            actualNgExclusionThreshold:clampScore(state.actualNgOtherToolExclusionScore, 0.80),
+            threshold:getThreshold(position, tool)
+          };
+        })
+      };
+    });
+    const uniqueCellCount = accumulator.cellStats.size;
+    const ngCellCount = accumulator.ngCellCount;
+    return {
+      records:accumulator.records, recordMap:accumulator.recordMap, actualMap:accumulator.actualMap,
+      uniqueCellCount, ngCellCount, ngCellRate:uniqueCellCount ? ngCellCount / uniqueCellCount : 0,
+      misses, detectedActual:accumulator.detectedActual, tools, positionSummaries, positionToolSummaries,
+      actualUniqueCount:accumulator.actualMap.size, matchedActualCount:accumulator.matchedActual.size,
+      unmatchedActualCount:Math.max(0, accumulator.actualMap.size - accumulator.matchedActual.size),
+      resultCellIdSamples:accumulator.resultCellIdSamples, actualCellIdSamples:accumulator.actualCellIdSamples,
+      duplicates:[...accumulator.duplicateMap.values()]
+    };
+  }
+
+  function applyAnalysisModel(model, rows = null) {
+    state.model = model;
+    if (state.dashboardDate) {
+      const sourceRows = rows || Object.values(state.resultInputs).flatMap((input) => input.rows || []);
+      const selectedRows = sourceRows.filter(row => dashboardDateForRow(row) === state.dashboardDate);
+      const selectedKeys = new Set(selectedRows.map(row => resultKey(row.position,row.cellId)));
+      const selectedNg = state.ngImages.filter(image => {
+        const date = dashboardDateForImage(image);
+        return date ? date === state.dashboardDate : selectedKeys.has(resultKey(image.position,image.cellId));
+      });
+      state.dashboardModel = buildAnalysisModel(selectedRows, selectedNg);
+    } else state.dashboardModel = state.model;
+    const { misses, tools } = state.model;
+    const positions = positionNames();
+    if (!positions.includes(state.selectedMissPosition)) state.selectedMissPosition = positions[0] || '';
+    if (misses.length && !misses.some((item) => item.position === state.selectedMissPosition)) state.selectedMissPosition = misses[0].position;
+    if (state.analysisPosition !== 'ALL' && !positions.includes(state.analysisPosition)) state.analysisPosition = 'ALL';
+    if (!tools.includes(state.analysisTool)) state.analysisTool = tools[0] || '';
+  }
+
+  function rebuildModel(renderPage = true) {
+    if(state.remoteAnalysis){refreshAgentDashboard();return;}
+    const positions = positionNames();
+    const rows = positions.flatMap(position => state.resultInputs[position]?.rows || []);
+    if (state.simulationLiveActive) {
+      const accumulator = createLiveAnalysisAccumulator(state.ngImages);
+      appendRowsToLiveAnalysisAccumulator(accumulator, rows);
+      state.simulationLiveAccumulator = accumulator;
+      applyAnalysisModel(liveAnalysisModel(accumulator), rows);
+    } else {
+      state.simulationLiveAccumulator = null;
+      applyAnalysisModel(buildAnalysisModel(rows), rows);
+    }
+    scheduleAnalysisSnapshot();
+    if (renderPage && state.page !== 'classification' && state.initialized) renderCurrentPage();
+  }
+
+
+
+  function renderCurrentPage() {
+    if (!state.initialized) {
+      $('#vq43-page').innerHTML = '<div class="vq43-empty"><div class="vq43-empty-card"><div class="vq43-empty-symbol">◌</div><h2>저장된 Input 확인 중</h2><p>분석 결과 파일과 실제 NG 폴더 연결 상태를 확인하고 있습니다.</p></div></div>';
+      return;
+    }
+    if (state.page === 'main') renderDashboard();
+    else if (state.page === 'analysis') renderAnalysis();
+    else if (state.page === 'history') renderHistory();
+    else if (state.page === 'simulation') renderSimulation();
+    else if (state.page === 'settings') renderSettings();
+    bindPageControls();
+  }
+
+  function emptyPage(title, description) {
+    $('#vq43-page').innerHTML = `<div class="vq43-empty"><div class="vq43-empty-card"><div class="vq43-empty-symbol">▦</div><h2>${escapeHtml(title)}</h2><p>${escapeHtml(description)}</p><button class="vq43-btn vq43-btn-blue" style="margin-top:22px" data-vq-action="open-settings">Input 설정 열기</button></div></div>`;
+    bindPageControls();
+  }
+
+  function rateBar(rate, red = false) {
+    return `<div class="vq43-rate${red ? ' red' : ''}"><i style="width:${Math.max(0, Math.min(100, rate * 100))}%"></i></div>`;
+  }
+
+
+  function reportDateText(date = new Date()) {
+    const pad = (value) => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
+  function reportFileName(date = new Date()) {
+    const pad = (value) => String(value).padStart(2, '0');
+    return `VisionQC_Summary_Report_${date.getFullYear()}${pad(date.getMonth()+1)}${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+  }
+
+  function buildSummaryReportHtml(model, generatedAt = new Date()) {
+    const baseName = value => String(value || '').split(/[\\/]/).pop();
+    const unique = values => [...new Set(values.filter(Boolean))];
+    const positions = model.positionSummaries.filter(item=>item.total || item.actualNg);
+    const palette = ['#2878b8','#11a095','#8664c0','#d79932'];
+    const colorFor = position=>palette[Math.max(0,positions.findIndex(p=>p.position===position))%palette.length];
+    const reportFiles=[];
+    const metadata = positions.map(item=>{
+      const input = state.resultInputs[item.position] || {};
+      const sources = model.records.filter(record=>record.position===item.position).flatMap(record=>record.sourceRows || []);
+      const sameRun = input.simulationRunId && input.simulationRunId === state.simulationProgress?.simulationRunId;
+      const csv = input.resultCsv || (sameRun ? state.simulationProgress?.resultCsv : '');
+      const files = csv ? [baseName(csv)] : unique([input.fileName,...sources.map(row=>row.sourceFileName)].filter(name=>name && /\.csv$/i.test(name)).map(baseName));
+      const workspaces = unique((model.remote?(model.workspaces||[]).filter(row=>row.position===item.position):sources).map(row=>baseName(row.workspaceName || row.workspaceKey)));
+      reportFiles.push(...files);
+      return `<tr><td style="color:${colorFor(item.position)}">${escapeHtml(item.position)}</td><td>${workspaces.length ? workspaces.map(escapeHtml).join('<br>') : '기록 없음'}</td></tr>`;
+    }).join('');
+    const tableRows = positions.map(item=>`<tr><td>${escapeHtml(item.position)}</td><td>${numberText(item.total)}</td><td>${numberText(item.ng)}</td><td class="ng">${rateText(item.ngRate)}</td><td>${numberText(item.actualNg)}</td><td>${numberText(item.detected)}</td><td class="miss">${numberText(item.misses)}</td>${positions.some(p=>p.unmatched)?`<td>${numberText(item.unmatched)}</td>`:''}</tr>`).join('');
+    const tools = `<table class="tool-table"><thead><tr><th>Position</th><th>Tool</th><th>Threshold</th><th>NG</th><th>구성 비율</th></tr></thead><tbody>${model.positionToolSummaries.filter(item=>positions.some(p=>p.position===item.position)).map((item,pi)=>item.tools.map((tool,ti)=>`<tr style="--accent:${colorFor(item.position)};background:${pi%2?'#fff':'#f3f7fc'}"><td>${ti===0?escapeHtml(item.position):''}</td><td>${escapeHtml(tool.tool)}</td><td class="threshold">${Number(tool.threshold ?? getThreshold(item.position,tool.tool)).toFixed(4)}</td><td>${numberText(tool.ng)}</td><td><div class="tool-ratio"><i><em style="width:${Math.min(100,tool.rate*100)}%"></em></i><b>${rateText(tool.rate)}</b></div></td></tr>`).join('')).join('')}</tbody></table>`;
+    const days = new Map();
+    model.records.forEach(record=>{const date=dashboardDateForRecord(record);if(!date)return;const day=days.get(date)||{date,total:0,ng:0};day.total++;if(record.totalResult==='NG')day.ng++;days.set(date,day);});
+    const daily=model.remote?(model.daily||[]):[...days.values()].sort((a,b)=>a.date.localeCompare(b.date)).map(day=>({...day,ngRate:day.ng/day.total}));
+    const shown=daily.slice(-10), max=historyNgAxisMax(shown), w=700,h=190,top=25,bottom=35,left=55,plot=630;
+    const x=i=>left+plot/10*((10-shown.length)/2+i+.5),y=r=>top+(h-top-bottom)*(1-r/max);
+    const grid=[0,.25,.5,.75,1].map(r=>`<line x1="${left}" x2="${w-10}" y1="${y(max*r)}" y2="${y(max*r)}" stroke="#d9e2ee"/><text x="${left-8}" y="${y(max*r)+5}" text-anchor="end">${Number((max*r*100).toFixed(2))}%</text>`).join('');
+    const lines=shown.slice(1).map((d,i)=>`<line x1="${x(i)}" x2="${x(i+1)}" y1="${y(shown[i].ngRate)}" y2="${y(d.ngRate)}" stroke="#d9465d" stroke-width="2"/>`).join('');
+    const points=shown.map((d,i)=>`<circle cx="${x(i)}" cy="${y(d.ngRate)}" r="4" fill="#d9465d"/><text x="${x(i)}" y="${Math.max(15,y(d.ngRate)-9)}" text-anchor="middle">${(d.ngRate*100).toFixed(1)}%</text><text x="${x(i)}" y="${h-10}" text-anchor="middle">${escapeHtml(d.date.slice(5))}</text>`).join('');
+    const chart=shown.length?`<section class="chart"><h2><i>2</i>날짜별 NG율 <small>${escapeHtml(shown[0].date)} ~ ${escapeHtml(shown.at(-1).date)}${daily.length>10?' · 최근 10 / '+daily.length+'일':''}</small></h2><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="날짜별 NG율">${grid}${lines}${points}</svg></section>`:'';
+    const positionBars = `<section class="position-bars"><h3>Position별 NG율</h3>${positions.map(p=>`<div class="bar-row" style="--accent:${colorFor(p.position)}"><b>${escapeHtml(p.position)}</b><i><em style="width:${p.ngRate/Math.max(.01,...positions.map(p=>p.ngRate))*100}%"></em></i><strong>${rateText(p.ngRate)}</strong></div>`).join('')}</section>`;
+    let cursor=0;
+    const stops=positions.map(p=>{const start=cursor;cursor+=analysisMissCount(model)?p.misses/analysisMissCount(model)*100:0;return `${colorFor(p.position)} ${start}% ${cursor}%`;}).join(',');
+    const missMix=analysisMissCount(model)?`<section class="miss-mix"><h3>미검 구성 비율</h3><div class="donut" style="background:conic-gradient(${stops})"><span><b>${numberText(analysisMissCount(model))}</b><small>미검</small></span></div><div class="legend">${positions.filter(p=>p.misses).map(p=>`<div style="--accent:${colorFor(p.position)}"><i></i><span>${escapeHtml(p.position)}</span><b>${numberText(p.misses)}건 · ${rateText(p.misses/analysisMissCount(model))}</b></div>`).join('')}</div></section>`:'';
+    const missLists=positions.map(p=>{const ids=unique(model.misses.filter(m=>m.position===p.position).map(m=>m.cellId));return ids.length?`<section class="miss-list" style="--accent:${colorFor(p.position)}"><h2>${escapeHtml(p.position)} <small>${ids.length}개</small><button class="copy" onclick="navigator.clipboard.writeText(this.parentElement.nextElementSibling.textContent).then(()=>this.textContent='복사 완료').catch(()=>this.textContent='목록을 선택해 복사해 주세요')">Cell ID 복사</button></h2><pre>${escapeHtml(ids.join('\n'))}</pre></section>`:'';}).join('');
+    const dateRange=model.remote&&model.dateRange?.firstDate?`${model.dateRange.firstDate} ~ ${model.dateRange.lastDate}`:daily.length?`${daily[0].date} ~ ${daily.at(-1).date}`:'날짜 기록 없음';
+    const header = `<header><div class="report-brand"><b>VisionQC</b><h1>검사 요약 리포트</h1></div><div class="metadata"><dl><dt>생성 시각</dt><dd>${reportDateText(generatedAt)}</dd><dt>결과 파일</dt><dd>${unique(reportFiles).map(escapeHtml).join('<br>') || '저장된 로그 확인 불가'}</dd><dt>분석 기간</dt><dd>${escapeHtml(dateRange)}</dd></dl><table><thead><tr><th>Position</th><th>워크스페이스</th></tr></thead><tbody>${metadata}</tbody></table></div></header>`;
+    return `<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>${reportFileName(generatedAt)}</title><style>
+    @page{size:A4 portrait;margin:12mm}*{box-sizing:border-box}body{margin:0;background:#e8edf5;color:#21354d;font:14px/1.4 Arial,"Malgun Gothic",sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}.report{width:186mm;margin:16px auto;background:#fff;box-shadow:0 3px 20px #0002}.content{padding:6mm}header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;border-bottom:2px solid #143d70;padding-bottom:10px;margin-bottom:10px}.report-brand{flex:0 0 40%;padding-top:6px}.report-brand>b{font-size:14px;color:#143d70}h1{font-size:27px;margin:14px 0;color:#143d70;white-space:nowrap}.metadata{flex:1;min-width:0;background:#f3f7fc;border:1px solid #d8e2ee;border-radius:9px;padding:8px;font-size:13px}.metadata dl{display:grid;grid-template-columns:72px minmax(0,1fr);gap:3px;margin:0 0 5px}.metadata dt{font-weight:bold;color:#64748b}.metadata dd{margin:0;overflow-wrap:anywhere}.metadata table{font-size:13px}.metadata th,.metadata td{text-align:left;padding:2px 2px}.metadata th:first-child{width:30%}.metadata td:first-child{font-weight:bold}h2{font-size:18px;margin:14px 0 8px;color:#143d70;display:flex;align-items:center;gap:9px}h2>i{font-size:14px;font-style:normal;display:inline-flex;align-items:center;justify-content:center;border-radius:6px;width:25px;height:25px;background:#143d70;color:#fff}h3{font-size:16px;color:#143d70;margin:0 0 14px}small{font-size:12px;font-weight:400;color:#64748b}.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}.kpis div{border:1px solid #d8e2ee;border-left:4px solid #143d70;border-radius:7px;padding:8px}.kpis span{display:block;font-size:14px;color:#64748b}.kpis b{display:block;font-size:28px;color:#143d70;margin-top:4px}.kpis .ng{border-left-color:#d74a61}.kpis .ng b{color:#d74a61}.kpis .miss{border-left-color:#d98721}.kpis .miss b{color:#d98721}table{width:100%;border-collapse:collapse;font-size:14px;table-layout:fixed}th,td{border-bottom:1px solid #d8e2ee;padding:5px 5px;text-align:center;overflow-wrap:anywhere}th{background:#143d70;color:#fff;font-weight:bold}td:first-child,th:first-child{text-align:left}.metadata th{background:transparent;color:#64748b}.metadata tr:last-child td{border:0}.results tbody tr:nth-child(odd){background:#f3f7fc}.ng{color:#d74a61}.miss{color:#d98721}.threshold{font-weight:bold;color:#143d70}.comparisons{display:grid;grid-template-columns:1.35fr 1fr;gap:14px;margin:12px 0}.comparisons.single{grid-template-columns:1fr}.position-bars,.miss-mix{border:1px solid #d8e2ee;border-radius:9px;padding:12px}.bar-row{display:grid;grid-template-columns:90px minmax(0,1fr) 68px;gap:10px;align-items:center;margin:12px 0;font-size:13px}.bar-row>i,.tool-ratio>i{height:12px;background:#edf3fa;border-radius:4px;overflow:hidden}.bar-row em,.tool-ratio em{display:block;height:100%;background:var(--accent);border-radius:4px}.bar-row strong{color:var(--accent);text-align:right}.donut{width:80px;height:80px;border-radius:50%;display:grid;place-items:center;margin:0 auto 12px}.donut>span{width:56px;height:56px;border-radius:50%;background:#fff;text-align:center;display:flex;flex-direction:column;justify-content:center}.donut b{font-size:24px;color:#143d70}.legend>div{display:flex;gap:7px;align-items:center;margin:3px 0;font-size:12px}.legend i{width:8px;height:8px;background:var(--accent);border-radius:2px}.legend b{margin-left:auto;color:var(--accent)}.chart svg{width:100%;display:block;font-size:14px;fill:#64748b;border:1px solid #d8e2ee;border-radius:9px;padding:6px}.chart,.comparisons,.kpis{break-inside:avoid}.details{break-before:page;padding-top:4px}.tool-table th:nth-child(1){width:17%}.tool-table th:nth-child(2){width:23%}.tool-table th:nth-child(3){width:16%}.tool-table th:nth-child(4){width:10%}.tool-table th:nth-child(5){width:34%}.tool-table td{padding-top:3px;padding-bottom:3px}.tool-table td:first-child{color:var(--accent);font-weight:bold}.tool-ratio{display:flex;align-items:center;gap:8px}.tool-ratio i{flex:1;min-width:0;height:10px}.tool-ratio b{width:64px;color:var(--accent);font-size:13px}.ratio-note{font-size:12px;color:#64748b;margin:9px 0}.miss-lists{display:grid;grid-template-columns:1fr 1fr;gap:10px}.miss-lists.long{display:block}.miss-list{border:1px solid #d8e2ee;border-radius:8px;overflow:hidden;margin-bottom:12px}.miss-list h2{font-size:15px;color:var(--accent);background:#f3f7fc;padding:9px 12px;margin:0}.miss-list pre{font:16px/1.7 Consolas,"Malgun Gothic",monospace;margin:0;padding:8px 12px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}.actions{position:sticky;top:0;display:flex;justify-content:flex-end;gap:10px;padding:10px;background:#10213a}button{font:inherit;border:1px solid #6683a8;border-radius:7px;padding:7px 12px;cursor:pointer}.actions button{background:#214d81;color:#fff}.copy{margin-left:auto;font-size:11px;padding:4px 6px;background:#fff;color:#214d81}thead{display:table-header-group}tr{break-inside:avoid}@media print{body{background:#fff}.actions,.copy{display:none}.report{width:auto;margin:0;box-shadow:none}.content{padding:0}h2,h3{break-after:avoid}.miss-list{overflow:visible}.miss-lists:not(.long) .miss-list{break-inside:avoid}}
+    </style></head><body><div class="actions"><button onclick="window.close()">닫기</button><button onclick="window.print()">PDF로 저장</button></div><main class="report"><div class="content">${header}<div class="kpis"><div><span>검사 Cell</span><b>${numberText(model.uniqueCellCount)}</b></div><div class="ng"><span>NG Cell</span><b>${numberText(model.ngCellCount)}</b></div><div class="ng"><span>Cell NG율</span><b>${rateText(model.ngCellRate)}</b></div><div class="miss"><span>미검 Cell·Position</span><b>${numberText(analysisMissCount(model))}</b></div></div><section class="position-results"><h2><i>1</i>Position별 검사 결과</h2><table class="results"><thead><tr><th>Position</th><th>검사</th><th>NG</th><th>NG율</th><th>실제 NG</th><th>검출</th><th>미검</th>${positions.some(p=>p.unmatched)?'<th>미매칭</th>':''}</tr></thead><tbody>${tableRows}</tbody></table><div class="comparisons ${analysisMissCount(model)?'':'single'}">${positionBars}${missMix}</div></section>${chart}<section class="details"><h2><i>3</i>Tool별 NG 구성 · 적용 Threshold</h2>${tools}<p class="ratio-note">구성 비율 = Tool NG / Position NG</p>${missLists?`<h2><i>4</i>미검 Cell ID</h2><div class="miss-lists ${analysisMissCount(model)>20?'long':''}">${missLists}</div>`:''}</section></div></main></body></html>`;
+  }
+
+  async function exportSummaryReport() {
+    const model = state.page === 'main' ? state.dashboardModel || state.model : state.model;
+    if (!model || !analysisRecordCount(model)) {
+      showToast('리포트로 내보낼 분석 결과가 없습니다.', true);
+      return;
+    }
+    const reportWindow = window.open('', '_blank', 'width=1280,height=900');
+    if (!reportWindow) {
+      showToast('리포트 창이 차단되었습니다. 브라우저 팝업 허용을 확인하십시오.', true);
+      return;
+    }
+    const now = new Date();
+    reportWindow.opener = null;
+    let reportModel=model;
+    if(model.remote){
+      const remote=state.remoteAnalysis;
+      reportWindow.document.body.textContent='에이전트에서 리포트 정보를 준비하고 있습니다…';
+      try{
+        const misses=[];
+        // A summary PDF must not allocate millions of DOM nodes. Large ID lists stay in
+        // the lossless streaming CSV export, with an explicit count in the report.
+        if(analysisMissCount(model)<=5000){
+          for(const position of model.positionSummaries.filter(p=>p.misses)){
+            let afterDay='',afterCell='';
+            do{
+              const page=(await analysisApi('misses',{analysisId:remote.analysisId,date:state.dashboardDate,position:position.position,afterDay,afterCell,pageSize:500})).page;
+              if(!page)throw new Error('미검 목록 갱신 중입니다. 다시 시도하세요.');
+              misses.push(...page.records);if(!page.hasMore)break;
+              if(page.nextDay===afterDay&&page.nextCell===afterCell)throw new Error('미검 목록 페이지가 진행되지 않습니다.');
+              afterDay=page.nextDay;afterCell=page.nextCell;
+            }while(true);
+          }
+          if(misses.length!==analysisMissCount(model))throw new Error('리포트 미검 수량이 변경되었습니다. 다시 생성하세요.');
+        }
+        if(state.remoteAnalysis!==remote)throw new Error('분석 결과가 교체되었습니다.');
+        reportModel={...model,misses};
+      }catch(error){reportWindow.document.body.textContent=`리포트 생성 실패: ${error.message}`;showToast(error.message,true);return;}
+    }
+    reportWindow.document.open();
+    let reportHtml=buildSummaryReportHtml(reportModel, now);
+    if(model.remote&&analysisMissCount(model)>5000)reportHtml=reportHtml.replace('</main>',`<section style="padding:24px"><h2>미검 Cell ID ${numberText(analysisMissCount(model))}건</h2><p>대용량 미검 목록은 대시보드의 ‘선택 Position 미검 CSV’에서 전체 건수를 저장할 수 있습니다. 이 요약 리포트의 검사·미검 수량과 비율은 전체 데이터를 기준으로 집계했습니다.</p></section></main>`);
+    reportWindow.document.write(reportHtml);
+    reportWindow.document.close();
+    showToast('요약 리포트를 열었습니다. PDF로 저장 버튼을 누르십시오.');
+  }
+
+  function renderDashboard() {
+    const model = state.dashboardModel || state.model;
+    const persistedHistory = mainHistoryDashboardPanel();
+    if (!analysisRecordCount(model)) {
+      $('#vq43-page').innerHTML = `<div class="vq43-content"><div class="vq43-topline"><div><div class="vq43-eyebrow">Main Dashboard</div><h1 class="vq43-title">검사 결과 전체 View</h1><p class="vq43-subtitle">CSV 분석 결과와 Local Agent SQLite 검사 이력을 한 화면에서 확인합니다.</p></div><div class="vq43-top-actions">${packageDownloadActionsHtml()}<button class="vq43-btn" data-vq-action="open-settings">Input 변경</button></div></div>${persistedHistory}<section class="vq43-section"><div class="vq43-empty"><div class="vq43-empty-card"><div class="vq43-empty-symbol">◌</div><h2>분석 Input이 없습니다</h2><p>설정 메뉴에서 Position별 시뮬레이션 결과 파일과 실제 NG 이미지 폴더를 입력하세요. 결과 파일은 1개 Position만 입력해도 분석할 수 있습니다.</p></div></div></section></div>`;
+      return;
+    }
+    const positions = positionNames();
+    const inputCount = positions.filter((position) => state.resultInputs[position]).length;
+    const misses = model.misses.filter((item) => item.position === state.selectedMissPosition);
+    $('#vq43-page').innerHTML = `
+      <div class="vq43-content">
+        ${persistedHistory}
+        <div class="vq43-topline"><div><div class="vq43-eyebrow">Main Dashboard</div><h1 class="vq43-title">시뮬레이션 결과 전체 View</h1><p class="vq43-subtitle">Tool별 Threshold를 적용해 Position·Cell NG율과 실제 NG 기준 미검을 다시 계산합니다.</p></div><div class="vq43-top-actions">${packageDownloadActionsHtml()}${dashboardHistorySaveButton()}<button class="vq43-btn vq43-btn-blue" data-vq-action="export-summary-report">요약 PDF 리포트</button><button class="vq43-btn vq43-btn-green" data-vq-action="download-all-results">전체 결과 CSV 저장</button><button class="vq43-btn" data-vq-action="open-settings">Input 변경</button></div></div>
+        <section class="vq43-section"><div class="vq43-section-title"><span class="vq43-step">1</span><div><h3>Cell별 NG</h3><p>입력 Position 중 한 곳이라도 Threshold 적용 후 NG인 Cell</p></div></div><div class="vq43-kpi-grid">
+          ${kpi('검사 Cell', numberText(model.uniqueCellCount), `Position ${inputCount}개 입력`)}
+          ${kpi('NG Cell', numberText(model.ngCellCount), '한 Position 이상 NG', 'red')}
+          ${kpi('Cell NG율', rateText(model.ngCellRate), rateBar(model.ngCellRate, true), 'blue', true)}
+          ${kpi('미검 Cell·Position', numberText(analysisMissCount(model)), '실제 NG + 시뮬레이션 OK', 'amber')}
+        </div></section>
+        <section class="vq43-section"><div class="vq43-section-title"><span class="vq43-step">2</span><div><h3>Position별 NG</h3><p>Threshold 적용 결과이며 입력하지 않은 Position은 미입력으로 구분</p></div></div><div class="vq43-position-grid">${model.positionSummaries.map(positionCard).join('')}</div></section>
+        <section class="vq43-section"><div class="vq43-section-title vq43-threshold-section-title"><span class="vq43-step">3</span><div><h3>Position별 Tool NG 구성</h3><p>원래 NG 결과 중 Score가 Threshold 이상인 Tool만 NG로 유지하여 재계산</p></div><button class="vq43-btn vq43-btn-amber" data-vq-action="reset-thresholds">Threshold 0.50 초기화</button></div>${positionToolCharts(model.positionToolSummaries)}<div class="vq43-note" style="margin-top:12px">Threshold는 CSV에서 원래 NG로 판정된 결과만 필터링합니다. 원래 OK 결과를 NG로 전환하지 않습니다. 동일 Cell에서 여러 Tool이 동시에 NG일 수 있어 Tool 비율 합계는 100%를 초과할 수 있습니다.</div></section>
+        ${matchDiagnostic(model)}
+        <section class="vq43-section" style="padding-bottom:28px"><div class="vq43-section-title"><span class="vq43-step amber">!</span><div><h3>Position별 미검 Cell ID</h3><p>실제 NG 이미지가 존재하지만 Threshold 적용 시뮬레이션 결과가 OK인 Cell</p></div></div>
+          <div class="vq43-miss-toolbar"><div class="vq43-tabs">${positions.map((position) => `<button class="vq43-tab ${state.selectedMissPosition === position ? 'active' : ''}" data-vq-action="miss-tab" data-vq-position="${position}">${position}<b>${(model.remote ? model.positionSummaries.find(p=>p.position===position)?.misses || 0 : model.misses.filter((item) => item.position === position).length)}</b></button>`).join('')}</div><button class="vq43-btn vq43-btn-green" data-vq-action="download-misses" ${misses.length ? '' : 'disabled'}>선택 Position 미검 CSV</button></div>
+          <div class="vq43-miss-table"><div class="vq43-miss-row head"><span>Cell ID</span><span>시뮬레이션</span><span>Tool별 Score</span><span>실제 이미지</span></div>${misses.length ? misses.map(missRow).join('') : `<div class="vq43-no-data">${state.selectedMissPosition} 미검 없음</div>`}</div>
+          ${model.remote?`<div class="vq43-miss-toolbar"><button class="vq43-btn" data-vq-action="agent-miss-prev" ${state.remoteAnalysis.missCursors?.length?'':'disabled'}>이전 100개</button><span>${numberText((state.remoteAnalysis.missCursors?.length||0)*100+ (misses.length?1:0))}–${numberText((state.remoteAnalysis.missCursors?.length||0)*100+misses.length)} / ${numberText(model.positionSummaries.find(p=>p.position===state.selectedMissPosition)?.misses||0)}</span><button class="vq43-btn" data-vq-action="agent-miss-next" ${state.remoteAnalysis.missPage?.hasMore?'':'disabled'}>다음 100개</button></div>`:''}
+        </section>
+        ${(model.duplicateCount ?? model.duplicates.length) ? `<div class="vq43-note">⚠ 중복 Cell ID + Position ${numberText((model.duplicateCount ?? model.duplicates.length))}건은 하나라도 NG이면 NG로 통합했습니다.</div>` : ''}
+      </div>`;
+  }
+
+  function strictCaptureTimestamp(value) {
+    const text = String(value || '').trim();
+    const m = /^(?:([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)?|([0-9]{4})([0-9]{2})([0-9]{2})_?([0-9]{2})([0-9]{2})([0-9]{2}))$/.exec(text);
+    if (!m) return '';
+    const [y,mo,d,h,mi,se] = (m[1] ? m.slice(1,7) : m.slice(7,13)).map(n => Number(n || 0));
+    const test = new Date(0);
+    test.setUTCFullYear(y, mo - 1, d); test.setUTCHours(h, mi, se, 0);
+    if (y < 1 || y > 9999 || test.getUTCFullYear() !== y || test.getUTCMonth() !== mo-1 || test.getUTCDate() !== d ||
+        test.getUTCHours() !== h || test.getUTCMinutes() !== mi || test.getUTCSeconds() !== se) return '';
+    return String(y).padStart(4,'0') + '-' + String(mo).padStart(2,'0') + '-' + String(d).padStart(2,'0') +
+      'T' + String(h).padStart(2,'0') + ':' + String(mi).padStart(2,'0') + ':' + String(se).padStart(2,'0');
+  }
+
+  function filenameCaptureTimestamp(value, profile = state.namingProfile) {
+    const name = String(value || '').split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
+    const tokens = name.split(profile.delimiter || '_').map(s => s.trim()).filter(Boolean);
+    const rule = profile.dateTime || { mode:'compact' };
+    const candidates = [];
+    const add = raw => { const parsed = strictCaptureTimestamp(raw); if (parsed) candidates.push(parsed); };
+    if (rule.mode === 'token') {
+      const index = Number(rule.tokenIndex)-1, token = tokens[index] || '';
+      if (/^[0-9]{14}$/.test(token)) add(token);
+      else if (/^[0-9]{8}$/.test(token) && /^[0-9]{6}$/.test(tokens[index+1] || '')) add(token+'_'+tokens[index+1]);
+    } else if (rule.mode === 'legacy') {
+      const date = profile.date?.mode === 'token' ? [tokens[profile.date.tokenIndex-1]] : tokens.filter(t=>/^[0-9]{8}$/.test(t));
+      const time = profile.time?.mode === 'token' ? [tokens[profile.time.tokenIndex-1]] : tokens.filter(t=>/^[0-9]{6}$/.test(t));
+      if (date.length === 1 && time.length === 1) add(date[0]+'_'+time[0]);
+    } else {
+      const expression = rule.mode === 'split'
+        ? /(?:^|[^A-Za-z0-9])([0-9]{8}_[0-9]{6})(?![A-Za-z0-9])/g
+        : /(?:^|[^A-Za-z0-9])([0-9]{14})(?![A-Za-z0-9])/g;
+      for (const match of name.matchAll(expression)) add(match[1]);
+    }
+    return candidates.length === 1 ? candidates[0] : '';
+  }
+
+  function dashboardDateFromText(value) {
+    return strictCaptureTimestamp(value).slice(0,10);
+  }
+
+  function dashboardDateForRow(row) {
+    return dashboardDateFromText(row?.captureTimestamp) ||
+      filenameCaptureTimestamp(row?.fullPath || row?.sourceFileName).slice(0,10);
+  }
+
+  function dashboardDateForImage(image) {
+    return dashboardDateFromText(image?.captureTimestamp) ||
+      filenameCaptureTimestamp(image?.fullPath || image?.relativePath || image?.name).slice(0,10);
+  }
+
+  function dashboardDateForRecord(record) {
+    const dates = [...new Set((record?.sourceRows || [record]).map(dashboardDateForRow).filter(Boolean))].sort();
+    return dates[0] || '';
+  }
+
+  // 메인 대시보드는 SQLite 누적 이력이 아니라, 현재 화면에서 분석 중인 하나의 결과 집합만 표시한다.
+  // aggregateRows()는 같은 날짜의 Cell ID + Position 중복만 하나의 record로 통합한다.
+  // 날짜가 다른 동일 Cell ID는 서로 다른 검사 건이므로 전체보기에서 각각 계산한다.
+  function currentAnalysisDashboardData() {
+    if(state.remoteAnalysis && state.model?.remote){
+      const model=state.dashboardModel || state.model;
+      return {totalCount:model.recordCount,ngCount:model.totalNg,uniqueCellCount:model.recordCount,daily:state.model.daily,unknown:model.unknownRows};
+    }
+    const records = Array.isArray(state.dashboardModel?.records) ? state.dashboardModel.records : (state.model?.records || []);
+    const live = state.simulationLiveAccumulator;
+    if (live && !state.dashboardDate) {
+      const daily = [...live.dashboardDates.entries()]
+        .map(([date, bucket]) => ({ date, total:bucket.total, ng:bucket.ng, ngRate:bucket.total ? bucket.ng / bucket.total : 0 }))
+        .sort((a, b) => a.date.localeCompare(b.date));
+      return {
+        totalCount:live.recordMap.size,
+        ngCount:Number(live.totalRecordNg || 0),
+        uniqueCellCount:live.recordMap.size,
+        daily,
+        unknown:Number(live.dashboardUnknownRows || 0)
+      };
+    }
+    const allRows = positionNames().flatMap(position => state.resultInputs[position]?.rows || []);
+    const dailyRows = new Map();
+    allRows.forEach(row => { const date = dashboardDateForRow(row); if (date) {
+      if (!dailyRows.has(date)) dailyRows.set(date, []); dailyRows.get(date).push(row);
+    } });
+    const dailyMap = new Map();
+    dailyRows.forEach((rows,date) => {
+      const items = aggregateRows(rows); applyThresholdSimulation(items);
+      dailyMap.set(date, { date, total:items.length, ng:items.filter(r=>r.totalResult==='NG').length });
+    });
+    const daily = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date)).map((item) => ({ ...item, ngRate:item.total ? item.ng / item.total : 0 }));
+    const ngCount = records.filter((record) => record.totalResult === 'NG').length;
+    return { totalCount:records.length, ngCount, uniqueCellCount:records.length, daily, unknown:allRows.filter(row=>!dashboardDateForRow(row)).length };
+  }
+
+  function mainHistoryDashboardPanel() {
+    const data = currentAnalysisDashboardData();
+    return `<section class="vq43-section vq43-main-history-dashboard"><div class="vq43-section-title"><span class="vq43-step blue">H</span><div><h3>날짜별 검사 NG율 · 현재 분석 결과</h3><p>현재 실행한 시뮬레이션 또는 현재 불러온 CSV 분석 결과만 집계합니다. 같은 날짜의 Cell ID + Position 중복은 한 번만 계산하고, 날짜가 다르면 별도 검사 건으로 계산합니다. 날짜를 누르면 메인 대시보드 전체가 해당 날짜로 집계됩니다. 전체보기로 모든 날짜 결과를 합산합니다.</p></div><button class="vq43-btn" data-vq-action="dashboard-all">전체보기</button><button class="vq43-btn vq43-btn-blue" data-vq-action="history-open">검사 이력 열기</button></div><div class="vq43-main-history-kpis"><span>검사 Cell·Position <b>${numberText(data.totalCount)}</b></span><span class="ng">NG Cell·Position <b>${numberText(data.ngCount)}</b></span><span>고유 Cell·Position <b>${numberText(data.uniqueCellCount)}</b></span><span class="ng">NG율 <b>${rateText(data.totalCount ? data.ngCount / data.totalCount : 0)}</b></span></div>${state.dashboardDate ? '<p class="vq43-note">선택 날짜: '+escapeHtml(state.dashboardDate)+'</p>' : ''}${data.unknown ? '<p class="vq43-note">날짜 미인식 '+numberText(data.unknown)+'행: 전체 집계에는 포함되며 날짜 그래프에서는 제외됩니다. 파일명 규칙을 확인하세요.</p>' : ''}${historyDateBars(data.daily)}</section>`;
+  }
+
+
+
+  function kpi(label, value, detail, tone = '', rawDetail = false) {
+    return `<div class="vq43-kpi ${tone}"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong>${rawDetail ? detail : `<small>${escapeHtml(detail)}</small>`}</div>`;
+  }
+
+  function positionCard(summary) {
+    if (!summary.input) return `<div class="vq43-position-card disabled"><div class="vq43-card-head"><strong>${summary.position}</strong><span class="vq43-pill">미입력</span></div><div class="vq43-no-data">설정에서 결과 파일을 선택하세요.</div></div>`;
+    const matched = Math.max(0, summary.actualNg - summary.unmatched);
+    return `<div class="vq43-position-card"><div class="vq43-card-head"><strong>${summary.position}</strong><span class="vq43-pill ready">입력됨</span></div><div class="vq43-flex-between"><div><div class="vq43-rate-label">NG Rate</div><div class="vq43-rate-value">${rateText(summary.ngRate)}</div></div><div class="vq43-count"><b>${numberText(summary.ng)}</b> / ${numberText(summary.total)}</div></div>${rateBar(summary.ngRate, true)}<div class="vq43-mini-grid four"><div><span>실제 NG</span><b>${numberText(summary.actualNg)}</b></div><div><span>CSV 매칭</span><b class="blue">${numberText(matched)}</b></div><div><span>정상 검출</span><b class="green">${numberText(summary.detected)}</b></div><div><span>미검</span><b class="amber">${numberText(summary.misses)}</b></div></div>${summary.unmatched ? `<div class="vq43-unmatched warn">CSV Cell ID와 미매칭 실제 NG ${numberText(summary.unmatched)}건</div>` : ''}</div>`;
+  }
+
+  function positionToolCharts(summaries) {
+    const available = summaries.filter((summary) => summary.input);
+    if (!available.length) return '<div class="vq43-note" style="margin-top:15px">Tool별 *_result 열을 찾지 못했습니다.</div>';
+    return `<div class="vq43-tool-position-grid">${available.map((summary) => {
+      const maxRate = summary.tools.length ? Math.max(...summary.tools.map((tool) => tool.rate)) : -1;
+      const body = summary.tools.length
+        ? summary.tools.map((tool) => toolDonut(summary.position, tool, Math.abs(tool.rate - maxRate) < 1e-12)).join('')
+        : '<div class="vq43-no-data">Tool별 *_result 열이 없습니다.</div>';
+      const columns = Math.max(1, Math.min(5, summary.tools.length));
+      return `<div class="vq43-tool-position-card"><div class="vq43-card-head"><strong>${summary.position}</strong><span class="vq43-pill ready">Position NG ${numberText(summary.totalNg)}</span></div><div class="vq43-tool-donut-grid tool-count-${columns}">${body}</div></div>`;
+    }).join('')}</div>`;
+  }
+
+  function toolDonut(position, tool, isMax = false) {
+    const percent = Math.max(0, Math.min(100, tool.rate * 100));
+    return `<div class="vq43-tool-donut-item ${isMax ? 'is-max' : ''}">${isMax ? '<span class="vq43-max-badge">최고</span>' : ''}<div class="vq43-donut" style="--vq-rate:${percent.toFixed(2)}"><div><strong>${percent.toFixed(1)}%</strong><span>${numberText(tool.ng)} / ${numberText(tool.denominator)}</span></div></div><b>${escapeHtml(tool.tool)}</b><div class="vq43-tool-score-meta"><span>실제 NG 최소 <strong>${scoreText(tool.minNgScore)}</strong></span><label>Threshold<input class="vq43-threshold-input" type="number" inputmode="decimal" min="0.50" max="1.00" step="0.01" value="${tool.threshold.toFixed(2)}" data-position="${escapeHtml(position)}" data-tool="${escapeHtml(tool.tool)}" aria-label="${escapeHtml(position)} ${escapeHtml(tool.tool)} Threshold"></label></div></div>`;
+  }
+
+  function matchDiagnostic(model) {
+    if (!model.actualUniqueCount) return '';
+    const zeroMatch = model.matchedActualCount === 0;
+    const resultSample = model.resultCellIdSamples.join(', ') || '-';
+    const actualSample = model.actualCellIdSamples.join(', ') || '-';
+    return `<div class="vq43-match-status ${zeroMatch ? 'error' : 'ok'}"><div><strong>${zeroMatch ? 'Cell ID 매칭 0건' : `실제 NG 매칭 ${numberText(model.matchedActualCount)}건`}</strong><span>실제 NG 고유 Cell·Position ${numberText(model.actualUniqueCount)}건 중 미매칭 ${numberText(model.unmatchedActualCount)}건</span></div>${zeroMatch ? `<p>결과 CSV와 이미지 폴더의 Cell ID가 서로 다릅니다. 랜덤으로 만든 테스트 CSV는 실제 이미지 파일과 자동으로 매칭되지 않습니다.</p><code>CSV 예: ${escapeHtml(resultSample)}</code><code>이미지 예: ${escapeHtml(actualSample)}</code>` : ''}</div>`;
+  }
+
+  function missRow(miss) {
+    const scores = Object.values(miss.record.tools).map((tool) => `<span class="vq43-score-chip">${escapeHtml(tool.tool)} <b>${scoreText(tool.representativeScore)}</b></span>`).join('');
+    return `<div class="vq43-miss-row"><button class="vq43-cell-link" data-vq-action="open-miss" data-vq-key="${escapeHtml(miss.key)}">${escapeHtml(miss.cellId)}</button><span class="vq43-result-ok">OK</span><span class="vq43-score-list">${scores || '-'}</span><button class="vq43-btn vq43-btn-blue vq43-image-view-btn" data-vq-action="open-miss" data-vq-key="${escapeHtml(miss.key)}">이미지 보기</button></div>`;
+  }
+
+  function csvCell(value) {
+    const text = String(value ?? '');
+    return /[\",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  }
+
+  function classificationCellId(fileName, profile = state.namingProfile) {
+    const naming = sanitizeNamingProfile(profile);
+    const stem = String(fileName || '').split(/[\\/]/).pop().replace(/\.[^.]*$/, '');
+    const tokens = stem.split(naming.delimiter).map(s=>s.trim()).filter(Boolean);
+    const rule = naming.cellId;
+    const valid = token => token && token.length === rule.candidateLength && /^[\p{L}\p{N}]+$/u.test(token) && (!rule.requireLetter || /\p{L}/u.test(token));
+    const candidates = rule.mode === 'token' ? [tokens[rule.tokenIndex-1]].filter(valid) : tokens.filter(valid);
+    return candidates.length === 1 ? candidates[0].slice(0,rule.extractLength).toUpperCase() : '';
+  }
+
+  function classificationCellSheets(items, classes) {
+    const groups = new Map(); let missing = 0;
+    for (const item of items || []) {
+      const labels = [...new Set(item.labels || [])].filter(Boolean);
+      if (!labels.length) continue;
+      const cell = classificationCellId(item.fileName);
+      if (!cell) { missing++; continue; }
+      for (const label of labels) {
+        if (!groups.has(label)) groups.set(label, new Set());
+        groups.get(label).add(cell);
+      }
+    }
+    if (missing) throw new Error(`라벨링된 이미지 ${numberText(missing)}개의 Cell ID를 추출하지 못했습니다. 설정의 파일명 규칙을 확인하세요. 누락 방지를 위해 내보내기를 중단했습니다.`);
+    const used = new Set();
+    return [...groups].map(([label,ids]) => {
+      const title = String((classes || []).find(c=>c.id===label)?.label || label);
+      const base = title.replace(/[\\/?*\[\]:\x00-\x1f]/g,'_').replace(/^'+|'+$/g,'').slice(0,31) || 'Label';
+      let name = base, suffix = 1;
+      while (used.has(name.toLowerCase()) || name.toLowerCase()==='history') { const tail=`_${suffix++}`; name=base.slice(0,31-tail.length)+tail; }
+      used.add(name.toLowerCase());
+      return {name,ids:[...ids].sort()};
+    });
+  }
+
+  async function buildClassificationWorkbook(sheets) {
+    if (!window.JSZip) throw new Error('엑셀 저장 모듈을 불러오지 못했습니다.');
+    const zip = new window.JSZip();
+    const xml = value => escapeHtml(String(value)).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'');
+    const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'+sheets.map((s,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')+'</Types>');
+    zip.file('_rels/.rels', `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+    zip.file('xl/workbook.xml', `<workbook xmlns="${ns}" xmlns:r="${rel}"><sheets>${sheets.map((s,i)=>`<sheet name="${xml(s.name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join('')}</sheets></workbook>`);
+    zip.file('xl/_rels/workbook.xml.rels', `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((s,i)=>`<Relationship Id="rId${i+1}" Type="${rel}/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join('')}</Relationships>`);
+    sheets.forEach((sheet,i)=>{
+      if (sheet.ids.length > 1048575) throw new Error('한 시트의 Cell ID 수가 엑셀 한도를 초과했습니다.');
+      const rows = ['Cell ID',...sheet.ids].map((id,j)=>`<row r="${j+1}"><c r="A${j+1}" t="inlineStr"><is><t xml:space="preserve">${xml(id)}</t></is></c></row>`).join('');
+      zip.file(`xl/worksheets/sheet${i+1}.xml`, `<worksheet xmlns="${ns}"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols><col min="1" max="1" width="28" customWidth="1"/></cols><sheetData>${rows}</sheetData><autoFilter ref="A1:A${sheet.ids.length+1}"/></worksheet>`);
+    });
+    return zip.generateAsync({type:'blob',compression:'DEFLATE',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+  }
+
+  window.addEventListener('visionqc:label-cells-data', async event => {
+    try {
+      const sheets = classificationCellSheets(event.detail?.items,event.detail?.classes);
+      if (!sheets.length) return showToast('라벨링된 이미지가 없습니다.',true);
+      const blob = await buildClassificationWorkbook(sheets);
+      const url = URL.createObjectURL(blob); const link = document.createElement('a');
+      link.href=url; link.download=`VisionQC_Label_Cell_ID_${new Date().toISOString().slice(0,10)}.xlsx`;
+      document.body.appendChild(link); link.click(); link.remove(); setTimeout(()=>URL.revokeObjectURL(url),3000);
+      showToast(`${sheets.length}개 라벨 시트로 Cell ID를 저장했습니다. 같은 라벨의 중복 Cell ID는 한 번만 기록합니다.`);
+    } catch (error) { showToast(error.message,true); }
+  });
+
+  async function saveCsvFile(fileName, lines, successMessage) {
+    const content = `\uFEFF${lines.join('\r\n')}`;
+    const blob = new Blob([content], { type: 'text/csv;charset=utf-8' });
+    if (window.showSaveFilePicker && window.isSecureContext) {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: fileName,
+          types: [{ description: 'CSV 파일', accept: { 'text/csv': ['.csv'] } }]
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        showToast(successMessage || `${fileName} 저장 완료`);
+        return true;
+      } catch (error) {
+        if (error?.name === 'AbortError') return false;
+        console.warn('showSaveFilePicker failed; falling back to browser download.', error);
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.dispatchEvent(new MouseEvent('click', { view: window, bubbles: false, cancelable: true }));
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    showToast(successMessage || `${fileName} 다운로드를 시작했습니다.`);
+    return true;
+  }
+
+  function csvCaptureParts(timestamp) {
+    const normalized = strictCaptureTimestamp(timestamp);
+    return normalized ? [normalized.slice(0,10), normalized.slice(11,19)] : ['', ''];
+  }
+
+  function downloadMissCsv(position) {
+    if(state.remoteAnalysis)return exportAgentAnalysis('misses',position);
+    const misses = ((state.page === 'main' ? state.dashboardModel : state.model)?.misses || []).filter((item) => item.position === position);
+    if (!misses.length) return showToast(`${position} 미검 데이터가 없습니다.`, true);
+    const tools = [...new Set(misses.flatMap((miss) => Object.keys(miss.record.tools)))].sort();
+    const headers = ['Date', 'Time', 'Cell ID', 'Position', 'Simulated_Total_result'];
+    tools.forEach((tool) => headers.push(`${tool}_result`, `${tool}_score`, `${tool}_threshold`));
+    headers.push('Actual_Image_Count', 'Actual_Image_Path', 'Summary_Date', 'Source_Row_Count', 'Source_Paths');
+    const lines = [headers.map(csvCell).join(',')];
+    misses.forEach((miss) => {
+      const source = miss.record.sourceRows?.[0] || {};
+      const timestamp = source.captureTimestamp || (dashboardDateForRecord(miss.record) ? `${dashboardDateForRecord(miss.record)}T00:00:00` : '');
+      const row = [...csvCaptureParts(timestamp), miss.cellId, miss.position, miss.record.totalResult];
+      tools.forEach((tool) => {
+        const observation = miss.record.tools[tool];
+        row.push(observation?.result || '', Number.isFinite(observation?.representativeScore) ? observation.representativeScore.toFixed(4) : '', observation ? observation.threshold.toFixed(2) : '');
+      });
+      row.push(miss.images.length, miss.images.map((image) => image.relativePath).join(' | '), dashboardDateForRecord(miss.record), miss.record.sourceRows.length, miss.record.sourceRows.map(source => source.fullPath || '').join(' | '));
+      lines.push(row.map(csvCell).join(','));
+    });
+    saveCsvFile(`VisionQC_${position.replace(/[^A-Z]/g, '_')}_미검_${misses.length}건.csv`, lines, `${position} 미검 ${numberText(misses.length)}건 CSV 저장 완료`);
+  }
+
+  async function saveAgentAnalysisHistory() {
+    const remote=state.remoteAnalysis;
+    if(!remote||state.historyImporting||state.simulationProgress?.running)return;
+    state.historyImporting=true;renderCurrentPage();
+    try {
+      await agentAnalysisOperation('save-history',{analysisId:remote.analysisId});
+      if(state.remoteAnalysis===remote)remote.saved=true;
+      state.historyLoaded=false;showToast('현재 분석 결과를 검사 이력 DB에 저장했습니다.');
+    }catch(error){showToast(`DB 저장 실패: ${error.message}`,true);}
+    finally{state.historyImporting=false;renderCurrentPage();}
+  }
+
+  async function exportAgentAnalysis(kind='all',position='') {
+    const remote=state.remoteAnalysis;if(!remote)return;
+    try {
+      const picked=await requestSimulationPicker('/api/pick/folder',{initialPath:ensureSimulationForm().outputRoot || ''});
+      if(!picked?.ok||!picked.path)return;
+      const form=ensureSimulationForm();
+      const body={analysisId:remote.analysisId,outputDirectory:picked.path,maxRows:form.csvMaxRows,splitByDate:form.csvSplitByDate,kind,position,date:state.dashboardDate};
+      if(kind==='score')Object.assign(body,agentScoreRequest(),{cutoff:clampScore($('#vq43-score-cutoff')?.value ?? state.analysisScoreCutoff,.8),compare:state.analysisScoreCompare});
+      const done=await agentAnalysisOperation('export',body);
+      showToast(`${numberText(done.result.count)}행 · ${done.result.files.length}개 CSV 저장 완료: ${picked.path}`);
+    }catch(error){showToast(`CSV 저장 실패: ${error.message}`,true);}
+  }
+
+  function downloadAllResultsCsv() {
+    if(state.remoteAnalysis)return exportAgentAnalysis();
+    const model = state.model;
+    if (!analysisRecordCount(model)) return showToast('저장할 결과 데이터가 없습니다.', true);
+    const tools = model.tools;
+    const headers = ['Date', 'Time', 'Cell ID', 'Position', 'Total_result', 'FullPath', 'ProcessedPath', 'Source_File', 'Source_Row', 'WorkspaceType', 'WorkspaceName', 'WorkspaceKey'];
+    tools.forEach((tool) => headers.push(`${tool}_result`, `${tool}_score`));
+    const lines = [headers.map(csvCell).join(',')];
+    const positions = positionNames();
+    const sorted = [...model.records].sort((a, b) => dashboardDateForRecord(a).localeCompare(dashboardDateForRecord(b)) || positions.indexOf(a.position) - positions.indexOf(b.position) || a.cellId.localeCompare(b.cellId));
+    sorted.forEach((record) => (record.sourceRows || []).forEach((source) => {
+      const timestamp = source.captureTimestamp || '';
+      const row = [...csvCaptureParts(timestamp), record.cellId, record.position, source.totalResult, source.originalFullPath || source.fullPath || '', source.processedPath || '', source.sourceFileName || '', source.sourceRowNumber || '', source.workspaceType || '', source.workspaceName || '', source.workspaceKey || ''];
+      tools.forEach((toolName) => {
+        const tool = source.tools[toolName];
+        row.push(tool?.result || '', Number.isFinite(tool?.score) ? String(tool.score) : '');
+      });
+      lines.push(row.map(csvCell).join(','));
+    }));
+    saveCsvFile(`VisionQC_전체_Position_결과_${lines.length - 1}건.csv`, lines, `전체 Position 원본 결과 ${numberText(lines.length - 1)}행 CSV 저장 완료`);
+  }
+
+  function resetThresholds() {
+    if (!window.confirm('모든 Position과 Tool의 Threshold를 0.50으로 초기화할까요?')) return;
+    state.thresholds = {};
+    persistThresholds();
+    rebuildModel();
+    showToast('모든 Tool Threshold를 0.50으로 초기화했습니다.');
+  }
+
+  function actualNgDetectedExclusion(point, threshold) {
+    return Array.isArray(point?.otherToolNgScores) && point.otherToolNgScores.some((item) => item.score >= threshold);
+  }
+
+  // CSV 중복 행에 Tool 결과가 나뉘어 있어도 Cell ID + Position 전체 기준으로 비교한다.
+  function recordOtherToolNgScores(record, selectedTool) {
+    const selected = String(selectedTool || '').toLowerCase();
+    const highestByTool = new Map();
+    (record?.sourceRows || []).forEach((sourceRow) => {
+      Object.entries(sourceRow?.tools || {}).forEach(([tool, observation]) => {
+        const score = observation?.score;
+        if (String(tool).toLowerCase() === selected || observation?.result !== 'NG' || !Number.isFinite(score)) return;
+        const prior = highestByTool.get(tool);
+        if (!Number.isFinite(prior) || score > prior) highestByTool.set(tool, score);
+      });
+    });
+    return Array.from(highestByTool.entries()).map(([tool, score]) => ({ tool, score }));
+  }
+
+  // 메인 화면과 Score 분석이 같은 실제 NG 최소 Score 규칙을 사용한다.
+  function actualNgScoreCandidates(records, selectedTool, otherToolExclusionScore) {
+    const threshold = clampScore(otherToolExclusionScore, 0.80);
+    const eligible = [], excluded = [];
+    (records || []).forEach((record) => {
+      const excludedByOtherTool = actualNgDetectedExclusion({ otherToolNgScores:recordOtherToolNgScores(record, selectedTool) }, threshold);
+      (record.sourceRows || []).forEach((row) => {
+        const observation = row?.tools?.[selectedTool];
+        if (observation?.result !== 'NG' || !Number.isFinite(observation.score)) return;
+        (excludedByOtherTool ? excluded : eligible).push(observation.score);
+      });
+    });
+    return { eligible, excluded, threshold };
+  }
+
+  function scorePoints(tool, scope, position, { excludeOtherToolNg = false, otherToolNgScoreThreshold = state.actualNgOtherToolExclusionScore } = {}) {
+    const model = state.model;
+    const points = [];
+    model.records.forEach((record) => {
+      if (position !== 'ALL' && record.position !== position) return;
+      const hasActualImage = model.actualMap.has(record.key);
+      if ((scope === 'ACTUAL_NG_TOOL_NG' || scope === 'ACTUAL_NG_TOOL_OK') && !hasActualImage) return;
+      // Match the dashboard's final Cell·Position miss, including threshold-filtered NG observations.
+      if (scope === 'ACTUAL_NG_TOOL_OK' && record.totalResult !== 'OK') return;
+      record.sourceRows.forEach((row, index) => {
+        const observation = row.tools[tool];
+        if (!observation || !Number.isFinite(observation.score)) return;
+        if (scope === 'TOOL_OK' && observation.result !== 'OK') return;
+        if (scope === 'TOOL_NG' && observation.result !== 'NG') return;
+        if (scope === 'ACTUAL_NG_TOOL_NG' && observation.result !== 'NG') return;
+        const key = `${record.key}|${tool}|${index}`;
+        const otherToolNgScores = recordOtherToolNgScores(record, tool);
+        const point = { key, recordKey: record.key, sourceRowIndex:index, cellId: record.cellId, position: record.position, result: observation.result, score: observation.score, hasActualImage, hasCsvImage:!!row.fullPath, fullPath:row.fullPath || '', sourceFileName: row.sourceFileName || '', sourceRowNumber: row.sourceRowNumber || '', otherToolNgScores };
+        if (excludeOtherToolNg && scope === 'ACTUAL_NG_TOOL_NG' && actualNgDetectedExclusion(point, clampScore(otherToolNgScoreThreshold, 0.80))) return;
+        points.push(point);
+      });
+    });
+    return points;
+  }
+
+  function analysisScorePointOptions(scope = state.analysisScope) {
+    return scope === 'ACTUAL_NG_TOOL_NG'
+      ? { excludeOtherToolNg:true, otherToolNgScoreThreshold:state.actualNgOtherToolExclusionScore }
+      : {};
+  }
+
+  function actualNgMinimumScore(tool, position, otherToolExclusionScore) {
+    const candidates = scorePoints(tool, 'ACTUAL_NG_TOOL_NG', position);
+    const threshold = clampScore(otherToolExclusionScore, 0.80);
+    const excluded = candidates.filter((point) => actualNgDetectedExclusion(point, threshold));
+    const eligible = candidates.filter((point) => !actualNgDetectedExclusion(point, threshold));
+    return {
+      candidates,
+      eligible,
+      excluded,
+      threshold,
+      min:eligible.length ? Math.min(...eligible.map((point) => point.score)) : null
+    };
+  }
+
+  function downloadScoreFilterCsv() {
+    if(state.remoteAnalysis)return exportAgentAnalysis('score');
+    const cutoffInput = $('#vq43-score-cutoff');
+    state.analysisScoreCutoff = clampScore(cutoffInput?.value ?? state.analysisScoreCutoff, 0.80);
+    const points = sortAnalysisScorePoints(scorePoints(state.analysisTool, state.analysisScope, state.analysisPosition, analysisScorePointOptions()));
+    const filtered = points.filter((point) => state.analysisScoreCompare === 'LTE' ? point.score <= state.analysisScoreCutoff : point.score >= state.analysisScoreCutoff);
+    if (!filtered.length) return showToast('조건에 맞는 Score 데이터가 없습니다.', true);
+    const lines = [['Cell ID', 'Position', 'Tool', 'Result', 'Score', 'Condition', 'FullPath', 'Source_File', 'Source_Row'].map(csvCell).join(',')];
+    const condition = `Score ${state.analysisScoreCompare === 'LTE' ? '<=' : '>='} ${state.analysisScoreCutoff.toFixed(2)}`;
+    filtered.forEach((point) => lines.push([point.cellId, point.position, state.analysisTool, point.result, point.score.toFixed(4), condition, point.fullPath || '', point.sourceFileName, point.sourceRowNumber].map(csvCell).join(',')));
+    const scopeLabel = state.analysisScope === 'TOOL_OK' ? 'TOOL_OK' : state.analysisScope === 'TOOL_NG' ? 'TOOL_NG' : state.analysisScope === 'ACTUAL_NG_TOOL_NG' ? 'ACTUAL_NG_DETECTED' : 'ACTUAL_NG_MISSED';
+    saveCsvFile(`VisionQC_${state.analysisTool}_${scopeLabel}_${state.analysisScoreCompare}_${state.analysisScoreCutoff.toFixed(2)}_${filtered.length}건.csv`, lines, `Score 조건 ${numberText(filtered.length)}건 CSV 저장 완료`);
+  }
+
+  function customDropdown(kind, label, value, options) {
+    const selected = options.find((option) => option.value === value) || options[0];
+    return `<div class="vq43-dropdown-field"><label>${escapeHtml(label)}</label><div class="vq43-dropdown" data-vq-dropdown="${kind}"><button type="button" class="vq43-dropdown-button" aria-haspopup="listbox" aria-expanded="false"><span>${escapeHtml(selected?.label || '')}</span><b aria-hidden="true">⌄</b></button><div class="vq43-dropdown-menu" role="listbox">${options.map((option) => `<button type="button" class="vq43-dropdown-option ${option.value === value ? 'selected' : ''}" data-value="${escapeHtml(option.value)}" role="option" aria-selected="${option.value === value}">${escapeHtml(option.label)}</button>`).join('')}</div></div></div>`;
+  }
+
+  function sortAnalysisScorePoints(points) {
+    return [...(points || [])].sort((left, right) =>
+      Number(left.score || 0) - Number(right.score || 0) ||
+      String(left.position || '').localeCompare(String(right.position || '')) ||
+      String(left.cellId || '').localeCompare(String(right.cellId || '')) ||
+      Number(left.sourceRowNumber || 0) - Number(right.sourceRowNumber || 0) ||
+      String(left.key || '').localeCompare(String(right.key || ''))
+    );
+  }
+
+  function agentScoreRequest() {
+    return {analysisId:state.remoteAnalysis.analysisId,tool:state.analysisTool,position:state.analysisPosition,scope:state.analysisScope,
+      excludeOtherToolNg:state.analysisScope==='ACTUAL_NG_TOOL_NG',exclusionThreshold:state.actualNgOtherToolExclusionScore,pageSize:300};
+  }
+
+  function adoptAgentScorePage(page) {
+    state.analysisPoints=(page.records || []).map(row=>({ ...row,key:`agent-score:${row.observationId}`,recordKey:`agent-score:${row.observationId}`,
+      sourceRowIndex:0,hasCsvImage:!!row.fullPath,hasActualImage:!!row.hasActualImage,otherToolNgScores:[] }));
+    state.analysisPointMap=new Map(state.analysisPoints.map(point=>[point.key,point]));
+    state.model.recordMap=new Map();state.model.actualMap=new Map();
+    state.analysisPoints.forEach(point=>{
+      const source={...point,tools:{[state.analysisTool]:{tool:state.analysisTool,result:point.result,score:point.score,overlayPath:point.overlayPath}},totalResult:point.result};
+      state.model.recordMap.set(point.recordKey,{key:point.recordKey,cellId:point.cellId,position:point.position,tools:source.tools,sourceRows:[source],totalResult:point.result});
+    });
+  }
+
+  async function loadAgentScores() {
+    const remote=state.remoteAnalysis;if(!remote||remote.scoresLoading||remote.refreshing)return;
+    const request=agentScoreRequest(),key=JSON.stringify({...request,revision:remote.revision||0});
+    remote.scoresLoading=true;
+    try {
+      await waitAnalysisOperation(await analysisApi('status',{analysisId:remote.analysisId}));
+      const stats=(await agentAnalysisOperation('statistics',request)).result;
+      let minimum={min:null,eligible:0,total:0};
+      if(state.model.actualUniqueCount){
+        const all=(await agentAnalysisOperation('statistics',{...request,scope:'ACTUAL_NG_TOOL_NG',excludeOtherToolNg:false})).result;
+        const eligible=(await agentAnalysisOperation('statistics',{...request,scope:'ACTUAL_NG_TOOL_NG',excludeOtherToolNg:true})).result;
+        minimum={min:eligible.total.min,eligible:eligible.total.count,total:all.total.count};
+      }
+      const response=await analysisApi('score-window',{...request,afterScore:-1,afterId:0});
+      if(state.remoteAnalysis!==remote||JSON.stringify({...agentScoreRequest(),revision:remote.revision||0})!==key)return;
+      remote.scores={key,stats,minimum,page:response.page,offset:0};adoptAgentScorePage(response.page);
+    } catch(error){remote.scoreError=error.message;showToast(`Score 조회 실패: ${error.message}`,true);}
+    finally {
+      remote.scoresLoading=false;
+      if(state.remoteAnalysis===remote&&state.page==='analysis'){
+        if(!remote.scoreError)renderCurrentPage();
+        else {const target=$('#vq43-agent-score-status');if(target)target.textContent=remote.scoreError;}
+      }
+    }
+  }
+
+  async function changeAgentScorePage(direction) {
+    const remote=state.remoteAnalysis,view=remote?.scores;if(!view||remote.scoresLoading)return;
+    if(direction<0&&view.offset===0)return showModalBoundary(-1);
+    if(direction>0&&!view.page.hasMore)return showModalBoundary(1);
+    remote.scoresLoading=true;
+    try {
+      const previous=direction<0;
+      const response=await analysisApi('score-window',{...agentScoreRequest(),previous,
+        afterScore:previous?view.page.previousScore:view.page.nextScore,afterId:previous?view.page.previousId:view.page.nextId});
+      if(state.remoteAnalysis!==remote)return;
+      view.offset=Math.max(0,view.offset+(previous?-response.page.records.length:view.page.records.length));
+      view.page={...response.page,hasMore:previous?true:response.page.hasMore};adoptAgentScorePage(view.page);renderCurrentPage();
+    }catch(error){showToast(error.message,true);}finally{remote.scoresLoading=false;}
+  }
+
+  function renderAgentAnalysis() {
+    const remote=state.remoteAnalysis,model=state.model;
+    if(!analysisRecordCount(model)||!model.tools.length)return emptyPage('Score 분석 데이터가 없습니다','Tool 결과를 포함한 CSV를 입력하세요.');
+    if(!model.tools.includes(state.analysisTool))state.analysisTool=model.tools[0];
+    const scopes=[{value:'TOOL_OK',label:'선택 Tool의 OK Score'},{value:'TOOL_NG',label:'선택 Tool의 NG Score'},{value:'ACTUAL_NG_TOOL_NG',label:'NG Image를 NG로 검출한 Score'},{value:'ACTUAL_NG_TOOL_OK',label:'실제 미검 Cell의 Tool Score'}];
+    const key=JSON.stringify({...agentScoreRequest(),revision:remote.revision||0});
+    const view=remote.scores?.key===key?remote.scores:null;
+    const filters=`<div class="vq43-filter">${customDropdown('position','Position',state.analysisPosition,[{value:'ALL',label:'전체 Position'},...model.positionSummaries.map(p=>({value:p.position,label:p.position}))])}${customDropdown('tool','Tool',state.analysisTool,model.tools.map(tool=>({value:tool,label:tool})))}${customDropdown('scope','분석 범위',state.analysisScope,scopes)}</div>`;
+    if(!view){
+      $('#vq43-page').innerHTML=`<div class="vq43-content"><h1 class="vq43-title">Tool별 Score 분석</h1>${filters}<div id="vq43-agent-score-status" class="vq43-note">에이전트에서 전체 Score를 집계하고 있습니다.</div></div>`;
+      remote.scoreError='';loadAgentScores();return;
+    }
+    const total=view.stats.total,minimum=view.minimum;
+    const summaryRow=label=>{const r=view.stats.byResult.find(r=>r.result===label)||{count:0};return `<div class="vq43-table-row"><span>${label}</span><span>${numberText(r.count)}</span><span>${scoreText(r.mean)}</span><span>${scoreText(r.min)}</span><span>${scoreText(r.max)}</span><span>${scoreText(r.median)}</span></div>`;};
+    const weighted=view.stats.bins.map(bin=>({score:(Number(bin.bin)+.5)/20,result:bin.result,weight:Number(bin.count)}));
+    $('#vq43-page').innerHTML=`<div class="vq43-content vq43-analysis-page"><div class="vq43-eyebrow">Detailed Analysis</div><h1 class="vq43-title">Tool별 Score 분석</h1>${filters}
+      <div class="vq43-kpi-grid">${kpi('Score 데이터',numberText(total.count),'전체 조건의 검사 결과')}${kpi('평균 Score',scoreText(total.mean),'전체 데이터','blue')}${kpi('최소 Score',scoreText(total.min),'전체 데이터','amber')}${kpi('최대 / 중앙값',scoreText(total.max),`Median ${scoreText(total.median)}`)}</div>
+      <div class="vq43-analysis-export"><strong>Score 조건 CSV 저장</strong><label>Score<input id="vq43-score-cutoff" type="number" min="0" max="1" step="0.01" value="${state.analysisScoreCutoff}"></label>${customDropdown('compare','조건',state.analysisScoreCompare,[{value:'GTE',label:'이상 (≥)'},{value:'LTE',label:'이하 (≤)'}])}<button class="vq43-btn vq43-btn-green" data-vq-action="download-score-filter">CSV 저장</button></div>
+      <section class="vq43-actual-ng-minimum"><div><strong>실제 NG 검출 최소 Score</strong><p>다른 Tool이 원래 NG이며 아래 Score 이상인 Cell은 제외합니다.</p></div><label>다른 Tool NG 제외 기준<input id="vq43-actual-ng-exclusion-score" type="number" min="0.50" max="1" step=".01" value="${state.actualNgOtherToolExclusionScore}"></label><div class="vq43-actual-ng-minimum-value"><b>${scoreText(minimum.min)}</b><small>후보 ${numberText(minimum.eligible)} · 제외 ${numberText(minimum.total-minimum.eligible)} / 전체 ${numberText(minimum.total)}</small></div></section>
+      <div class="vq43-table vq43-summary-table"><div class="vq43-table-row head"><span>구분</span><span>개수</span><span>평균</span><span>최소</span><span>최대</span><span>중앙값</span></div>${summaryRow('OK')}${summaryRow('NG')}</div>
+      <div class="vq43-chart-grid"><div class="vq43-chart-card"><h3>Score 분포 · 전체 데이터</h3><div class="vq43-chart-area">${total.count?histogramSvg(weighted):'<div class="vq43-chart-empty">해당 조건의 Score가 없습니다.</div>'}</div></div><div class="vq43-chart-card"><div class="vq43-chart-head"><h3>Cell별 Score</h3><button class="vq43-btn" data-vq-action="open-chart-modal">확대 보기</button></div><div class="vq43-history-navigation"><span>${numberText(view.offset+(state.analysisPoints.length?1:0))}–${numberText(view.offset+state.analysisPoints.length)} / ${numberText(total.count)}</span><button class="vq43-btn" data-agent-score-page="-1" ${view.offset===0?'disabled':''}>이전</button><button class="vq43-btn" data-agent-score-page="1" ${!view.page.hasMore?'disabled':''}>다음</button></div><div class="vq43-chart-area vq43-analysis-scatter">${state.analysisPoints.length?scatterSvg(state.analysisPoints,{interactive:true}):'<div class="vq43-chart-empty">해당 조건의 Score가 없습니다.</div>'}</div></div></div></div>`;
+    $$('[data-agent-score-page]').forEach(button=>button.onclick=()=>changeAgentScorePage(Number(button.dataset.agentScorePage)));
+  }
+
+  function renderAnalysis() {
+    if(state.remoteAnalysis)return renderAgentAnalysis();
+    const model = state.model;
+    if (!analysisRecordCount(model) || !model.tools.length) return emptyPage('Score 분석 데이터가 없습니다', '설정에서 *_result 및 *_score 열이 포함된 Position 결과 파일을 입력하세요.');
+    if (!model.tools.includes(state.analysisTool)) state.analysisTool = model.tools[0];
+    const allowedScopes = ['TOOL_OK', 'TOOL_NG', 'ACTUAL_NG_TOOL_NG', 'ACTUAL_NG_TOOL_OK'];
+    if (!allowedScopes.includes(state.analysisScope)) state.analysisScope = 'TOOL_NG';
+    // 그래프와 이미지 뷰어가 같은 낮은 Score -> 높은 Score 순서를 공유해야 한다.
+    const points = sortAnalysisScorePoints(scorePoints(state.analysisTool, state.analysisScope, state.analysisPosition, analysisScorePointOptions()));
+    state.analysisPoints = points;
+    state.analysisPointMap = new Map(points.map((point) => [point.key, point]));
+    const values = points.map((point) => point.score);
+    const avg = mean(values), min = values.length ? Math.min(...values) : null, max = values.length ? Math.max(...values) : null, med = median(values);
+    const okValues = points.filter((point) => point.result === 'OK').map((point) => point.score);
+    const ngValues = points.filter((point) => point.result === 'NG').map((point) => point.score);
+    const actualNgMinimum = actualNgMinimumScore(state.analysisTool, state.analysisPosition, state.actualNgOtherToolExclusionScore);
+    const scopeInfo = {
+      TOOL_OK: { text: '실제 NG 이미지 경로와 관계없이 선택 Tool의 원본 OK 판정 Score만 표시합니다.', label: '선택 Tool의 OK Score', color: '초록: Tool OK Score' },
+      TOOL_NG: { text: '실제 NG 이미지 경로와 관계없이 선택 Tool의 원본 NG 판정 Score만 표시합니다.', label: '선택 Tool의 NG Score', color: '빨강: Tool NG Score' },
+      ACTUAL_NG_TOOL_NG: { text: `NG 이미지 폴더에 동일 Cell ID + Position 이미지가 있고, 선택 Tool이 NG로 판정한 Score만 표시합니다. 다른 Tool이 NG이고 ${state.actualNgOtherToolExclusionScore.toFixed(2)} 이상인 행은 모든 차트·KPI·CSV에서 제외합니다.`, label: 'NG Image를 NG로 검출한 Score', color: '빨강: 실제 NG 이미지 중 Tool NG Score' },
+      ACTUAL_NG_TOOL_OK: { text: '동일 날짜 · Cell ID · Position의 실제 NG 이미지가 있고, Threshold 적용 후 최종 시뮬레이션 판정이 OK인 미검 Cell의 선택 Tool Score를 표시합니다. 점의 OK/NG는 원본 Tool 판정입니다.', label: '실제 미검 Cell의 Tool Score', color: '실제 미검 Cell · 색상은 원본 Tool 판정' }
+    }[state.analysisScope];
+    $('#vq43-page').innerHTML = `
+      <div class="vq43-content vq43-analysis-page"><div class="vq43-eyebrow" style="color:#a78bfa">Detailed Analysis</div><h1 class="vq43-title">Tool별 Score 분석</h1><p class="vq43-subtitle">Tool 판정 결과와 Score를 조건별로 분리하여 분석합니다.</p>
+        <div class="vq43-analysis-upper-grid"><div class="vq43-analysis-left"><div class="vq43-filter">${customDropdown('position', 'Position', state.analysisPosition, [{ value: 'ALL', label: '전체 Position' }, ...positionNames().map((position) => ({ value: position, label: position }))])}${customDropdown('tool', 'Tool', state.analysisTool, model.tools.map((tool) => ({ value: tool, label: tool })))}${customDropdown('scope', '분석 범위', state.analysisScope, [{ value: 'TOOL_OK', label: '선택 Tool의 OK Score' }, { value: 'TOOL_NG', label: '선택 Tool의 NG Score' }, { value: 'ACTUAL_NG_TOOL_NG', label: 'NG Image를 NG로 검출한 Score' }, { value: 'ACTUAL_NG_TOOL_OK', label: '실제 미검 Cell의 Tool Score' }])}</div><div class="vq43-note vq43-analysis-scope-note">${escapeHtml(scopeInfo.text)}</div><div class="vq43-kpi-grid">${kpi('Score 데이터', numberText(points.length), `OK ${okValues.length} · NG ${ngValues.length}`)}${kpi('평균 Score', scoreText(avg), '그래프 파란 점선', 'blue')}${kpi('최소 Score', scoreText(min), '그래프 노란 강조', 'amber')}${kpi('최대 / 중앙값', scoreText(max), `Median ${scoreText(med)}`)}</div></div><div class="vq43-analysis-right"><div class="vq43-analysis-export"><div><strong>Score 조건 CSV 저장</strong><span>현재 Position · Tool · 분석 범위 안에서 Score 조건으로 필터합니다.</span></div><label>Score<input id="vq43-score-cutoff" type="number" inputmode="decimal" min="0.50" max="1.00" step="0.01" value="${state.analysisScoreCutoff.toFixed(2)}"></label>${customDropdown('compare', '조건', state.analysisScoreCompare, [{ value: 'GTE', label: '이상 (≥)' }, { value: 'LTE', label: '이하 (≤)' }])}<button class="vq43-btn vq43-btn-green" data-vq-action="download-score-filter">CSV 저장</button></div><section class="vq43-actual-ng-minimum"><div><strong>실제 NG 검출 최소 Score</strong><p>선택 Tool이 실제 NG 이미지를 NG로 검출한 점수만 대상으로 계산합니다. 다른 Tool이 함께 NG이고 아래 기준 이상이면 그 행은 최소값 후보에서 제외합니다.</p></div><label>다른 Tool NG 제외 기준<input id="vq43-actual-ng-exclusion-score" type="number" inputmode="decimal" min="0.50" max="1.00" step="0.01" value="${actualNgMinimum.threshold.toFixed(2)}"></label><div class="vq43-actual-ng-minimum-value"><span>조건 적용 최소</span><b>${scoreText(actualNgMinimum.min)}</b><small>후보 ${numberText(actualNgMinimum.eligible.length)} · 제외 ${numberText(actualNgMinimum.excluded.length)} / 전체 ${numberText(actualNgMinimum.candidates.length)}</small></div></section><div class="vq43-table vq43-summary-table"><div class="vq43-table-row head"><span>구분</span><span>개수</span><span>평균</span><span>최소</span><span>최대</span><span>중앙값</span></div>${scoreSummaryRow('OK', okValues)}${scoreSummaryRow('NG', ngValues)}</div></div></div>
+        <div class="vq43-chart-grid"><div class="vq43-chart-card"><div class="vq43-chart-head"><div><h3>Score 분포</h3><p>${escapeHtml(scopeInfo.color)}</p></div><span>▥</span></div><div class="vq43-chart-area">${points.length ? histogramSvg(points) : '<div class="vq43-chart-empty">해당 조건의 Score가 없습니다.</div>'}</div></div><div class="vq43-chart-card"><div class="vq43-chart-head"><div><h3>Cell별 Score</h3><p>낮은 Score부터 정렬 · 점 클릭 시 CSV FullPath 또는 실제 NG 이미지를 표시합니다.</p></div><button class="vq43-chart-expand-btn" type="button" data-vq-action="open-chart-modal" ${points.length ? '' : 'disabled'}>⛶ 확대 보기</button></div><div class="vq43-chart-area vq43-analysis-scatter">${points.length ? scatterSvg(points,{interactive:true}) : '<div class="vq43-chart-empty">해당 조건의 Score가 없습니다.</div>'}</div></div></div>
+      </div>`;
+  }
+
+  function scoreSummaryRow(label, values) {
+    return `<div class="vq43-table-row"><span class="tool ${label === 'NG' ? 'vq43-red' : 'vq43-green'}">${label}</span><span>${values.length}</span><span class="vq43-mono">${scoreText(mean(values))}</span><span class="vq43-mono vq43-amber">${scoreText(values.length ? Math.min(...values) : null)}</span><span class="vq43-mono">${scoreText(values.length ? Math.max(...values) : null)}</span><span class="vq43-mono">${scoreText(median(values))}</span></div>`;
+  }
+
+  function histogramSvg(points) {
+    const width = 900, height = 280, left = 54, right = 18, top = 24, bottom = 44;
+    const minScore = 0.50, maxScore = 1.00, step = 0.05;
+    const bucketCount = Math.round((maxScore - minScore) / step);
+    const plotW = width - left - right, plotH = height - top - bottom;
+    const buckets = Array.from({ length: bucketCount }, (_, i) => ({ start: minScore + i * step, end: minScore + (i + 1) * step, ok: 0, ng: 0 }));
+    points.forEach((point) => {
+      const clamped = Math.max(minScore, Math.min(maxScore, point.score));
+      const index = Math.min(bucketCount - 1, Math.max(0, Math.floor((clamped - minScore) / step)));
+      if (point.result === 'NG') buckets[index].ng += Number(point.weight ?? 1); else buckets[index].ok += Number(point.weight ?? 1);
+    });
+    const maxCount = Math.max(1, ...buckets.flatMap((bucket) => [bucket.ok, bucket.ng]));
+    const groupW = plotW / bucketCount, barW = groupW * .31;
+    const countGrid = [0,.25,.5,.75,1].map((ratio) => {
+      const y = top + plotH * (1-ratio);
+      return `<line x1="${left}" x2="${width-right}" y1="${y}" y2="${y}" stroke="#1e293b"/><text x="${left-9}" y="${y+4}" text-anchor="end" font-size="13" fill="#64748b">${Math.round(maxCount*ratio)}</text>`;
+    }).join('');
+    const bars = buckets.map((bucket, i) => {
+      const center = left + groupW*i + groupW/2;
+      const okH = plotH*bucket.ok/maxCount, ngH = plotH*bucket.ng/maxCount;
+      return `<rect x="${center-barW-1}" y="${top+plotH-okH}" width="${barW}" height="${okH}" rx="2" fill="#10b981"><title>${bucket.start.toFixed(2)}~${bucket.end.toFixed(2)} OK ${bucket.ok}</title></rect><rect x="${center+1}" y="${top+plotH-ngH}" width="${barW}" height="${ngH}" rx="2" fill="#ef4444"><title>${bucket.start.toFixed(2)}~${bucket.end.toFixed(2)} NG ${bucket.ng}</title></rect><text x="${center}" y="${height-15}" text-anchor="middle" font-size="12" fill="#64748b">${bucket.start.toFixed(2)}</text>`;
+    }).join('');
+    return `<svg viewBox="0 0 ${width} ${height}">${countGrid}${bars}<line x1="${left}" x2="${width-right}" y1="${top+plotH}" y2="${top+plotH}" stroke="#475569"/><text x="${width-right}" y="${height-3}" text-anchor="end" font-size="12" fill="#64748b">Score (0.05 간격)</text></svg>`;
+  }
+
+  function scatterSvg(points, options = {}) {
+    const sorted = sortAnalysisScorePoints(points), values = sorted.map((point) => point.score), avg = mean(values), min = values.length ? Math.min(...values) : null;
+    const width=options.width || 900,height=options.height || 300,left=options.large?72:54,right=options.large?34:20,top=options.large?38:24,bottom=options.large?58:42,plotW=width-left-right,plotH=height-top-bottom;
+    const minScore = 0.50, maxScore = 1.00, step = 0.05;
+    const y = (score) => {
+      const clamped = Math.max(minScore, Math.min(maxScore, score));
+      return top + plotH * (1 - (clamped - minScore) / (maxScore - minScore));
+    };
+    const x = (index) => left+(sorted.length<=1?plotW/2:plotW*index/(sorted.length-1));
+    const ticks = Array.from({ length: 11 }, (_, i) => minScore + i * step);
+    const tickFont = options.large ? 17 : 12;
+    const grid=ticks.map((value)=>`<line x1="${left}" x2="${width-right}" y1="${y(value)}" y2="${y(value)}" stroke="#1e293b"/><text x="${left-11}" y="${y(value)+5}" text-anchor="end" font-size="${tickFont}" fill="#7c8da8">${value.toFixed(2)}</text>`).join('');
+    const lines=`${avg!==null?`<line x1="${left}" x2="${width-right}" y1="${y(avg)}" y2="${y(avg)}" stroke="#38bdf8" stroke-width="2" stroke-dasharray="6 5"/><text x="${width-right}" y="${y(avg)-8}" text-anchor="end" font-size="${options.large?18:13}" fill="#7dd3fc">AVG ${avg.toFixed(4)}</text>`:''}${min!==null?`<line x1="${left}" x2="${width-right}" y1="${y(min)}" y2="${y(min)}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="3 4"/><text x="${left+5}" y="${y(min)-8}" font-size="${options.large?18:13}" fill="#fbbf24">MIN ${min.toFixed(4)}</text>`:''}`;
+    const poly=sorted.length>1?`<polyline points="${sorted.map((point,i)=>`${x(i)},${y(point.score)}`).join(' ')}" fill="none" stroke="#334155" stroke-width="${options.large?1.5:1}"/>`:'';
+    const dots=sorted.map((point,i)=>{
+      const attrs = options.interactive ? ` class="vq43-scatter-point" data-vq-point-key="${escapeHtml(point.key)}" tabindex="0" role="button" aria-label="${escapeHtml(point.cellId)} ${escapeHtml(point.position)} Score ${point.score.toFixed(4)}"` : '';
+      const radius = point.score===min ? (options.large?8:5) : (options.large?6:3.5);
+      const imageStroke = point.hasActualImage ? '#a78bfa' : '#0f172a';
+      return `<circle${attrs} cx="${x(i)}" cy="${y(point.score)}" r="${radius}" fill="${point.result==='NG'?'#ef4444':'#10b981'}" stroke="${point.score===min?'#fbbf24':imageStroke}" stroke-width="${point.score===min?3:(point.hasActualImage?2:1)}"><title>${escapeHtml(point.cellId)} · ${escapeHtml(point.position)} · ${point.result} · Score ${point.score.toFixed(4)}${point.hasActualImage?' · 이미지 있음':''}</title></circle>`;
+    }).join('');
+    return `<svg viewBox="0 0 ${width} ${height}" data-vq-scatter-svg="1">${grid}${lines}${poly}${dots}<text x="${left}" y="${height-(options.large?18:12)}" font-size="${options.large?17:13}" fill="#7c8da8">낮은 Score</text><text x="${width-right}" y="${height-(options.large?18:12)}" text-anchor="end" font-size="${options.large?17:13}" fill="#7c8da8">높은 Score</text></svg>`;
+  }
+
+  function parseHistoryCellIds(value) {
+    const source = Array.isArray(value) ? value : String(value || '').split(/[\r\n,;\t ]+/);
+    const seen = new Set();
+    const ids = [];
+    source.forEach((item) => {
+      const id = String(item || '').trim().toUpperCase();
+      if (!id || seen.has(id) || ids.length >= 10000) return;
+      seen.add(id);
+      ids.push(id);
+    });
+    return ids;
+  }
+
+  function applyMainDashboardLayout() {
+    if (state.page !== 'main') return;
+    const content = $('#vq43-page > .vq43-content');
+    if (!content) return;
+    content.classList.add('vq43-main-dashboard');
+    $$('.vq43-section', content).forEach((section) => {
+      const title = section.querySelector('.vq43-section-title h3')?.textContent?.trim() || '';
+      if (title === 'Cell별 NG') section.classList.add('vq43-main-cell');
+      else if (title === 'Position별 NG') section.classList.add('vq43-main-position');
+      else if (title === 'Position별 Tool NG 구성') section.classList.add('vq43-main-tools');
+      else if (title === 'Position별 미검 Cell ID') section.classList.add('vq43-main-misses');
+    });
+    const cell = $('.vq43-main-cell', content), position = $('.vq43-main-position', content);
+    const history = $('.vq43-main-history-dashboard', content), tools = $('.vq43-main-tools', content);
+    if (cell && position && history && tools) {
+      const left = document.createElement('div'), right = document.createElement('div');
+      left.className = 'vq43-main-column vq43-main-column-left';
+      right.className = 'vq43-main-column vq43-main-column-right';
+      content.insertBefore(left, cell);
+      content.insertBefore(right, cell);
+      left.append(cell, position);
+      const misses = $('.vq43-main-misses', content);
+      if (misses) left.append(misses);
+      right.append(history, tools);
+    }
+  }
+
+  function openHistoryCellIdDialog() {
+    state.historyCellIdDraft = (state.historyFilters.cellIds || []).join('\n');
+    state.historyCellDialogOpen = true;
+    renderHistory();
+    bindPageControls();
+    setTimeout(() => $('#vq43-history-cell-id-draft')?.focus(), 0);
+  }
+
+  function closeHistoryCellIdDialog() {
+    state.historyCellDialogOpen = false;
+    renderHistory();
+    bindPageControls();
+  }
+
+  function applyHistoryCellIds() {
+    const input = $('#vq43-history-cell-id-draft');
+    const ids = parseHistoryCellIds(input?.value ?? state.historyCellIdDraft);
+    state.historyFilters.cellIds = ids;
+    state.historyFilters.cellId = '';
+    state.historyCellIdDraft = ids.join('\n');
+    state.historyCellDialogOpen = false;
+    refreshHistory(true);
+  }
+
+  function clearHistoryCellIds() {
+    state.historyFilters.cellIds = [];
+    state.historyFilters.cellId = '';
+    state.historyCellIdDraft = '';
+    state.historyCellDialogOpen = false;
+    refreshHistory(true);
+  }
+
+  function historySelectOptions(items, selected, allLabel = '전체') {
+    const normalized = (Array.isArray(items) ? items : []).map((item) => typeof item === 'string'
+      ? { value:item, label:item }
+      : { value:String(item?.value ?? item?.key ?? ''), label:String(item?.label ?? item?.name ?? item?.value ?? '') })
+      .filter((item) => item.value);
+    if (selected && !normalized.some((item) => item.value === selected)) normalized.unshift({ value:selected, label:selected });
+    return '<option value="">' + escapeHtml(allLabel) + '</option>' + normalized.map((item) =>
+      '<option value="' + escapeHtml(item.value) + '" ' + (item.value === selected ? 'selected' : '') + '>' + escapeHtml(item.label) + '</option>').join('');
+  }
+
+  function historyWorkspaceType(item) {
+    const explicit = String(item?.workspaceType ?? item?.type ?? '').trim().toLowerCase();
+    if (explicit) return explicit;
+    return String(item?.label ?? '').split('·')[0].trim().toLowerCase();
+  }
+
+  function historyWorkspacesForType(items, workspaceType) {
+    const type = String(workspaceType || '').trim().toLowerCase();
+    return (Array.isArray(items) ? items : []).filter((item) => !type || historyWorkspaceType(item) === type);
+  }
+
+  function bindHistoryControls(shell) {
+    if (state.page !== 'history') return;
+    $$('[data-history-field]', shell).forEach((input) => {
+      const field = input.dataset.historyField;
+      const sync = () => { state.historyFilters[field] = input.value; };
+      input.oninput = sync;
+      input.onchange = () => {
+        sync();
+        if (['position','workspaceType','workspaceKey'].includes(field)) {
+          if (field === 'position') state.historyFilters.workspaceType = '';
+          if (field !== 'workspaceKey') state.historyFilters.workspaceKey = '';
+          if (state.historyData?.filterOptions) {
+            state.historyData.filterOptions.tools = [];
+            state.historyData.filterOptions.workspaces = field === 'workspaceType' ? historyWorkspacesForType(state.historyData.filterOptions.workspaces, input.value) : field === 'position' ? [] : state.historyData.filterOptions.workspaces;
+            if (field === 'position') state.historyData.filterOptions.workspaceTypes = [];
+          }
+          state.historyFilters.tool = '';
+          refreshHistory(true);
+        }
+      };
+      input.onkeydown = (event) => {
+        event.stopPropagation();
+        if (event.key === 'Enter') { event.preventDefault(); refreshHistory(true); }
+      };
+      input.onclick = (event) => { event.stopPropagation(); if (input.type === 'date') { try { input.showPicker?.(); } catch (_) {} } };
+    });
+    const draft = $('#vq43-history-cell-id-draft', shell);
+    if (draft) {
+      draft.oninput = () => { state.historyCellIdDraft = draft.value; };
+      draft.onclick = (event) => event.stopPropagation();
+      draft.onkeydown = (event) => event.stopPropagation();
+    }
+  }
+
+  function historyCountBarsLegacy(daily) {
+    const rows = Array.isArray(daily) ? daily : [];
+    if (!rows.length) return '<div class="vq43-history-empty">표시할 날짜별 이력이 없습니다.</div>';
+    const max = Math.max(1, ...rows.map((row) => Number(row.total || 0)));
+    return `<div class="vq43-history-bars">${rows.map((row) => {
+      const total = Number(row.total || 0), ng = Number(row.ng || 0);
+      const ngHeight = Math.max(2, Math.round(ng / max * 100));
+      const totalHeight = Math.max(4, Math.round(total / max * 100));
+      return `<button type="button" class="vq43-history-bar" title="${escapeHtml(row.date)} · 전체 ${numberText(total)} · NG ${numberText(ng)} (${rateText(row.ngRate)})" data-vq-action="history-day" data-vq-history-day="${escapeHtml(row.date)}"><i style="height:${totalHeight}%"></i><b style="height:${ngHeight}%"></b><span>${escapeHtml(String(row.date || '').slice(5))}</span></button>`;
+    }).join('')}</div>`;
+  }
+
+  function historyNgAxisMax(rows) {
+    const peakPercent = Math.max(0, ...rows.map((row) => {
+      const rate = Number(row.ngRate || 0);
+      return (Number.isFinite(rate) ? Math.max(0, Math.min(1, rate)) : 0) * 100;
+    }));
+    return Math.min(100, Math.max(3, Math.ceil(peakPercent + 3))) / 100;
+  }
+
+  // 날짜별 최고 NG율보다 3%p 높은 범위만 표시해 낮은 NG율의 변화도 선명하게 비교합니다.
+  const historyChartWindows = {};
+  function changeHistoryChartWindow(scope, action, date, step = 10) {
+    if(scope==='main' && state.remoteAnalysis){
+      const remote=state.remoteAnalysis;
+      const start=action==='history-chart-latest'||(action==='date'&&!date)?-1:action==='date'?0:(remote.dateWindow?.start||0)+(action==='history-chart-prev'?-step:step);
+      analysisApi('dates',{analysisId:remote.analysisId,dateStart:action==='history-chart-latest'||(action==='date'&&!date)?-1:Math.max(0,start),dateAnchor:action==='date'?date:''}).then(response=>{
+        if(state.remoteAnalysis===remote&&response.page){remote.dateWindow=response.page;renderCurrentPage();}
+      }).catch(error=>showToast(error.message,true));return;
+    }
+    const view = historyChartWindows[scope];
+    if (!view?.rows.length) return;
+    if (action === 'history-chart-latest' || (action === 'date' && !date)) view.anchor = null;
+    else if (action === 'date') view.anchor = date;
+    else {
+      const next = Math.max(0, Math.min(Math.max(0,view.rows.length-10), view.start + (action === 'history-chart-prev' ? -step : step)));
+      view.anchor = view.rows[next].date;
+    }
+    renderCurrentPage();
+  }
+
+  function historyDateBars(daily) {
+    const remoteWindow=state.page==='main'?state.remoteAnalysis?.dateWindow:null;
+    if(remoteWindow)daily=remoteWindow.rows;
+    const allRows = (Array.isArray(daily) ? daily : []).slice().sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+    if (!allRows.length) return '<div class="vq43-history-empty">표시할 날짜별 이력이 없습니다.</div>';
+    const height = 220, mainCompact = state.page === 'main', scope = mainCompact ? 'main' : 'history';
+    const view = historyChartWindows[scope] || (historyChartWindows[scope] = {anchor:null});
+    const found = !remoteWindow && view.anchor ? allRows.findIndex(row=>row.date >= view.anchor) : -1;
+    const lastStart = Math.max(0,allRows.length-10);
+    const start = view.anchor ? Math.min(lastStart, found < 0 ? lastStart : found) : lastStart;
+    view.rows = allRows; view.start = start;
+    const rows = allRows.slice(start,start+10), slots = 10;
+    const navStart=remoteWindow?remoteWindow.start:start,navCount=remoteWindow?remoteWindow.count:allRows.length;
+    const controls = `<div class="vq43-history-navigation"><span>그래프 표시 범위 · ${navStart+1}–${navStart+rows.length} / ${navCount}일</span><div><label>시작 날짜 <input type="date" aria-label="그래프 시작 날짜" data-history-chart-start="${scope}" min="${escapeHtml(remoteWindow?.firstDate || allRows[0].date)}" max="${escapeHtml(remoteWindow?.lastDate || allRows.at(-1).date)}" value="${escapeHtml(rows[0].date)}"></label><button class="vq43-btn" data-vq-action="history-chart-prev" data-chart-scope="${scope}" ${navStart===0?'disabled':''}>이전 10개</button><button class="vq43-btn" data-vq-action="history-chart-next" data-chart-scope="${scope}" ${navStart+10>=navCount?'disabled':''}>다음 10개</button><button class="vq43-btn" data-vq-action="history-chart-latest" data-chart-scope="${scope}">최신</button></div></div>`;
+    // Percentage x coordinates resize without scaling the text; ten fixed slots per viewport.
+    const left = 0, right = 0, top = 30, bottom = 42;
+    const plotW = 100 - left - right, plotH = height - top - bottom;
+    const axisMax = historyNgAxisMax(rows);
+    const slotWidth = plotW / slots;
+    const x = (index) => left + slotWidth * ((slots - rows.length) / 2 + index + 0.5);
+    const hitLeft = (index) => x(index) - slotWidth / 2;
+    const hitRight = (index) => x(index) + slotWidth / 2;
+    const y = (rate) => top + plotH * (1 - Math.max(0, Math.min(axisMax, Number(rate || 0))) / axisMax);
+    const grid = [0, .25, .5, .75, 1].map((ratio) => {
+      const rate = axisMax * ratio;
+      return '<line x1="0%" x2="100%" y1="' + y(rate) + '" y2="' + y(rate) + '"/>';
+    }).join('');
+    const segments = rows.slice(1).map((row, index) => '<line class="vq43-history-segment" x1="' + x(index) + '%" x2="' + x(index+1) + '%" y1="' + y(rows[index].ngRate) + '" y2="' + y(row.ngRate) + '"/>').join('');
+    const dots = rows.map((row, index) => {
+      const total = Number(row.total || 0), ng = Number(row.ng || 0), rate = Number(row.ngRate || 0);
+      const date = escapeHtml(row.date || '');
+      const dateLabel = '<text class="date" x="' + x(index) + '%" y="' + (height-15) + '" text-anchor="middle">' + escapeHtml(String(row.date || '').slice(5)) + '</text>';
+      return '<g class="vq43-history-point" data-vq-action="' + (mainCompact ? 'dashboard-day' : 'history-day') + '" data-vq-history-day="' + date + '" role="button" aria-label="' + date + ' 선택" aria-pressed="' + (mainCompact && state.dashboardDate === row.date) + '" tabindex="0"><title>' + date + ' · 전체 ' + numberText(total) + ' · NG ' + numberText(ng) + ' (' + rateText(rate) + ')</title><rect x="' + hitLeft(index) + '%" y="0" width="' + (hitRight(index) - hitLeft(index)) + '%" height="' + height + '" fill="' + (mainCompact && state.dashboardDate === row.date ? 'rgba(59,130,246,.12)' : 'transparent') + '" pointer-events="all"/><circle cx="' + x(index) + '%" cy="' + y(rate) + '" r="5"/><text class="rate" x="' + x(index) + '%" y="' + Math.max(14,y(rate)-10) + '" text-anchor="middle">' + rateText(rate) + '</text>' + dateLabel + '</g>';
+    }).join('');
+    const axis = [0,.25,.5,.75,1].map(ratio=>'<text x="54" y="'+(y(axisMax*ratio)+4)+'" text-anchor="end">'+Number((axisMax*ratio*100).toFixed(2))+'%</text>').join('');
+    const arrows = `<button class="vq43-history-arrow prev" data-vq-action="history-chart-prev" data-chart-scope="${scope}" data-chart-step="5" aria-label="이전 5개 날짜" title="이전 5개 날짜" ${navStart===0?'disabled':''}>‹</button><button class="vq43-history-arrow next" data-vq-action="history-chart-next" data-chart-scope="${scope}" data-chart-step="5" aria-label="다음 5개 날짜" title="다음 5개 날짜" ${navStart+10>=navCount?'disabled':''}>›</button>`;
+    return controls + '<div class="vq43-history-line-scroll vq43-history-ten-slots vq43-history-paged"><svg class="vq43-history-axis" width="60" height="220" aria-label="NG율 퍼센트 축">'+axis+'</svg><svg class="vq43-history-line" height="220" style="--history-width:100%;--history-min-width:0px">' + grid + segments + dots + '</svg>' + arrows + '</div>';
+
+  }
+
+  function historyRecordRowsLegacy(items) {
+    if (!items?.length) return '<div class="vq43-history-empty">조건에 맞는 검사 이력이 없습니다.</div>';
+    return `<div class="vq43-history-table"><div class="vq43-history-row head"><span>촬영/검사 시각</span><span>Cell ID</span><span>Position</span><span>결과</span><span>Tool Score</span><span>이미지</span></div>${items.map((item) => {
+      const toolText = (item.tools || []).map((tool) => `<small class="${String(tool.result).toUpperCase()==='NG'?'ng':''}">${escapeHtml(tool.tool)} ${escapeHtml(tool.result || '-')} ${Number.isFinite(tool.score)?Number(tool.score).toFixed(4):'-'}</small>`).join('');
+      const result = String(item.totalResult || '-').toUpperCase();
+      return `<div class="vq43-history-row" data-vq-history-row="${item.imageId}"><span title="${escapeHtml(item.inspectedAtUtc || '')}">${escapeHtml(formatHistoryTimestamp(item.captureTimestamp || item.inspectedAtUtc))}</span><strong>${escapeHtml(item.cellId || '-')}</strong><span>${escapeHtml(item.position || '-')}</span><b class="${result==='NG'?'ng':'ok'}">${escapeHtml(result)}</b><span class="vq43-history-tools">${toolText || '-'}</span><button class="vq43-btn" data-vq-action="history-open-image" data-vq-history-image-id="${item.imageId}" ${item.fullPath || (item.tools || []).some((tool)=>tool.overlayPath)?'':'disabled'}>이미지</button></div>`;
+    }).join('')}</div>`;
+  }
+
+  function formatHistoryTimestamp(value) {
+    const text = String(value || '').trim();
+    const match = text.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/);
+    return match ? `${match[1]} / ${match[2]}` : (text || '-');
+  }
+
+  function historyRecordRows(items) {
+    if (!items?.length) return '<div class="vq43-history-empty">조건에 맞는 검사 이력이 없습니다.</div>';
+    const head = '<div class="vq43-history-row head"><span>촬영/검사 시각</span><span>Cell ID</span><span>Position</span><span>Workspace</span><span>결과</span><span>Tool Score</span><span>이미지</span></div>';
+    const rows = items.map((item) => {
+      const toolText = (item.tools || []).map((tool) => '<small class="' + (String(tool.result).toUpperCase() === 'NG' ? 'ng' : '') + '">' + escapeHtml(tool.tool) + ' ' + escapeHtml(tool.result || '-') + ' ' + (Number.isFinite(tool.score) ? Number(tool.score).toFixed(4) : '-') + '</small>').join('');
+      const result = String(item.totalResult || '-').toUpperCase();
+      const workspace = [item.workspaceType, item.workspaceName].filter(Boolean).join(' · ') || '-';
+      const imageEnabled = item.fullPath || (item.tools || []).some((tool) => tool.overlayPath);
+      return '<div class="vq43-history-row" data-vq-history-row="' + item.imageId + '"><span title="' + escapeHtml(item.inspectedAtUtc || '') + '">' + escapeHtml(formatHistoryTimestamp(item.captureTimestamp || item.inspectedAtUtc)) + '</span><strong>' + escapeHtml(item.cellId || '-') + '</strong><span>' + escapeHtml(item.position || '-') + '</span><span class="vq43-history-workspace" title="' + escapeHtml(item.workspaceKey || workspace) + '">' + escapeHtml(workspace) + '</span><b class="' + (result === 'NG' ? 'ng' : 'ok') + '">' + escapeHtml(result) + '</b><span class="vq43-history-tools">' + (toolText || '-') + '</span><button class="vq43-btn" data-vq-action="history-open-image" data-vq-history-image-id="' + item.imageId + '" ' + (imageEnabled ? '' : 'disabled') + '>이미지</button></div>';
+    }).join('');
+    return '<div class="vq43-history-table">' + head + rows + '</div>';
+  }
+
+  function renderHistoryLegacy() {
+    const data = state.historyData || { totalCount:0, ngCount:0, uniqueCellCount:0, daily:[], items:[] };
+    const f = state.historyFilters;
+    const totalPages = Math.max(1, Math.ceil(Number(data.totalCount || 0) / Number(f.pageSize || 50)));
+    const page = Math.max(1, Math.min(Number(f.page || 1), totalPages));
+    const status = state.historyLoading ? 'SQLite 이력 조회 중...' : (state.historyFileImport?.running ? `대용량 CSV 저장 중 · ${numberText(state.historyFileImport.processed)}행` : `SQLite DB · ${escapeHtml(data.databasePath || 'Local Agent 연결 후 확인')}`);
+    $('#vq43-page').innerHTML = `<div class="vq43-content vq43-history-page"><div class="vq43-topline"><div><div class="vq43-eyebrow">Persistent Inspection History</div><h1 class="vq43-title">검사 이력 · 날짜별 NG율</h1><p class="vq43-subtitle">SQLite에서 조건을 먼저 검색한 뒤 페이지 단위로 가져옵니다. 같은 Cell ID + Position은 마지막 기록을 대표값으로 집계합니다. 원본 이미지는 복사하지 않고 필요한 한 장만 Local Agent가 표시합니다.</p></div><div class="vq43-top-actions"><button class="vq43-btn vq43-btn-blue" data-vq-action="history-refresh" ${state.historyLoading?'disabled':''}>${state.historyLoading?'조회 중...':'조회'}</button><button class="vq43-btn vq43-btn-green" data-vq-action="history-import-file" ${state.historyFileImport?.running?'disabled':''}>대용량 CSV 직접 저장</button></div></div><section class="vq43-history-filter"><label>시작일<input type="date" data-history-field="fromDate" value="${escapeHtml(f.fromDate)}"></label><label>종료일<input type="date" data-history-field="toDate" value="${escapeHtml(f.toDate)}"></label><label>Cell ID<input data-history-field="cellId" value="${escapeHtml(f.cellId)}" placeholder="부분 검색"></label><label>Position<input data-history-field="position" value="${escapeHtml(f.position)}" placeholder="예: CA(TOP)"></label><label>Tool<input data-history-field="tool" value="${escapeHtml(f.tool)}" placeholder="예: Crack"></label><label>Tool 결과<select data-history-field="toolResult"><option value="" ${!f.toolResult?'selected':''}>전체</option><option value="NG" ${f.toolResult==='NG'?'selected':''}>NG</option><option value="OK" ${f.toolResult==='OK'?'selected':''}>OK</option></select></label><label>전체 결과<select data-history-field="totalResult"><option value="" ${!f.totalResult?'selected':''}>전체</option><option value="NG" ${f.totalResult==='NG'?'selected':''}>NG</option><option value="OK" ${f.totalResult==='OK'?'selected':''}>OK</option></select></label></section><p class="vq43-history-status">${status}</p><section class="vq43-history-kpis"><div><span>검사 Cell·Position</span><strong>${numberText(data.totalCount)}</strong></div><div class="ng"><span>NG Cell·Position</span><strong>${numberText(data.ngCount)}</strong></div><div><span>고유 Cell·Position</span><strong>${numberText(data.uniqueCellCount)}</strong></div><div><span>NG율</span><strong>${rateText(data.totalCount ? data.ngCount / data.totalCount : 0)}</strong></div></section><section class="vq43-section vq43-history-chart"><div class="vq43-section-title"><div><h3>날짜별 NG율</h3><p>촬영 시각이 없으면 검사 시각을 사용합니다. 막대 위에 마우스를 올리면 전체/NG 건수를 확인할 수 있습니다.</p></div></div>${historyDateBars(data.daily)}</section><section class="vq43-section"><div class="vq43-section-title"><div><h3>Cell 이미지 탐색</h3><p>원본 FullPath와 Green Tool Heatmap Overlay 경로를 같은 Viewer에서 전환할 수 있습니다.</p></div><span>${numberText(data.totalCount)}건 · ${page} / ${totalPages} 페이지</span></div>${historyRecordRows(data.items)}<div class="vq43-history-pagination"><button class="vq43-btn" data-vq-action="history-page" data-vq-history-page="${page-1}" ${page<=1?'disabled':''}>이전</button><span>${page} / ${totalPages}</span><button class="vq43-btn" data-vq-action="history-page" data-vq-history-page="${page+1}" ${page>=totalPages?'disabled':''}>다음</button></div></section></div>`;
+    if (!state.historyLoaded && !state.historyLoading && !state.historyAttempted) setTimeout(() => refreshHistory(false, false), 0);
+  }
+
+  function historyResultOptions(selected) {
+    return '<option value="" ' + (!selected ? 'selected' : '') + '>전체</option><option value="NG" ' + (selected === 'NG' ? 'selected' : '') + '>NG</option><option value="OK" ' + (selected === 'OK' ? 'selected' : '') + '>OK</option>';
+  }
+
+  function renderHistory() {
+    const data = state.historyData || { totalCount:0, ngCount:0, uniqueCellCount:0, daily:[], items:[], filterOptions:{} };
+    const f = state.historyFilters;
+    const options = data.filterOptions || {};
+    const workspaceOptions = historyWorkspacesForType(options.workspaces, f.workspaceType);
+    if (!state.historyLoading && f.workspaceKey && !workspaceOptions.some((item) => String(item?.value ?? item?.key ?? '') === f.workspaceKey)) f.workspaceKey = '';
+    const totalPages = Math.max(1, Math.ceil(Number(data.totalCount || 0) / Number(f.pageSize || 50)));
+    const page = Math.max(1, Math.min(Number(f.page || 1), totalPages));
+    const status = state.historyLoading ? 'SQLite 이력 조회 중...' : (state.historyFileImport?.running
+      ? '대용량 CSV 저장 중 · ' + numberText(state.historyFileImport.processed) + '행'
+      : 'SQLite DB · ' + escapeHtml(data.databasePath || 'Local Agent 연결 후 확인'));
+    const cellIds = parseHistoryCellIds(f.cellIds || []);
+    const cellLabel = cellIds.length ? numberText(cellIds.length) + '개 Cell ID' : '여러 Cell ID 입력';
+    const filter = '<section class="vq43-history-filter">'
+      + '<label>시작일<input type="date" data-history-field="fromDate" value="' + escapeHtml(f.fromDate) + '"></label>'
+      + '<label>종료일<input type="date" data-history-field="toDate" value="' + escapeHtml(f.toDate) + '"></label>'
+      + '<label>Cell ID<button type="button" class="vq43-history-cell-button ' + (cellIds.length ? 'active' : '') + '" data-vq-action="history-cell-ids-open">' + cellLabel + '</button></label>'
+      + '<label>Position<select data-history-field="position">' + historySelectOptions(options.positions, f.position) + '</select></label>'
+      + '<label>Tool<select data-history-field="tool">' + historySelectOptions(options.tools, f.tool) + '</select></label>'
+      + '<label>검사 모드<select data-history-field="workspaceType">' + historySelectOptions(options.workspaceTypes, f.workspaceType) + '</select></label>'
+      + '<label>Workspace<select data-history-field="workspaceKey">' + historySelectOptions(workspaceOptions, f.workspaceKey) + '</select></label>'
+      + '<label>Tool 결과<select data-history-field="toolResult">' + historyResultOptions(f.toolResult) + '</select></label>'
+      + '<label>Position 결과<select data-history-field="totalResult">' + historyResultOptions(f.totalResult) + '</select></label>'
+      + '</section>';
+    const historyBusy = state.historyLoading || state.historyFileImport?.running;
+    const top = '<div class="vq43-topline"><div><div class="vq43-eyebrow">Persistent Inspection History</div><h1 class="vq43-title">검사 이력 · 날짜별 NG율</h1><p class="vq43-subtitle">Cell ID를 최대 10,000개까지 한 번에 조회하고, DB에 저장된 Position·Tool·Workspace 조건으로 결과를 구분합니다. Simulation 통합 results CSV는 Position·Workspace·Tool 정보를 포함해 대용량 CSV 직접 저장에 그대로 사용할 수 있습니다.</p></div><div class="vq43-top-actions"><button class="vq43-btn vq43-btn-blue" data-vq-action="history-refresh" ' + (state.historyLoading ? 'disabled' : '') + '>' + (state.historyLoading ? '조회 중...' : '조회') + '</button><button class="vq43-btn vq43-btn-green" data-vq-action="history-import-file" ' + (state.historyFileImport?.running ? 'disabled' : '') + '>대용량 CSV 직접 저장</button><button class="vq43-btn vq43-btn-red" data-vq-action="history-delete-all" ' + (historyBusy ? 'disabled' : '') + '>DB 전체 삭제</button></div></div>';
+    const kpis = '<section class="vq43-history-kpis"><div><span>검사 Cell·Position</span><strong>' + numberText(data.totalCount) + '</strong></div><div class="ng"><span>NG Cell·Position</span><strong>' + numberText(data.ngCount) + '</strong></div><div><span>고유 Cell·Position</span><strong>' + numberText(data.uniqueCellCount) + '</strong></div><div class="ng"><span>NG율</span><strong>' + rateText(data.totalCount ? data.ngCount / data.totalCount : 0) + '</strong></div></section>';
+    const chart = '<section class="vq43-section vq43-history-chart"><div class="vq43-section-title"><div><h3>날짜별 NG율</h3><p>촬영 시각이 없으면 검사 시각을 사용합니다. 세로축은 최고 NG율에 3%p 여유를 더해 자동 확대되며, 각 점에 NG율을 직접 표시합니다.</p></div></div>' + historyDateBars(data.daily) + '</section>';
+    const records = '<section class="vq43-section vq43-history-records"><div class="vq43-section-title"><div><h3>Cell 이미지 탐색</h3><p>원본 FullPath와 검사 때 저장된 Green Tool Heatmap Overlay를 같은 Viewer에서 전환합니다.</p></div><span>' + numberText(data.totalCount) + '건 · ' + page + ' / ' + totalPages + ' 페이지</span></div>' + historyRecordRows(data.items) + '<div class="vq43-history-pagination"><button class="vq43-btn" data-vq-action="history-page" data-vq-history-page="' + (page-1) + '" ' + (page <= 1 ? 'disabled' : '') + '>이전</button><span>' + page + ' / ' + totalPages + '</span><button class="vq43-btn" data-vq-action="history-page" data-vq-history-page="' + (page+1) + '" ' + (page >= totalPages ? 'disabled' : '') + '>다음</button></div></section>';
+    const cellDialog = state.historyCellDialogOpen
+      ? '<div class="vq43-history-cell-modal"><div class="vq43-history-cell-card"><header><div><strong>Cell ID 다중 검색</strong><small>줄바꿈·쉼표·공백으로 구분 · 최대 10,000개</small></div><button data-vq-action="history-cell-ids-cancel">×</button></header><textarea id="vq43-history-cell-id-draft" placeholder="P163GG23M2100004&#10;P163GG23M2100005">' + escapeHtml(state.historyCellIdDraft) + '</textarea><footer><button class="vq43-btn" data-vq-action="history-cell-ids-clear">초기화</button><button class="vq43-btn vq43-btn-blue" data-vq-action="history-cell-ids-apply">적용</button></footer></div></div>'
+      : '';
+    $('#vq43-page').innerHTML = '<div class="vq43-content vq43-history-page">' + top + filter + '<p class="vq43-history-status">' + status + '</p>' + kpis + chart + records + '</div>' + cellDialog;
+    if (!state.historyLoaded && !state.historyLoading && !state.historyAttempted) setTimeout(() => refreshHistory(false, false), 0);
+  }
+
+  async function refreshHistory(resetPage = false, notifyOnError = true) {
+    if (state.historyLoading) { state.historyRefreshPending = true; return; }
+    if (resetPage) state.historyFilters.page = 1;
+    state.historyAttempted = true;
+    state.historyLoading = true;
+    if (state.page === 'history') renderHistory();
+    try {
+      const data = await agentFetch('/api/history/search', { method:'POST', timeout:30000, body:{ ...state.historyFilters, sourceTypes:PERSISTED_HISTORY_SOURCE_TYPES } });
+      if (!data.ok) throw new Error(data.error || 'SQLite 이력 조회 실패');
+      state.historyData = data;
+      state.historyLoaded = true;
+      state.historyLastError = '';
+      const maxPage = Math.max(1, Math.ceil(Number(data.totalCount || 0) / Number(state.historyFilters.pageSize || 50)));
+      state.historyFilters.page = Math.min(Math.max(1, Number(data.page || 1)), maxPage);
+    } catch (error) {
+      state.historyLastError = String(error.message || error);
+      if (notifyOnError) showToast(`SQLite 이력 조회 실패: ${state.historyLastError}`, true);
+    } finally {
+      state.historyLoading = false;
+      if (state.historyRefreshPending) { state.historyRefreshPending = false; refreshHistory(true); }
+      if (state.page === 'history') { renderHistory(); bindPageControls(); }
+      else if (state.page === 'main') { renderDashboard(); bindPageControls(); }
+    }
+  }
+
+  function changeHistoryPage(page) {
+    const total = Number(state.historyData?.totalCount || 0);
+    const last = Math.max(1, Math.ceil(total / Number(state.historyFilters.pageSize || 50)));
+    state.historyFilters.page = Math.max(1, Math.min(Number(page || 1), last));
+    refreshHistory(false);
+  }
+
+  async function chooseHistoryCsvImport() {
+    if (state.simulationAgent.status !== 'connected') return showToast('대용량 CSV 저장에는 실행 중인 Local Agent가 필요합니다.', true);
+    try {
+      const picked = await requestSimulationPicker('/api/pick/file', { fileType:'csv', initialPath:state.historyFileImport?.filePath || '' });
+      if (!picked?.ok || !picked.path) return;
+      const started = await agentFetch('/api/history/import-file/start', { method:'POST', timeout:10000, body:{ filePath:picked.path, mode:'csv-analysis', webVersion:VERSION, namingProfile:state.namingProfile } });
+      if (!started.ok) throw new Error(started.error || '대용량 CSV 저장 시작 실패');
+      state.historyFileImport = started;
+      if (state.page === 'history') renderHistory();
+      pollHistoryFileImport(started.jobId);
+    } catch (error) { showToast(`대용량 CSV 저장 실패: ${error.message || error}`, true); }
+  }
+
+  async function pollHistoryFileImport(jobId) {
+    while (jobId) {
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      try {
+        const status = await agentFetch('/api/history/import-file/status', { method:'POST', timeout:8000, body:{ jobId } });
+        state.historyFileImport = status;
+        if (state.page === 'history') renderHistory();
+        if (!status.running) {
+          if (status.ok && status.completed) {
+            showToast(`대용량 CSV 저장 완료: ${numberText(status.processed)}행`);
+            state.historyLoaded = false;
+            if (state.page === 'history') refreshHistory(true);
+          }
+          else showToast(status.error || '대용량 CSV 저장이 중단되었습니다.', true);
+          return;
+        }
+      } catch (error) { showToast(`대용량 CSV 상태 확인 실패: ${error.message || error}`, true); return; }
+    }
+  }
+
+  async function deleteHistoryDatabase() {
+    if (state.simulationAgent.status !== 'connected') return showToast('DB 삭제에는 실행 중인 Local Agent가 필요합니다.', true);
+    if (state.historyFileImport?.running) return showToast('대용량 CSV 저장이 끝난 뒤 삭제하세요.', true);
+    if (!window.confirm('SQLite 검사 이력을 모두 삭제할까요?\n\nSimulation 및 CSV에서 저장한 모든 검사·Tool 결과가 삭제되며 되돌릴 수 없습니다. 원본 이미지와 CSV 파일은 삭제하지 않습니다.')) return;
+    try {
+      const result = await agentFetch('/api/history/delete', { method:'POST', timeout:30000, body:{ confirm:'DELETE_ALL_HISTORY' } });
+      if (!result.ok) throw new Error(result.error || 'SQLite 검사 이력 삭제 실패');
+      state.historyData = null;
+      state.historyLoaded = false;
+      state.historyAttempted = false;
+      showToast(`SQLite 검사 이력 ${numberText(result.deletedImages)}건을 삭제했습니다.`);
+      await refreshHistory(true);
+    } catch (error) { showToast(`SQLite 검사 이력 삭제 실패: ${error.message || error}`, true); }
+  }
+
+  function historyModalItem(item) {
+    const images = [];
+    const overlayImages = [];
+    const storedSourcePath = String(item.fullPath || '').trim();
+    const sourcePath = originalPathForViewer(storedSourcePath);
+    if (sourcePath) images.push({ fullPath:sourcePath, relativePath:sourcePath, historyLookupPath:storedSourcePath, name:sourcePath.split(/[\\/]/).pop() || sourcePath, kind:'원본', viewKind:'source' });
+    if (item.processedPath && String(item.processedPath).toLowerCase() !== String(item.fullPath || '').toLowerCase())
+      images.push({ fullPath:item.processedPath, relativePath:item.processedPath, name:item.processedPath.split(/[\\/]/).pop() || item.processedPath, kind:'Crop', viewKind:'crop' });
+    (item.tools || []).forEach((tool) => {
+      if (!tool.overlayPath) return;
+      overlayImages.push({ fullPath:tool.overlayPath, relativePath:tool.overlayPath, name:`${tool.tool} Heatmap Overlay`, kind:'Heatmap Overlay', toolName:tool.tool });
+    });
+    if (!images.length && !overlayImages.length) return null;
+    const tools = Object.fromEntries((item.tools || []).map((tool) => [tool.tool, { tool:tool.tool, result:tool.result, representativeScore:tool.score }]));
+    return { key:`history-${item.imageId}`, cellId:item.cellId || '-', position:item.position || '-', record:{ tools }, images, overlayImages, label:'SQLite History Image' };
+  }
+
+  function openHistoryImage(imageId) {
+    const sequence = (state.historyData?.items || []).map(historyModalItem).filter(Boolean);
+    const index = sequence.findIndex((item) => item.key === `history-${Number(imageId)}`);
+    if (index < 0) return showToast('저장된 원본 또는 Overlay 이미지 경로가 없습니다.', true);
+    state.modalMissKey = null;
+    state.modalSequence = sequence;
+    state.modalSequenceIndex = index;
+    state.modalSequenceKind = '검사 이력';
+    state.modalItem = sequence[index];
+    state.modalIndex = 0;
+    state.modalImageView = 'source';
+    const sourceImages = modalImagesForView(state.modalItem, 'source');
+    state.modalOverlayPath = sourceImages.length ? '' : (state.modalItem.overlayImages?.[0]?.fullPath || '');
+    resetModalView();
+    renderModal();
+  }
+
+  const simulationPositionDefs = () => positionDefs().map(x => ({ key:x.key, label:x.name }));
+
+  function simulationDefaultTools() {
+    return [
+      ['Crack',0.5,'Crack'],['Crack2',0.5,'Crack'],
+      ['FoilDamage',0.5,'Damage'],['FoilDamage2',0.5,'Damage'],['FoilDamage3',0.5,'Damage'],
+      ['ETC',0.5,'Scrap'],['Separator',0.5,'Scrap'],['Welding',0.5,'Scrap'],['Welding2',0.5,'Scrap'],
+      ['Trimming',0.6,'Scrap'],['Trimming2',0.5,'Scrap'],['Trimming3',0.5,'Scrap'],['Trimming4',0.5,'Scrap'],
+      ['SideEdge',0.5,'Scrap'],['SideEdge2',0.5,'Scrap']
+    ].map(([toolName,threshold,judgement]) => ({
+      toolName,threshold,judgement,selected:false
+    }));
+  }
+
+  function simulationDefaultJudgements() {
+    return [
+      { priority:1, name:'Crack' },
+      { priority:2, name:'Damage' },
+      { priority:3, name:'Scrap' },
+      { priority:99, name:'ERROR' }
+    ];
+  }
+
+  function simulationDefaultFallback(key, label, toolName='Locate') {
+    return {
+      slotKey:key, displayName:label, toolName:toolName || 'Locate', fallbackShiftX:0, fallbackShiftY:200,
+      previewRoiX:400, previewRoiY:570, previewRoiW:1658, previewRoiH:589, sampleImagePath:''
+    };
+  }
+
+  function imageRootListField(field) {
+    if (field === 'greenImageRoot') return 'greenImageRoots';
+    if (field === 'blueImageRoot') return 'blueImageRoots';
+    return '';
+  }
+
+  function normalizeImageRoots(value, legacyValue='') {
+    const source = Array.isArray(value) && value.length ? value : [Array.isArray(value) ? legacyValue : value || legacyValue];
+    const seen = new Set();
+    return source.flatMap(item => String(item || '').split(';')).map(item => item.trim()).filter(item => {
+      const key = item.toLowerCase();
+      if (!item || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
+  function imageRootsForPosition(position, field) {
+    const listField = imageRootListField(field);
+    if (!position || !listField) return [];
+    return normalizeImageRoots(position[listField], position[field] || position.imageRoot || '');
+  }
+
+  function setImageRootsForPosition(position, field, paths) {
+    const listField = imageRootListField(field);
+    const normalized = normalizeImageRoots(paths, '');
+    if (position && listField) position[listField] = normalized;
+    if (position) position[field] = normalized[0] || '';
+    return normalized;
+  }
+
+  function isMultiFolderSelectionField(scope, field) {
+    return (scope === 'position' && !!imageRootListField(field)) ||
+      ((scope === 'green' || scope === 'integrated') && field === 'keywordInputRoot');
+  }
+
+  function simulationFolderRoots(target, scope, field) {
+    if (!target) return [];
+    if (scope === 'position') return imageRootsForPosition(target, field);
+    if ((scope === 'green' || scope === 'integrated') && field === 'keywordInputRoot') {
+      return normalizeImageRoots(target.keywordInputRoots, target.keywordInputRoot || '');
+    }
+    return [];
+  }
+
+  function setSimulationFolderRoots(target, scope, field, paths) {
+    const normalized = normalizeImageRoots(paths, '');
+    if (!target) return normalized;
+    if (scope === 'position') return setImageRootsForPosition(target, field, normalized);
+    if ((scope === 'green' || scope === 'integrated') && field === 'keywordInputRoot') {
+      target.keywordInputRoots = normalized;
+      target.keywordInputRoot = normalized[0] || '';
+    }
+    return normalized;
+  }
+
+  function simulationDefaults() {
+    const positions = {};
+    simulationPositionDefs().forEach(({key,label}) => {
+      positions[key] = {
+        key, displayName:label,
+        greenWorkspacePath:'', blueWorkspacePath:'',
+        greenImageRoot:'', blueImageRoot:'', greenImageRoots:[], blueImageRoots:[],
+        greenStreamName:'기본값', blueStreamName:'기본값', blueToolName:'Locate',
+        greenWorkspaceInfo:null, blueWorkspaceInfo:null,
+        greenKeyword:'', integratedKeyword:''
+      };
+    });
+    return {
+      outputRoot:'', csvMaxRows:1000000, csvSplitByDate:false,
+      execution:{ parallelPositions:true, autoDistributeGpu:true, maxParallelPositions:10 },
+      activePositionsByMode:{
+        green:simulationPositionDefs().map(x => x.key),
+        blue:simulationPositionDefs().map(x => x.key),
+        integrated:simulationPositionDefs().map(x => x.key)
+      },
+      positions,
+      green:{
+        cellIdCsvPath:'', keywordMode:false, keywordInputRoot:'', keywordInputRoots:[], keepSubfolders:false,
+        useGpu:true, gpuDevices:'0', jpegQuality:80, heatmapAlpha:55, heatmapAlphaCut:25,
+        heatmapImageSave:true, forceJet:true, printEvery:100, originalProcess:false, disableTensorRt:false, freshRuntime:false, detailedDiagnostics:false, disableOptimizedGpuMemory:false,
+        tools:simulationDefaultTools(), judgements:simulationDefaultJudgements()
+      },
+      blue:{
+        useGpu:true, gpuDevices:'0', keepSubfolders:true, saveAsJpeg:true, skipExisting:false,
+        jpegQuality:80, printEvery:100, cropWidth:2448, cropHeight:2048,
+        expectedXMin:1100, expectedXMax:1500, maxYDiff:300,
+        fallbacks:simulationPositionDefs().map(({key,label}) => simulationDefaultFallback(key,label,'Locate'))
+      },
+      integrated:{
+        cellIdCsvPath:'', keywordMode:false, keywordInputRoot:'', keywordInputRoots:[], keepCropImages:true, heatmapImageSave:false
+      }
+    };
+  }
+
+  function cloneSimulation(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function mergeSimulationSection(defaults, legacy, current) {
+    const legacyValues = Object.fromEntries(Object.entries(legacy || {}).filter(([, value]) => value !== undefined));
+    const currentValues = current && typeof current === 'object' ? { ...current } : {};
+    return Object.assign({}, defaults || {}, legacyValues, currentValues);
+  }
+
+  function ensureSimulationForm() {
+    const defaults = simulationDefaults();
+    const old = state.simulationForm && typeof state.simulationForm === 'object' ? state.simulationForm : {};
+    const form = old;
+    form.outputRoot = typeof form.outputRoot === 'string' ? form.outputRoot : '';
+    form.csvMaxRows = safePositiveInt(form.csvMaxRows,1000000,2147483647);
+    form.csvSplitByDate = form.csvSplitByDate === true;
+    form.positions = form.positions && typeof form.positions === 'object' ? form.positions : {};
+
+    const currentDefs = simulationPositionDefs();
+    currentDefs.forEach(({key,label}) => {
+      const p = form.positions[key] || {};
+      const greenImageRoots = normalizeImageRoots(p.greenImageRoots, p.greenImageRoot || p.imageRoot || '');
+      const blueImageRoots = normalizeImageRoots(p.blueImageRoots, p.blueImageRoot || p.imageRoot || '');
+      Object.assign(p, {
+        key,
+        displayName:label,
+        greenWorkspacePath:String(p.greenWorkspacePath || p.workspacePath || ''),
+        blueWorkspacePath:String(p.blueWorkspacePath || p.workspacePath || ''),
+        greenImageRoot:greenImageRoots[0] || '', blueImageRoot:blueImageRoots[0] || '',
+        greenImageRoots, blueImageRoots,
+        greenStreamName:String(p.greenStreamName || p.streamName || '기본값'),
+        blueStreamName:String(p.blueStreamName || p.streamName || '기본값'),
+        blueToolName:String(p.blueToolName || 'Locate'),
+        greenWorkspaceInfo:normalizeStoredWorkspaceInfo(p.greenWorkspaceInfo),
+        blueWorkspaceInfo:normalizeStoredWorkspaceInfo(p.blueWorkspaceInfo),
+        greenKeyword:String(p.greenKeyword || p.keyword || ''),
+        integratedKeyword:String(p.integratedKeyword || p.keyword || '')
+      });
+      form.positions[key] = p;
+    });
+    Object.keys(form.positions).forEach(key => { if (!currentDefs.some(x => x.key === key)) delete form.positions[key]; });
+
+    const legacyActive = Array.isArray(form.activePositions) ? form.activePositions.slice() : currentDefs.filter(({key}) => form.positions[key]?.enabled !== false).map(x => x.key);
+    form.activePositionsByMode = form.activePositionsByMode && typeof form.activePositionsByMode === 'object' ? form.activePositionsByMode : {};
+    ['green','blue','integrated'].forEach(mode => {
+      const source = Array.isArray(form.activePositionsByMode[mode]) ? form.activePositionsByMode[mode] : (legacyActive.length ? legacyActive : defaults.activePositionsByMode[mode]);
+      form.activePositionsByMode[mode] = source.filter(key => currentDefs.some(x => x.key === key));
+    });
+    delete form.activePositions;
+
+    const legacyGreen = {
+      useGpu:typeof old.useGpu === 'boolean' ? old.useGpu : undefined,
+      gpuDevices:old.gpuDevices,
+      jpegQuality:old.jpegQuality,
+      printEvery:old.printEvery,
+      keepSubfolders:typeof old.keepSubfolders === 'boolean' ? old.keepSubfolders : undefined,
+      heatmapImageSave:typeof old.heatmapImageSave === 'boolean' ? old.heatmapImageSave : undefined
+    };
+    const legacyBlue = {
+      useGpu:typeof old.useGpu === 'boolean' ? old.useGpu : undefined,
+      gpuDevices:old.gpuDevices,
+      jpegQuality:old.jpegQuality,
+      printEvery:old.printEvery,
+      keepSubfolders:typeof old.keepSubfolders === 'boolean' ? old.keepSubfolders : undefined
+    };
+    const legacyIntegrated = {
+      keepCropImages:typeof old.keepCropImages === 'boolean' ? old.keepCropImages : undefined,
+      heatmapImageSave:typeof old.heatmapImageSave === 'boolean' ? old.heatmapImageSave : undefined
+    };
+    // 기존에는 target과 마지막 source가 같은 객체였습니다.
+    // Object.assign(target, defaults, ..., target)은 defaults가 target을 먼저 덮기 때문에
+    // ensureSimulationForm()을 호출할 때마다 사용자가 편집한 Tool/파라미터가 초기화됩니다.
+    // 현재 값을 먼저 복사한 뒤 새 객체로 병합해야 기존 설정이 항상 마지막에 남습니다.
+    form.green = mergeSimulationSection(defaults.green, legacyGreen, form.green);
+    // Retire experimental settings from saved forms; retain user's inspection/ROI/GPU options.
+    Object.assign(form.green, { originalProcess:false, disableTensorRt:false, freshRuntime:false,
+      disableOptimizedGpuMemory:false, detailedDiagnostics:false });
+    form.blue = mergeSimulationSection(defaults.blue, legacyBlue, form.blue);
+    form.integrated = mergeSimulationSection(defaults.integrated, legacyIntegrated, form.integrated);
+    form.execution = mergeSimulationSection(defaults.execution, {}, form.execution);
+    form.execution.parallelPositions = form.execution.parallelPositions !== false;
+    form.execution.autoDistributeGpu = form.execution.autoDistributeGpu !== false;
+    form.execution.maxParallelPositions = Math.max(1, Math.min(10, Number(form.execution.maxParallelPositions || 10)));
+    // v4.7.9 이전 설정은 Crop 결과를 임시 파일로 삭제했습니다. 기존 기본값(false)을
+    // 한 번만 Viewer 보존 기본값(true)으로 이관하고, 이후 사용자가 끈 값은 그대로 유지합니다.
+    if (Number(form.integrated.viewerImageRetentionSchema || 0) < 1) {
+      form.integrated.keepCropImages = true;
+      form.integrated.viewerImageRetentionSchema = 1;
+    }
+    form.green.keywordInputRoots = normalizeImageRoots(form.green.keywordInputRoots, form.green.keywordInputRoot || '');
+    form.green.keywordInputRoot = form.green.keywordInputRoots[0] || '';
+    form.integrated.keywordInputRoots = normalizeImageRoots(form.integrated.keywordInputRoots, form.integrated.keywordInputRoot || '');
+    form.integrated.keywordInputRoot = form.integrated.keywordInputRoots[0] || '';
+
+    if (!Array.isArray(form.green.tools)) form.green.tools = simulationDefaultTools();
+    else form.green.tools = form.green.tools.map(t => {
+      const tool = Object.assign({toolName:'',threshold:0.5,judgement:'Scrap',selected:false}, t || {});
+      delete tool.positionEnabled; delete tool.positionKeys;
+      delete tool.useCaTop; delete tool.useCaBot; delete tool.useAnTop; delete tool.useAnBot;
+      return tool;
+    });
+    if (!Array.isArray(form.green.judgements) || !form.green.judgements.length) form.green.judgements = simulationDefaultJudgements();
+    form.green.judgements = form.green.judgements.map((j,i) => ({ priority:Number(j.priority || i + 1), name:String(j.name || '') }));
+    if (!form.green.judgements.some(j => String(j.name || '').trim().toUpperCase() === 'ERROR')) {
+      form.green.judgements.push({ priority:99, name:'ERROR' });
+    }
+    renumberSimulationJudgements(form);
+    if (!Array.isArray(form.blue.fallbacks)) form.blue.fallbacks = [];
+    syncSimulationFallbackRows(false, form);
+    state.simulationForm = form;
+    return form;
+  }
+
+  function simulationActivePositions(mode = state.simulationMode || 'integrated', form = ensureSimulationForm()) {
+    const key = ['green','blue','integrated'].includes(mode) ? mode : 'integrated';
+    const list = form.activePositionsByMode?.[key];
+    return Array.isArray(list) ? list.filter(key => positionDefByKey(key)) : [];
+  }
+
+  function persistSimulationForm() {
+    const form = ensureSimulationForm();
+    safeStorageSet(SIM_CONFIG_KEY, JSON.stringify(form));
+  }
+
+  function simulationScopeObject(scope, key) {
+    const form = ensureSimulationForm();
+    if (scope === 'green') return form.green;
+    if (scope === 'blue') return form.blue;
+    if (scope === 'integrated') return form.integrated;
+    if (scope === 'execution') return form.execution;
+    if (scope === 'position') return form.positions[key] || null;
+    return form;
+  }
+
+  function simulationFocusDescriptor() {
+    const el = document.activeElement;
+    if (!el || !el.closest?.('#vq43-page')) return null;
+    const attrs = ['id','data-sim-field','data-sim-scope','data-sim-key','data-sim-tool-index','data-sim-tool-field','data-sim-judgement-index','data-sim-judgement-field','data-sim-fallback-index','data-sim-fallback-field'];
+    const parts = [];
+    attrs.forEach((name) => {
+      const value = name === 'id' ? el.id : el.getAttribute?.(name);
+      if (value !== null && value !== undefined && value !== '') parts.push({ name, value:String(value) });
+    });
+    if (!parts.length) return null;
+    return {
+      parts,
+      start:typeof el.selectionStart === 'number' ? el.selectionStart : null,
+      end:typeof el.selectionEnd === 'number' ? el.selectionEnd : null
+    };
+  }
+
+  function findSimulationFocusTarget(desc) {
+    if (!desc?.parts?.length) return null;
+    const selectors = desc.parts.map(({name,value}) => name === 'id'
+      ? `#${CSS.escape(value)}`
+      : `[${name}="${CSS.escape(value)}"]`);
+    return $(selectors.join(''));
+  }
+
+  function captureSimulationViewport() {
+    const options = $('.vq43-sim-options-scroll') || $('.vq43-sim-options');
+    const shell = $('#vq43-shell');
+    const page = $('#vq43-page');
+    if (options) state.simulationOptionsScrollTop = options.scrollTop;
+    return {
+      windowX:window.scrollX, windowY:window.scrollY,
+      shellTop:shell?.scrollTop || 0, shellLeft:shell?.scrollLeft || 0,
+      pageTop:page?.scrollTop || 0, pageLeft:page?.scrollLeft || 0,
+      optionsTop:options?.scrollTop ?? state.simulationOptionsScrollTop ?? 0, optionsLeft:options?.scrollLeft || 0,
+      focus:simulationFocusDescriptor()
+    };
+  }
+
+  function restoreSimulationViewport(view) {
+    if (!view) return;
+    const restore = () => {
+      try { window.scrollTo(view.windowX, view.windowY); } catch (_) { }
+      const shell = $('#vq43-shell'), page = $('#vq43-page'), options = $('.vq43-sim-options-scroll') || $('.vq43-sim-options');
+      if (shell) { shell.scrollTop=view.shellTop; shell.scrollLeft=view.shellLeft; }
+      if (page) { page.scrollTop=view.pageTop; page.scrollLeft=view.pageLeft; }
+      if (options) {
+        options.scrollTop=view.optionsTop;
+        options.scrollLeft=view.optionsLeft;
+        state.simulationOptionsScrollTop = options.scrollTop;
+      }
+      const target = findSimulationFocusTarget(view.focus);
+      if (target && !target.disabled) {
+        try { target.focus({preventScroll:true}); } catch (_) { try { target.focus(); } catch(__){} }
+        if (view.focus?.start !== null && typeof target.setSelectionRange === 'function') {
+          try { target.setSelectionRange(view.focus.start, view.focus.end ?? view.focus.start); } catch (_) { }
+        }
+      }
+      applySimulationLockDom();
+    };
+    restore();
+    requestAnimationFrame(restore);
+  }
+
+  function bindSimulationOptionsScrollState() {
+    const options = $('.vq43-sim-options-scroll');
+    if (!options) return;
+    if (options.dataset.vqScrollState !== '1') {
+      options.dataset.vqScrollState = '1';
+      options.addEventListener('scroll', () => {
+        state.simulationOptionsScrollTop = options.scrollTop;
+      }, { passive:true });
+      options.addEventListener('wheel', (event) => {
+        const atTop = options.scrollTop <= 0 && event.deltaY < 0;
+        const atBottom = options.scrollTop + options.clientHeight >= options.scrollHeight - 1 && event.deltaY > 0;
+        if (!atTop && !atBottom) return;
+        const outer = $('#vq43-page');
+        if (!outer || outer.scrollHeight <= outer.clientHeight) return;
+        event.preventDefault();
+        outer.scrollTop += event.deltaY;
+      }, { passive:false });
+    }
+    if (options.scrollTop === 0 && state.simulationOptionsScrollTop > 0)
+      options.scrollTop = state.simulationOptionsScrollTop;
+  }
+
+  function renderSimulationPreserveScroll() {
+    if (state.page !== 'simulation') return;
+    const view = captureSimulationViewport();
+    renderSimulation(); bindPageControls();
+    restoreSimulationViewport(view);
+  }
+
+  function refreshSimulationOptionsOnly() {
+    if (state.page !== 'simulation') return;
+    const old = $('.vq43-sim-options');
+    if (!old) return renderSimulationPreserveScroll();
+    // 버튼 클릭 후 해당 DOM을 교체하면 브라우저가 focus target을 잃으며 window/page까지
+    // 맨 위로 스크롤할 수 있다. 따라서 옵션 내부뿐 아니라 전체 Simulation viewport를 함께 보존한다.
+    const view = captureSimulationViewport();
+    const holder=document.createElement('div'); holder.innerHTML=simulationOptionsPanel();
+    const next=holder.firstElementChild; old.replaceWith(next);
+    bindPageControls();
+    restoreSimulationViewport(view);
+  }
+
+  function refreshSimulationPositionListOnly() {
+    if (state.page !== 'simulation') return;
+    const list = $('.vq43-sim-position-list');
+    if (!list) return renderSimulationPreserveScroll();
+    const view = captureSimulationViewport();
+    list.innerHTML = simulationPositionRows();
+    bindPageControls();
+    restoreSimulationViewport(view);
+    refreshAllToolNameValidation();
+  }
+
+  function syncSimulationField(input, allowStructuralRender = true) {
+    if (state.simulationProgress?.running) return;
+    const field = input.dataset.simField;
+    if (!field) return;
+    const scope = input.dataset.simScope || (input.dataset.simKey ? 'position' : 'root');
+    const key = input.dataset.simKey || '';
+    const target = simulationScopeObject(scope, key);
+    if (!target) return;
+    const value = input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value;
+    if (isMultiFolderSelectionField(scope, field)) setSimulationFolderRoots(target, scope, field, value);
+    else target[field] = value;
+    if (field === 'printEvery') {
+      if (!state.simulationProgress?.running) state.simulationProgress.batchSize = Math.max(1, Number(value) || 1);
+      const batch = $('#vq43-sim-batch');
+      if (batch) batch.textContent = numberText(Math.max(1, Number(value) || 1));
+    }
+    if (scope === 'position' && field === 'blueToolName') syncSimulationFallbackRows(false);
+    persistSimulationForm();
+    const keywordStructure = (scope === 'green' || scope === 'integrated') && field === 'keywordMode';
+    const streamStructure = scope === 'position' && (field === 'greenStreamName' || field === 'blueStreamName');
+    if (allowStructuralRender && keywordStructure) {
+      refreshSimulationOptionsOnly();
+      refreshSimulationPositionListOnly();
+    } else if (allowStructuralRender && scope === 'green' && field === 'originalProcess') refreshSimulationOptionsOnly();
+    else if (allowStructuralRender && streamStructure) refreshAllToolNameValidation();
+  }
+
+  function syncSimulationActiveCheckbox(input) {
+    if (state.simulationProgress?.running) return;
+    const key = input.dataset.simActivePosition;
+    const mode = input.dataset.simMode || state.simulationMode || 'integrated';
+    if (!key || !['green','blue','integrated'].includes(mode)) return;
+    const form = ensureSimulationForm();
+    const list = Array.isArray(form.activePositionsByMode[mode]) ? form.activePositionsByMode[mode] : [];
+    if (input.checked && !list.includes(key)) list.push(key);
+    if (!input.checked) form.activePositionsByMode[mode] = list.filter(x => x !== key);
+    else form.activePositionsByMode[mode] = list;
+    persistSimulationForm();
+  }
+
+  function flushSimulationControls() {
+    const shell = $('#vq43-shell');
+    if (!shell) return;
+    $$('input[data-sim-field], select[data-sim-field], textarea[data-sim-field]', shell).forEach(input => syncSimulationField(input, false));
+    $$('input[data-sim-active-position]', shell).forEach(syncSimulationActiveCheckbox);
+    const form = ensureSimulationForm();
+    $$('[data-sim-tool-index]', shell).forEach((input) => {
+      const index = Number(input.dataset.simToolIndex), field = input.dataset.simToolField;
+      if (!Number.isInteger(index) || !form.green.tools[index] || !field) return;
+      form.green.tools[index][field] = input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value;
+    });
+    $$('[data-sim-judgement-index]', shell).forEach((input) => {
+      const index = Number(input.dataset.simJudgementIndex), field = input.dataset.simJudgementField;
+      if (!Number.isInteger(index) || !form.green.judgements[index] || !field) return;
+      form.green.judgements[index][field] = input.type === 'number' ? Number(input.value) : input.value;
+    });
+    $$('[data-sim-fallback-index]', shell).forEach((input) => {
+      const index = Number(input.dataset.simFallbackIndex), field = input.dataset.simFallbackField;
+      if (!Number.isInteger(index) || !form.blue.fallbacks[index] || !field) return;
+      form.blue.fallbacks[index][field] = input.type === 'number' ? Number(input.value) : input.value;
+    });
+    persistSimulationForm();
+  }
+
+  function bindSimulationComplexControls() {
+    const shell = $('#vq43-shell');
+    if (!shell) return;
+    const form = ensureSimulationForm();
+    $$('[data-sim-tool-index]', shell).forEach((input) => {
+      const index = Number(input.dataset.simToolIndex);
+      const field = input.dataset.simToolField;
+      if (!Number.isInteger(index) || !form.green.tools[index] || !field) return;
+      const sync = () => {
+        if (state.simulationProgress?.running) return;
+        form.green.tools[index][field] = input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value;
+        persistSimulationForm();
+        if (field === 'toolName') updateToolNameValidation(input);
+      };
+      if (input.type === 'checkbox' || input.tagName === 'SELECT') input.onchange = sync;
+      else { input.oninput = sync; input.onchange = sync; }
+      input.onclick = (e) => e.stopPropagation(); input.onkeydown = (e) => e.stopPropagation();
+    });
+    $$('[data-sim-judgement-index]', shell).forEach((input) => {
+      const index = Number(input.dataset.simJudgementIndex);
+      const field = input.dataset.simJudgementField;
+      if (!Number.isInteger(index) || !form.green.judgements[index] || !field) return;
+      const sync = () => {
+        if (state.simulationProgress?.running) return;
+        form.green.judgements[index][field] = input.type === 'number' ? Number(input.value) : input.value;
+        persistSimulationForm();
+      };
+      input.oninput = sync; input.onchange = sync; input.onclick = (e) => e.stopPropagation(); input.onkeydown = (e) => e.stopPropagation();
+    });
+    $$('[data-sim-fallback-index]', shell).forEach((input) => {
+      const index = Number(input.dataset.simFallbackIndex);
+      const field = input.dataset.simFallbackField;
+      if (!Number.isInteger(index) || !form.blue.fallbacks[index] || !field) return;
+      const sync = () => {
+        if (state.simulationProgress?.running) return;
+        form.blue.fallbacks[index][field] = input.type === 'number' ? Number(input.value) : input.value;
+        persistSimulationForm();
+      };
+      input.oninput = sync; input.onchange = sync; input.onclick = (e) => e.stopPropagation(); input.onkeydown = (e) => e.stopPropagation();
+    });
+    const autoScroll = $('#vq43-sim-log-autoscroll', shell);
+    if (autoScroll) {
+      autoScroll.checked = state.simulationAutoScroll !== false;
+      autoScroll.onchange = () => { state.simulationAutoScroll = !!autoScroll.checked; if (state.simulationAutoScroll) scrollSimulationLogToBottom(); };
+      autoScroll.onclick = (e) => e.stopPropagation();
+    }
+    bindSimulationOptionsScrollState();
+  }
+
+  function applySimulationLockDom() {
+    if (state.page !== 'simulation') return;
+    const running = !!state.simulationProgress?.running;
+    const loading = !!state.simulationWorkspaceLoading || !!state.simulationPickerPending || !!state.simulationStartPending;
+    const page = $('#vq43-page');
+    if (!page) return;
+    page.classList.toggle('vq43-sim-running-lock', running);
+    const selectors = [
+      '[data-sim-field]','[data-sim-active-position]','[data-sim-tool-index]',
+      '[data-sim-judgement-index]','[data-sim-fallback-index]',
+      '[data-vq-action="simulation-browse"]','[data-vq-action="simulation-add-position"]','[data-vq-action="simulation-remove-position"]',
+      '[data-vq-action="simulation-save-defaults"]','[data-vq-action="simulation-restore-defaults"]',
+      '[data-vq-action="simulation-tool-add"]','[data-vq-action="simulation-tool-remove"]','[data-vq-action="simulation-tool-reset"]',
+      '[data-vq-action="simulation-judgement-add"]','[data-vq-action="simulation-judgement-remove"]','[data-vq-action="simulation-judgement-up"]','[data-vq-action="simulation-judgement-down"]',
+      '[data-vq-action="simulation-fallback-sync"]','[data-vq-action="simulation-fallback-sample"]','[data-vq-action="simulation-fallback-preview"]',
+      '[data-vq-action="simulation-mode"]','#vq43-sim-new-position-name'
+    ];
+    $$(selectors.join(','), page).forEach((el) => {
+      const contextDisabled = el.dataset.vqBaseDisabled === '1';
+      el.disabled = contextDisabled || running || loading || el.dataset.vqWorkspaceBusy === '1';
+    });
+    const vpdlMissing = state.simulationAgent?.vpdlAvailable === false;
+    const load = $('#vq43-runtime-file-load'); if (load) load.disabled = running || loading || state.simulationAgent.status !== 'connected' || vpdlMissing;
+    const start = $('#vq43-sim-start'); if (start) start.disabled = running || loading || state.simulationAgent.status !== 'connected' || vpdlMissing;
+    const stop = $('#vq43-sim-stop'); if (stop) stop.disabled = !running;
+  }
+
+  async function agentFetch(path, options = {}) {
+    const controller = new AbortController();
+    const timeout = options.timeout || 6000;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeout);
+    try {
+      const requestOptions = {
+        method: options.method || 'GET', cache:'no-store',
+        mode:'cors', credentials:'omit',
+        // Agent가 127.0.0.1에만 바인딩되므로 Chrome에 실제 대상 주소 공간을 정확히 알립니다.
+        // local을 쓰면 Chrome이 loopback 대상과 불일치로 CORS 요청을 차단합니다.
+        targetAddressSpace:'loopback',
+        headers: options.body ? { 'Content-Type':'text/plain;charset=UTF-8' } : undefined,
+        body: options.body ? JSON.stringify(options.body) : undefined,
+        signal: controller.signal
+      };
+      const response = await fetch(`${LOCAL_AGENT_URL}${path}`, requestOptions);
+      const raw = await response.text();
+      let data = {};
+      if (raw) {
+        try { data = JSON.parse(raw); }
+        catch (_) { throw new Error(`Agent 응답 형식 오류 (HTTP ${response.status})`); }
+      }
+      if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`);
+      return data;
+    } catch (error) {
+      if (timedOut) {
+        const timeoutError = new Error(options.timeoutMessage || `요청 제한 시간 초과 (${Math.ceil(timeout / 1000)}초)`);
+        timeoutError.code = 'REQUEST_TIMEOUT';
+        throw timeoutError;
+      }
+      if (error?.name === 'TypeError' || /Failed to fetch|NetworkError|Load failed/i.test(String(error?.message || error))) {
+        const networkError = new Error(`Local Agent 통신이 끊겼습니다. Agent v${EXPECTED_AGENT_VERSION} 실행 상태와 Chrome 사이트 설정의 로컬 네트워크 접근 권한을 확인하세요.`);
+        networkError.code = 'AGENT_NETWORK';
+        networkError.originalMessage = String(error?.message || error);
+        throw networkError;
+      }
+      throw error;
+    } finally { clearTimeout(timer); }
+  }
+
+  // 기존 이미지 분류 화면의 AI SUGGEST 버튼은 번들 안에서 Gemini SDK를 호출한다.
+  // 이 브리지는 그 요청만 가로채 현재 Runtime File Load로 준비된 Green Tool 검사로 전환한다.
+  // 따라서 API Key/외부 인터넷을 사용하지 않으며, 기존 분류 UI의 결과 반영 방식은 유지한다.
+  function installLegacyAiSuggestRuntimeBridge() {
+    window.__VISIONQC_V471_AI_SUGGEST_BRIDGE__ = true;
+    globalThis.__VISIONQC_LOCAL_AI_SUGGEST__ = async (imageBase64, fileName) => {
+      try {
+        const request = buildLoadedRuntimeAiSuggestRequest({ data:imageBase64, mimeType:'image/jpeg' },
+          'Analyze this manufacturing image (file: ' + fileName + ') for quality');
+        const data = await agentFetch('/api/classification/inspect-upload', {
+          method:'POST', timeout:300000, body:request,
+          timeoutMessage:'AI SUGGEST Runtime 검사가 5분을 초과했습니다.'
+        });
+        if (!data?.ok) throw new Error(data?.error || 'AI SUGGEST Runtime 검사 실패');
+        const suggestion = legacySuggestionFromRuntimeRecord(data.record || {}, data.position || '');
+        showToast('AI SUGGEST Runtime 검사 완료: ' + (data.position || '-') + ' · ' + suggestion.status);
+        return suggestion;
+      } catch (error) {
+        showToast('AI SUGGEST Runtime 검사 실패: ' + (error.message || error), true);
+        return null; // Keep classification unchanged on failed inference.
+      }
+    };
+  }
+
+  function buildLoadedRuntimeAiSuggestRequest(inlineData, prompt) {
+    const request = buildSimulationRequest();
+    if (request.mode === 'blue') throw new Error('AI SUGGEST는 Green Tool 검사입니다. Green 또는 Integrated 모드로 Runtime File Load를 먼저 실행하세요.');
+    if (!request.positions?.length) throw new Error('AI SUGGEST에 사용할 활성 Position이 없습니다.');
+    request.mode = 'green'; // AI Suggest analyzes the selected image directly, without Blue cropping.
+    request.green = cloneSimulation(request.green || {});
+    request.green.heatmapImageSave = true;
+    request.imageBase64 = String(inlineData.data || '');
+    request.mimeType = String(inlineData.mimeType || 'image/png');
+    const fileName = /file:\s*(.*?)\s*\)\s*for quality/i.exec(prompt || '')?.[1];
+    request.fileName = String(fileName || `classification-${Date.now()}.png`).trim();
+    return request;
+  }
+
+  function legacySuggestionFromRuntimeRecord(record, position) {
+    const tools = Object.values(record?.tools || record?.Tools || {});
+    const ngTools = tools.filter((tool) => String(tool?.result ?? tool?.Result ?? '').toUpperCase() === 'NG');
+    const total = String(record?.totalResult ?? record?.TotalResult ?? '').toUpperCase();
+    if (!['OK','NG'].includes(total) || !tools.length || tools.some(tool => !['OK','NG'].includes(String(tool?.result ?? tool?.Result ?? '').toUpperCase())))
+      throw new Error('검사 결과가 불완전합니다. ERROR를 OK로 분류하지 않습니다.');
+    const status = runtimeLegacyStatus(record?.judgement ?? record?.Judgement, ngTools);
+    const scores = ngTools.map((tool) => Number(tool?.score ?? tool?.Score)).filter(Number.isFinite);
+    const confidence = scores.length ? Math.max(...scores) : (String(record?.totalResult ?? record?.TotalResult ?? '').toUpperCase() === 'OK' ? 1 : 0);
+    const summary = ngTools.map((tool) => `${tool?.tool ?? tool?.Tool}: ${Number(tool?.score ?? tool?.Score).toFixed?.(4) || '-'}`).join(', ');
+    return { status, reason:`${position || record?.position || record?.Position || 'Green Tool'} Runtime 검사${summary ? ` · ${summary}` : ''}`, confidence, regions:[] };
+  }
+
+  function runtimeLegacyStatus(judgement, ngTools) {
+    if (!ngTools.length) return 'OK';
+    const text = [judgement, ...ngTools.map((tool) => tool?.tool ?? tool?.Tool ?? '')].join(' ').toUpperCase();
+    if (text.includes('CRACK')) return 'CRACK';
+    if (text.includes('FOIL') || text.includes('DAMAGE')) return 'FOIL_DAMAGE';
+    if (text.includes('WELD')) return 'MAIN_WELDING';
+    if (text.includes('TAB')) return 'NO_TAB';
+    if (text.includes('SPATTER')) return 'SPATTER';
+    if (text.includes('TRIM')) return 'TRIMMING';
+    return 'ETC';
+  }
+
+  function resetSimulationPickerState() {
+    state.simulationPickerPending = false;
+    state.simulationPickerRequestId = '';
+  }
+
+  function markSimulationAgentOffline(message = 'Local Agent가 중지되었거나 통신할 수 없습니다.') {
+    state.simulationAgentPollFailures = 2;
+    state.simulationAgent = { status:'offline', version:'-', vpdlAvailable:null, vpdl:'-', license:'-', gpu:'-', instanceId:'', message };
+    resetSimulationPickerState();
+    clearSimulationLoadedWorkspaces({ render:true });
+    closeSimulationEvents();
+    if (state.page === 'simulation') updateSimulationAgentDom();
+  }
+
+  async function localAgentOfflineMessage() {
+    // Chrome 145+는 public HTTPS -> 127.0.0.1 접근에 loopback-network 권한을 요구합니다.
+    // 지원하지 않는 브라우저는 기존 Agent 중지 메시지를 그대로 사용합니다.
+    if (location.protocol !== 'https:' || !navigator.permissions?.query) return 'Local Agent가 중지되었습니다.';
+    try {
+      const permission = await navigator.permissions.query({ name:'loopback-network' });
+      if (permission.state === 'denied') {
+        return 'Chrome의 로컬 네트워크(이 기기의 앱) 권한이 차단되었습니다. 주소창 왼쪽 사이트 설정에서 허용한 뒤 이 페이지를 새로고침하세요.';
+      }
+      if (permission.state === 'prompt') {
+        return 'Chrome이 Local Agent(127.0.0.1) 연결 권한을 요청합니다. 브라우저 권한 안내가 보이면 허용하세요.';
+      }
+    } catch (_) { }
+    return 'Local Agent가 중지되었습니다.';
+  }
+
+  async function pollSimulationAgentStatus() {
+    if (state.simulationAgentPollInFlight) return;
+    state.simulationAgentPollInFlight = true;
+    const wasConnected = state.simulationAgent?.status === 'connected';
+    const wasRunning = !!state.simulationProgress?.running;
+    const previousInstance = state.simulationAgent?.instanceId || '';
+    const previousSignature = JSON.stringify(state.simulationAgent || {});
+    try {
+      const data = await agentFetch('/api/status', { timeout:1800 });
+      state.simulationAgentPollFailures = 0;
+      const detectedVersion = data.agentVersion || '-';
+      const versionMismatch = detectedVersion !== EXPECTED_AGENT_VERSION;
+      const runtimePreloaded = !!data.runtimePreloaded;
+      const runtimeActive = runtimePreloaded || !!data.running || !!data.state?.running;
+      const vpdlAvailable = data.vpdlAvailable !== false;
+      const installedVpdl = vpdlAvailable ? (data.installedVpdlVersion || data.vpdlVersion || '-') : '-';
+      state.simulationAgent = {
+        status:'connected', version:detectedVersion,
+        analysisApiVersion:Number(data.analysisApiVersion || 0),
+        vpdlAvailable,
+        installedVpdl,
+        vpdl:vpdlAvailable ? (runtimeActive ? (data.vpdlVersion || installedVpdl) : '미로드') : '미설치',
+        license:data.license || '확인 중', gpu:data.gpu || '-', gpuDeviceIndices:Array.isArray(data.gpuDeviceIndices) ? data.gpuDeviceIndices : [],
+        positionGpuAssignments:data.positionGpuAssignments || {}, instanceId:data.instanceId || '',
+        activeVpdlApiVersion:String(data.activeVpdlApiVersion || '-'),
+        availableVpdl:Array.isArray(data.availableVpdlVersions) ? data.availableVpdlVersions : [],
+        runtimePreloaded,
+        runtimePreloadMode:String(data.runtimePreloadMode || ''),
+        runtimePreloadToken:String(data.runtimePreloadToken || ''),
+        runtimePreloadSignature:String(data.runtimePreloadSignature || ''),
+        runtimePreloadControlSignature:String(data.runtimePreloadControlSignature || ''),
+        runtimePreloadGreenWorkspaceSignature:String(data.runtimePreloadGreenWorkspaceSignature || ''),
+        message:versionMismatch
+          ? `Agent ${detectedVersion} 실행 중 · 현재 Web 권장 ${EXPECTED_AGENT_VERSION}. Agent 업데이트를 누르고 설치 파일을 실행하세요.`
+          : `${data.runtimeMessage || '실시간 연결됨'} · Engine ${data.engineVersion || '-'}`
+      };
+      if (data.state) { state.simulationProgress = { ...state.simulationProgress, ...data.state }; offerSimulationHistorySave(data.state); }
+      const newInstance = state.simulationAgent.instanceId || '';
+      const restarted = !!previousInstance && !!newInstance && previousInstance !== newInstance;
+      if (restarted) {
+        resetSimulationPickerState();
+        clearSimulationLoadedWorkspaces({ render:true });
+      }
+      const nowRunning = !!data.state?.running;
+      const runId = String(data.state?.simulationRunId || '');
+      if(state.remoteAnalysis?.needsRestore&&!state.remoteAnalysis.refreshing&&state.simulationAgent.analysisApiVersion>=1)refreshAgentDashboard({actual:false,thresholds:false});
+      if(nowRunning&&runId&&state.simulationAgent.analysisApiVersion>=1)state.simulationDbLiveEnabled=true;
+      if (nowRunning && runId) state.simulationLiveRunId = runId;
+      if (nowRunning && runId && state.simulationDbLiveEnabled) syncSimulationLiveResults(data.state);
+      if (!nowRunning && runId && state.simulationLiveRunId === runId && state.simulationSyncedRunId !== runId)
+        reconcileSimulationResults(data.state);
+      if (!nowRunning && data.runtimePreloaded && data.runtimePreloadToken) {
+        const request = buildSimulationRequest();
+        if (isCompatiblePreloadedRuntime(request, state.simulationAgent)) {
+          state.simulationRuntimeToken = String(data.runtimePreloadToken);
+          state.simulationRuntimeSignature = String(data.runtimePreloadSignature || simulationRuntimeSignature(request));
+          state.simulationRuntimeAgentInstance = newInstance;
+        } else {
+          clearSimulationRuntimeReadiness();
+        }
+      } else if (!nowRunning && !data.runtimePreloaded && !wasRunning) {
+        if (!wasConnected) clearSimulationLoadedWorkspaces({ render:true });
+        else clearSimulationRuntimeReadiness();
+      }
+      if (!wasConnected || restarted) {
+        connectSimulationEvents();
+        if (vpdlAvailable) checkSimulationRuntime({ silent:true, reason:'agent-start' });
+      } else if (!state.simulationEvents) connectSimulationEvents();
+    } catch (_) {
+      state.simulationAgentPollFailures += 1;
+      if (!wasConnected || state.simulationAgentPollFailures >= 2) {
+        markSimulationAgentOffline(await localAgentOfflineMessage());
+      }
+    } finally {
+      state.simulationAgentPollInFlight = false;
+      if (state.page === 'simulation') {
+        const changed = previousSignature !== JSON.stringify(state.simulationAgent || {});
+        if (changed) updateSimulationAgentDom();
+        else updateSimulationStatusDom();
+      }
+    }
+  }
+
+  function startSimulationAgentMonitor() {
+    if (state.simulationAgentPollTimer) return;
+    pollSimulationAgentStatus();
+    state.simulationAgentPollTimer = window.setInterval(pollSimulationAgentStatus, 2000);
+  }
+
+  async function switchSimulationVpdlWorker(control) {
+    if (state.simulationAgent?.status !== 'connected') return showToast('먼저 Local Agent를 실행하세요.', true);
+    if (state.simulationProgress?.running || state.simulationWorkspaceLoading) return showToast('Simulation 또는 Runtime File Load가 끝난 뒤 VPDL 버전을 전환하세요.', true);
+    const select = $('#vq43-vpdl-worker-select');
+    const apiVersion = String(select?.value || '');
+    if (!apiVersion) return showToast('선택할 VPDL Worker가 없습니다.', true);
+    try {
+      const result = await agentFetch('/api/vpdl/select', { method:'POST', body:{ apiVersion }, timeout:5000 });
+      if (!result?.ok) throw new Error(result?.error || 'VPDL Worker 전환 실패');
+      if (result.restarting) {
+        clearSimulationRuntimeReadiness();
+        appendSimulationLog({ level:'INFO', message:`VPDL ${result.selectedVpdlVersion || apiVersion} Worker로 전환 중입니다.` });
+        showToast('VPDL Worker를 전환하고 있습니다. 잠시 후 자동으로 다시 연결됩니다.');
+        setTimeout(pollSimulationAgentStatus, 1200);
+        setTimeout(pollSimulationAgentStatus, 2800);
+      } else {
+        showToast(result.message || '이미 선택된 VPDL Worker가 실행 중입니다.');
+      }
+    } catch (error) {
+      showToast(`VPDL Worker 전환 실패: ${error.message || error}`, true);
+    }
+  }
+  function launchSimulationAgent() {
+    const detectedVersion = String(state.simulationAgent?.version || '');
+    if (state.simulationAgent?.status === 'connected' && detectedVersion && detectedVersion !== '-' && detectedVersion !== EXPECTED_AGENT_VERSION) {
+      downloadFile(
+        AGENT_INSTALLER_URL,
+        `Agent ${detectedVersion}를 종료·제거하고 ${EXPECTED_AGENT_VERSION}로 교체하는 설치 파일을 받습니다. 다운로드한 EXE를 실행하세요.`,
+        'Agent 업데이트 설치 파일'
+      );
+      return;
+    }
+    // Chrome loopback-network 권한은 사용자 동작에서 요청해야 안내창이 안정적으로 표시됩니다.
+    // Agent가 이미 실행 중인 경우에도 이 클릭으로 연결 권한을 다시 요청할 수 있습니다.
+    pollSimulationAgentStatus();
+    showToast('Local Agent 실행 및 Chrome 로컬 연결 권한을 요청합니다. Chrome 확인창이 나오면 허용하세요.');
+    window.location.href = 'visionqc-agent://start';
+    setTimeout(pollSimulationAgentStatus, 800);
+    setTimeout(pollSimulationAgentStatus, 2200);
+  }
+
+  async function stopSimulationAgent() {
+    if (state.simulationAgent.status !== 'connected') {
+      showToast('실행 중인 Agent가 없습니다.');
+      return;
+    }
+    if (!window.confirm('현재 Local Agent를 종료할까요?\n\n프로토콜 등록과 Agent 파일은 유지됩니다.')) return;
+    try {
+      await agentFetch('/api/agent/exit', { method:'POST', body:{}, timeout:4000 });
+      closeSimulationEvents();
+      markSimulationAgentOffline('사용자가 Agent를 종료했습니다.');
+      state.simulationProgress = { running:false, processed:0, total:0, ok:0, ng:0, current:'-', message:'Ready', error:'' };
+      showToast('Local Agent를 종료했습니다.');
+    } catch (error) {
+      showToast(`Agent 종료 실패: ${error.message}`, true);
+    }
+  }
+
+  async function checkSimulationRuntime({ silent=false, reason='automatic' } = {}) {
+    if (state.simulationAgent?.vpdlAvailable === false)
+      return { ok:false, vpdlAvailable:false, error:'VPDL이 설치되어 있지 않아 Runtime 기능을 사용할 수 없습니다.' };
+    if (state.simulationRuntimeCheckPromise) return state.simulationRuntimeCheckPromise;
+    state.simulationRuntimeChecking = true;
+    const task = (async () => {
+      const form = ensureSimulationForm();
+      const mode = state.simulationMode || 'integrated';
+      const opt = mode === 'blue' ? form.blue : form.green;
+      try {
+        const data = await agentFetch('/api/runtime/check', { method:'POST', body:{ useGpu:!!opt.useGpu, gpuDevices:String(opt.gpuDevices || '0') }, timeout:12000 });
+        state.simulationAgent.license = data.license || (data.ok ? 'Runtime OK' : 'Runtime Error');
+        state.simulationAgent.installedVpdl = data.installedVpdlVersion || data.vpdlVersion || state.simulationAgent.installedVpdl || '-';
+        if (state.simulationAgent.runtimePreloaded)
+          state.simulationAgent.vpdl = data.vpdlVersion || state.simulationAgent.installedVpdl;
+        state.simulationAgent.gpu = data.gpu || state.simulationAgent.gpu;
+        state.simulationAgent.message = data.ok ? (data.message || (data.preloaded ? 'Runtime 로드 완료 · 검사 시작 가능' : data.busy ? '검사 엔진 사용 중' : 'Agent 연결 확인 완료')) : (data.error || 'Runtime 확인 실패');
+        updateSimulationAgentDom();
+        return data;
+      } catch (error) {
+        state.simulationAgent.license = 'Runtime Error';
+        state.simulationAgent.message = `Runtime 확인 실패: ${error.message}`;
+        if (state.page === 'simulation') updateSimulationAgentDom();
+        if (!silent) showToast(`Runtime 확인 실패: ${error.message}`, true);
+        return { ok:false, error:error.message || String(error) };
+      } finally {
+        state.simulationRuntimeChecking = false;
+        state.simulationRuntimeCheckPromise = null;
+      }
+    })();
+    state.simulationRuntimeCheckPromise = task;
+    return task;
+  }
+
+  function offerSimulationHistorySave(update) {
+    const existing = $('#vq43-history-save-prompt');
+    if (existing && (existing.dataset.runId !== String(update?.simulationRunId || '') || update?.historyDecision !== 'pending')) existing.remove();
+    if (update?.running || update?.historyDecision !== 'pending' || !update?.simulationRunId || $('#vq43-history-save-prompt')) return;
+    const runId = String(update.simulationRunId);
+    const panel = document.createElement('section');
+    panel.id = 'vq43-history-save-prompt'; panel.dataset.runId = runId;
+    panel.setAttribute('role','dialog'); panel.setAttribute('aria-label','시뮬레이션 결과 DB 저장');
+    panel.innerHTML = '<div><strong>시뮬레이션 완료 · DB에 올리겠습니까?</strong><p>검사 이력에 결과를 영구 저장합니다. No를 선택해도 CSV와 현재 대시보드는 유지됩니다.</p></div><button class="vq43-btn vq43-btn-green" data-history-decision="save">Yes · 저장</button><button class="vq43-btn" data-history-decision="discard">No · 저장 안 함</button><small role="status"></small>';
+    panel.addEventListener('click', async event => {
+      const button = event.target.closest('[data-history-decision]'); if (!button) return;
+      panel.querySelectorAll('button').forEach(b=>b.disabled=true);
+      try {
+        const response = await agentFetch('/api/simulation/history-decision', {method:'POST',timeout:120000,body:{runId,decision:button.dataset.historyDecision}});
+        if (!response?.ok) throw new Error(response?.error || '저장 선택을 처리하지 못했습니다.');
+        if (state.simulationProgress?.simulationRunId === runId) state.simulationProgress.historyDecision = response.historyDecision;
+        state.historyLoaded = false;
+        panel.remove();
+        if (state.page === 'main') { renderDashboard(); bindPageControls(); }
+        showToast(response.historyDecision === 'saved' ? '검사 이력 DB에 저장했습니다.' : '검사 이력 DB에 저장하지 않았습니다. CSV는 유지됩니다.');
+      } catch (error) { panel.querySelector('small').textContent = error.message; panel.querySelectorAll('button').forEach(b=>b.disabled=false); }
+    });
+    document.body.appendChild(panel);
+  }
+
+  function connectSimulationEvents() {
+    closeSimulationEvents();
+    try {
+      const events = new EventSource(`${LOCAL_AGENT_URL}/api/events`);
+      ['status','progress','completed','stopped','error'].forEach((name) => events.addEventListener(name, (event) => {
+        try {
+          const update = JSON.parse(event.data);
+          state.simulationProgress = { ...state.simulationProgress, ...update };
+          offerSimulationHistorySave(update);
+          const runId = String(update?.simulationRunId || '');
+          if (update?.running && runId) state.simulationLiveRunId = runId;
+          if (name === 'completed' || name === 'stopped' || name === 'error') {
+            state.simulationLiveActive = false;
+            state.simulationDbLiveEnabled = false;
+          }
+          if (name === 'error') clearSimulationRuntimeReadiness();
+          if (name === 'completed' || name === 'stopped') {
+            reconcileSimulationResults(update);
+            setTimeout(pollSimulationAgentStatus, 100);
+          }
+          updateSimulationStatusDom();
+        } catch (_) { }
+      }));
+      events.addEventListener('analysis', (event) => {
+        try { applySimulationAnalysisBatch(JSON.parse(event.data)); } catch (error) { console.error('VisionQC live analysis error', error); }
+      });
+      events.addEventListener('log', (event) => {
+        try {
+          const item = JSON.parse(event.data);
+          appendSimulationLog(item);
+          const level = String(item?.level || '').toUpperCase();
+          if (level === 'ERROR' || level === 'WARN') addNotification(item.message, level);
+          const preloadProgress = String(item?.message || '').match(/Runtime File Load 진행\s+(\d+)\/(\d+)/i);
+          if (preloadProgress && state.simulationWorkspaceLoading) {
+            state.simulationWorkspaceLoadProgress = { completed:Number(preloadProgress[1]), total:Number(preloadProgress[2]) };
+            updateRuntimeLoadButtonDom();
+          }
+        } catch (_) { }
+      });
+      events.onerror = () => { /* explicit connect button handles reconnect */ };
+      state.simulationEvents = events;
+    } catch (_) { }
+  }
+
+  function closeSimulationEvents() {
+    try { state.simulationEvents?.close(); } catch (_) { }
+    state.simulationEvents = null;
+  }
+
+  async function requestSimulationPicker(path, body) {
+    if (state.simulationPickerPending) {
+      const error = new Error('이미 파일 또는 폴더 선택 창이 열려 있습니다. 먼저 열린 선택 창을 완료하거나 취소하세요.');
+      error.code = 'PICKER_BUSY';
+      throw error;
+    }
+    if (state.simulationAgent.version !== EXPECTED_AGENT_VERSION) {
+      throw new Error(`파일 선택 안정화 API는 Agent v${EXPECTED_AGENT_VERSION}가 필요합니다. 현재 Agent ${state.simulationAgent.version || '-'}를 종료하고 새 Agent를 실행하세요.`);
+    }
+    const requestId = globalThis.crypto?.randomUUID?.() || `pick-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    const pickerKind = path.endsWith('/file') ? 'file' : 'folder';
+    const requestBody = { ...(body || {}), kind:pickerKind, clientId:PICKER_CLIENT_ID, requestId };
+    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+    state.simulationPickerPending = true;
+    state.simulationPickerRequestId = requestId;
+    applySimulationLockDom();
+    try {
+      let data = null;
+      // 시작 요청은 requestId로 멱등 처리됩니다. 응답만 유실된 경우 한 번 재전송해도
+      // Windows 선택 창이 중복으로 열리지 않습니다.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          data = await agentFetch('/api/pick/start', {
+            method:'POST', body:requestBody, timeout:6000,
+            timeoutMessage:'파일 선택 시작 요청에 Agent가 응답하지 않았습니다.'
+          });
+          break;
+        } catch (error) {
+          if (error.code !== 'AGENT_NETWORK' || attempt > 0) throw error;
+          await wait(300);
+        }
+      }
+      if (data?.busy && data?.recoverable && data?.requestId) {
+        showToast('이 탭에 남은 이전 선택 창을 취소하고 새 선택 창으로 복구합니다.');
+        await agentFetch('/api/pick/cancel', {
+          method:'POST', body:{ clientId:PICKER_CLIENT_ID, requestId:data.requestId }, timeout:4000
+        });
+        for (let attempt = 0; attempt < 15; attempt += 1) {
+          await wait(200);
+          data = await agentFetch('/api/pick/start', {
+            method:'POST', body:requestBody, timeout:6000,
+            timeoutMessage:'이전 선택 창을 닫은 뒤 새 선택 창을 시작하지 못했습니다.'
+          });
+          if (!data?.busy) break;
+        }
+      }
+      if (data?.busy || (!data?.ok && !data?.pending)) throw new Error(data?.error || '파일 선택 창을 시작하지 못했습니다.');
+      if (!data?.pending) return data || { ok:false, path:'' };
+
+      let consecutiveNetworkFailures = 0;
+      // Windows 선택창은 사용자가 선택하거나 취소할 때까지 유지합니다. Web이 임의로
+      // 5분 뒤 정상 Dialog를 닫지 않으며, Agent 통신 단절만 별도로 감지합니다.
+      while (true) {
+        await wait(PICKER_POLL_INTERVAL_MS);
+        try {
+          data = await agentFetch('/api/pick/status', {
+            method:'POST', body:{ clientId:PICKER_CLIENT_ID, requestId }, timeout:4000,
+            timeoutMessage:'파일 선택 상태 확인에 Agent가 응답하지 않았습니다.'
+          });
+          consecutiveNetworkFailures = 0;
+        } catch (error) {
+          if (error.code === 'AGENT_NETWORK' && consecutiveNetworkFailures < 3) {
+            consecutiveNetworkFailures += 1;
+            continue;
+          }
+          throw error;
+        }
+        if (data?.pending) continue;
+        return data || { ok:false, path:'' };
+      }
+
+    } catch (error) {
+      if (error.code === 'AGENT_NETWORK') markSimulationAgentOffline(error.message);
+      throw error;
+    } finally {
+      if (state.simulationPickerRequestId === requestId || !state.simulationPickerRequestId) resetSimulationPickerState();
+      applySimulationLockDom();
+    }
+  }
+
+  async function browseSimulationPath(control) {
+    if (state.simulationAgent.status !== 'connected') { showToast('먼저 Local Agent를 실행/연결하세요.', true); return; }
+    if (state.simulationPickerPending) { showToast('이미 열린 파일/폴더 선택 창을 먼저 완료하거나 취소하세요.', true); return; }
+    const scope = control.dataset.simScope || (control.dataset.simKey ? 'position' : 'root');
+    const key = control.dataset.simKey || '';
+    const field = control.dataset.simField;
+    const kind = control.dataset.simKind || 'folder';
+    const fileType = control.dataset.simFileType || (kind === 'file' ? 'workspace' : 'folder');
+    const target = simulationScopeObject(scope, key);
+    if (!target || !field) return;
+    const imageFolderList = kind === 'folder' && isMultiFolderSelectionField(scope, field);
+    const current = imageFolderList ? simulationFolderRoots(target, scope, field)[0] || '' : target[field] || '';
+    const workspaceKind = fileType === 'workspace' && scope === 'position' && key
+      ? (field.toLowerCase().startsWith('blue') ? 'blue' : 'green')
+      : '';
+    const originalText = control.textContent;
+    if (workspaceKind) {
+      setWorkspaceInspectStatus(key, workspaceKind, current, 'picking', 'Workspace 선택 창을 여는 중...');
+    } else {
+      control.disabled = true;
+      control.textContent = '여는 중...';
+    }
+    try {
+      const data = await requestSimulationPicker(kind === 'file' ? '/api/pick/file' : '/api/pick/folder', { initialPath:current, fileType, multiple:imageFolderList });
+      const selectedPaths = Array.isArray(data?.paths) ? data.paths.filter(Boolean) : (data?.path ? [data.path] : []);
+      if (!data.ok || selectedPaths.length === 0) {
+        if (workspaceKind) clearWorkspaceInspectStatus(key, workspaceKind, true);
+        if (data.error) showToast(`선택 실패: ${data.error}`, true);
+        return;
+      }
+      const currentTarget = simulationScopeObject(scope, key);
+      if (!currentTarget) return;
+      if (imageFolderList) setSimulationFolderRoots(currentTarget, scope, field, selectedPaths);
+      else currentTarget[field] = selectedPaths[0];
+      if (workspaceKind === 'green') currentTarget.greenWorkspaceInfo = null;
+      else if (workspaceKind === 'blue') currentTarget.blueWorkspaceInfo = null;
+      persistSimulationForm();
+      if (workspaceKind) {
+        // Runtime File Load 전에도 선택한 경로를 즉시 input에 보입니다.
+        const selector = `input[data-sim-scope="${CSS.escape(scope)}"][data-sim-field="${CSS.escape(field)}"]${key?`[data-sim-key="${CSS.escape(key)}"]`:''}`;
+        const input = $(selector, $('#vq43-page'));
+        if (input) input.value = selectedPaths[0];
+        clearWorkspaceInspectStatus(key, workspaceKind, false);
+        refreshWorkspaceInspectionUi(key, workspaceKind);
+      } else {
+        const selector = `input[data-sim-scope="${CSS.escape(scope)}"][data-sim-field="${CSS.escape(field)}"]${key?`[data-sim-key="${CSS.escape(key)}"]`:''}`;
+        const input = $(selector, $('#vq43-page'));
+        if (input) input.value = imageFolderList ? selectedPaths.join('; ') : selectedPaths[0];
+        if (imageFolderList && selectedPaths.length > 1) showToast(`Image Folder ${selectedPaths.length}개를 선택했습니다. 순서대로 모두 Simulation에 사용합니다.`);
+      }
+    } catch (error) {
+      if (workspaceKind) clearWorkspaceInspectStatus(key, workspaceKind, true);
+      showToast(`선택 실패: ${error.message}`, true);
+    }
+    finally {
+      if (control && control.isConnected) { control.disabled = false; control.textContent = originalText || '선택'; }
+    }
+  }
+
+  function createPositionKey(name) {
+    const base = String(name || '').toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 28) || 'POSITION';
+    let key = base, seq = 2;
+    while (positionDefs().some(p => p.key.toUpperCase() === key.toUpperCase())) key = `${base}_${seq++}`;
+    return key;
+  }
+
+  function migrateThresholdPosition(oldName, newName) {
+    const next = {};
+    Object.entries(state.thresholds || {}).forEach(([key,value]) => {
+      if (key.startsWith(`${oldName}|`)) next[`${newName}|${key.slice(oldName.length + 1)}`] = value;
+      else next[key] = value;
+    });
+    state.thresholds = next;
+    persistThresholds();
+  }
+
+  function addPositionDefinition(name) {
+    const clean = String(name || '').trim();
+    if (!clean) { showToast('Position 이름을 입력하세요.', true); return null; }
+    if (positionNames().some(x => x.toUpperCase() === clean.toUpperCase())) { showToast('같은 Position 이름이 이미 있습니다.', true); return null; }
+    const def = { key:createPositionKey(clean), name:clean };
+    state.positions.push(def);
+    persistPositions();
+    const form = ensureSimulationForm();
+    form.positions[def.key] = simulationDefaults().positions[def.key] || {
+      key:def.key, displayName:def.name, greenWorkspacePath:'', blueWorkspacePath:'', greenImageRoot:'', blueImageRoot:'',
+      greenStreamName:'기본값', blueStreamName:'기본값', blueToolName:'Locate', greenWorkspaceInfo:null, blueWorkspaceInfo:null, greenKeyword:'', integratedKeyword:''
+    };
+    ['green','blue','integrated'].forEach(mode => {
+      form.activePositionsByMode[mode] = Array.isArray(form.activePositionsByMode[mode]) ? form.activePositionsByMode[mode] : [];
+      form.activePositionsByMode[mode].push(def.key);
+    });
+    syncSimulationFallbackRows(false, form);
+    persistSimulationForm();
+    if (!state.selectedMissPosition) state.selectedMissPosition = clean;
+    rebuildModel(false);
+    return def;
+  }
+
+  function addCustomPosition() {
+    const input = $('#vq43-new-position-name') || $('#vq43-sim-new-position-name');
+    const def = addPositionDefinition(input?.value || '');
+    if (!def) return;
+    if (input) input.value = '';
+    if (state.page === 'simulation') renderSimulationPreserveScroll();
+    else { renderCurrentPage(); bindPageControls(); }
+    showToast(`${def.name} Position을 추가했습니다.`);
+  }
+
+  function addSimulationPosition() { addCustomPosition(); }
+
+  async function renameCustomPosition(key, requestedName) {
+    const def = positionDefByKey(key);
+    if (!def) return;
+    const oldName = def.name;
+    const newName = String(requestedName || '').trim();
+    if (!newName) { renderCurrentPage(); return showToast('Position 이름은 비워둘 수 없습니다.', true); }
+    if (oldName === newName) return;
+    if (positionNames().some(name => name !== oldName && name.toUpperCase() === newName.toUpperCase())) {
+      renderCurrentPage(); return showToast('같은 Position 이름이 이미 있습니다.', true);
+    }
+
+    def.name = newName;
+    persistPositions();
+    const input = state.resultInputs[oldName];
+    if (input) {
+      delete state.resultInputs[oldName];
+      input.position = newName;
+      (input.rows || []).forEach(row => { row.position = newName; });
+      state.resultInputs[newName] = input;
+      try {
+        if (input.handle) await saveHandle(`${RESULT_PREFIX}${newName}`, input.handle);
+        await deleteHandle(`${RESULT_PREFIX}${oldName}`);
+      } catch (_) { }
+    }
+    state.ngImages.forEach(image => { if (image.position === oldName) image.position = newName; });
+    if (state.ngFolderNames[oldName]) {
+      state.ngFolderNames[newName] = state.ngFolderNames[oldName];
+      delete state.ngFolderNames[oldName];
+    }
+    try {
+      const handles = await loadHandles();
+      const savedNg = handles.find(item => item.key === `${NG_POSITION_PREFIX}${oldName}`);
+      if (savedNg?.handle) await saveHandle(`${NG_POSITION_PREFIX}${newName}`, savedNg.handle);
+      await deleteHandle(`${NG_POSITION_PREFIX}${oldName}`);
+    } catch (_) { }
+    migrateThresholdPosition(oldName, newName);
+    if (state.selectedMissPosition === oldName) state.selectedMissPosition = newName;
+    if (state.analysisPosition === oldName) state.analysisPosition = newName;
+    const form = ensureSimulationForm();
+    if (form.positions[key]) form.positions[key].displayName = newName;
+    const fallback = (form.blue.fallbacks || []).find(x => x.slotKey === key);
+    if (fallback) fallback.displayName = newName;
+    persistSimulationForm();
+    rebuildModel(false);
+    renderCurrentPage(); bindPageControls();
+    showToast(`Position 이름을 ${oldName} → ${newName}(으)로 변경했습니다.`);
+  }
+
+  async function removeCustomPosition(key) {
+    const def = positionDefByKey(key);
+    if (!def) return;
+    if (positionDefs().length <= 1) return showToast('Position은 최소 1개 유지해야 합니다.', true);
+    const name = def.name;
+    const hasData = !!state.resultInputs[name] || state.ngImages.some(x => x.position === name);
+    if (hasData && !window.confirm(`${name} Position과 연결된 분석 Input/NG 이미지 설정도 함께 제거할까요?`)) return;
+    state.positions = positionDefs().filter(p => p.key !== key);
+    persistPositions();
+    delete state.resultInputs[name];
+    state.ngImages = state.ngImages.filter(x => x.position !== name);
+    delete state.ngFolderNames[name];
+    try { await deleteHandle(`${RESULT_PREFIX}${name}`); await deleteHandle(`${NG_POSITION_PREFIX}${name}`); } catch (_) { }
+    const form = ensureSimulationForm();
+    delete form.positions[key];
+    ['green','blue','integrated'].forEach(mode => { form.activePositionsByMode[mode] = (form.activePositionsByMode[mode] || []).filter(x => x !== key); });
+    form.blue.fallbacks = (form.blue.fallbacks || []).filter(x => x.slotKey !== key);
+    persistSimulationForm();
+    if (state.selectedMissPosition === name) state.selectedMissPosition = positionNames()[0] || '';
+    if (state.analysisPosition === name) state.analysisPosition = 'ALL';
+    rebuildModel(false);
+    renderCurrentPage(); bindPageControls();
+    showToast(`${name} Position을 제거했습니다.`);
+  }
+
+  function removeSimulationPosition(key) { removeCustomPosition(key); }
+
+  function saveSimulationDefaults() {
+    const form = ensureSimulationForm();
+    safeStorageSet(SIM_DEFAULT_KEY, JSON.stringify(form));
+    showToast('현재 시뮬레이션 설정을 기본값으로 저장했습니다.');
+  }
+
+  function restoreSimulationDefaults() {
+    const saved = safeJsonParse(safeStorageGet(SIM_DEFAULT_KEY) || safeStorageGet(SIM_LEGACY_DEFAULT_KEY), null);
+    state.simulationForm = saved && typeof saved === 'object' ? cloneSimulation(saved) : simulationDefaults();
+    ensureSimulationForm(); persistSimulationForm();
+    renderSimulationPreserveScroll();
+    showToast(saved ? '저장한 기본값을 복원했습니다.' : '원본 DL_Simulation v1.13 기본값으로 복원했습니다.');
+  }
+
+  function addSimulationTool() {
+    flushSimulationControls();
+    const form = ensureSimulationForm();
+    form.green.tools.push({ toolName:'',threshold:0.5,judgement:form.green.judgements[0]?.name || 'Scrap',selected:false });
+    persistSimulationForm(); refreshSimulationOptionsOnly();
+    showToast('Tool 행을 추가했습니다.');
+  }
+
+  function removeSelectedSimulationTools() {
+    flushSimulationControls();
+    const form = ensureSimulationForm();
+    const selectedIndexes = new Set($$('input[data-sim-tool-field="selected"]:checked', $('#vq43-shell')).map(input => Number(input.dataset.simToolIndex)));
+    const next = form.green.tools.filter((tool, index) => !tool.selected && !selectedIndexes.has(index));
+    if (next.length === form.green.tools.length) { showToast('제거할 Tool의 선택 체크박스를 먼저 체크하세요.', true); return; }
+    const removed = form.green.tools.length - next.length;
+    form.green.tools = next;
+    persistSimulationForm(); refreshSimulationOptionsOnly();
+    showToast(`${removed}개 Tool을 제거했습니다.`);
+  }
+
+  function resetSimulationTools() {
+    ensureSimulationForm().green.tools = simulationDefaultTools();
+    persistSimulationForm(); refreshSimulationOptionsOnly();
+  }
+
+  function addSimulationJudgement() {
+    const form = ensureSimulationForm();
+    const nonError = form.green.judgements.filter(x => String(x.name).toUpperCase() !== 'ERROR');
+    const nextPriority = nonError.reduce((m,x) => Math.max(m, Number(x.priority)||0), 0) + 1;
+    form.green.judgements.splice(Math.max(0, form.green.judgements.findIndex(x => String(x.name).toUpperCase() === 'ERROR')), 0, {priority:nextPriority,name:''});
+    renumberSimulationJudgements(form);
+    persistSimulationForm(); refreshSimulationOptionsOnly();
+  }
+
+  function removeSimulationJudgement(index) {
+    const form = ensureSimulationForm();
+    if (!form.green.judgements[index]) return;
+    if (String(form.green.judgements[index].name).toUpperCase() === 'ERROR') { showToast('ERROR Judgement는 유지합니다.', true); return; }
+    form.green.judgements.splice(index,1); renumberSimulationJudgements(form); persistSimulationForm(); refreshSimulationOptionsOnly();
+  }
+
+  function moveSimulationJudgement(index, delta) {
+    const form = ensureSimulationForm();
+    const next = index + delta;
+    if (index < 0 || next < 0 || index >= form.green.judgements.length || next >= form.green.judgements.length) return;
+    const a = form.green.judgements[index], b = form.green.judgements[next];
+    if (String(a.name).toUpperCase() === 'ERROR' || String(b.name).toUpperCase() === 'ERROR') return;
+    form.green.judgements[index] = b; form.green.judgements[next] = a;
+    renumberSimulationJudgements(form); persistSimulationForm(); refreshSimulationOptionsOnly();
+  }
+
+  function renumberSimulationJudgements(form = ensureSimulationForm()) {
+    let p = 1;
+    form.green.judgements.forEach(j => {
+      if (String(j.name).toUpperCase() === 'ERROR') j.priority = 99;
+      else j.priority = p++;
+    });
+  }
+
+  function syncSimulationFallbackRows(rerender = true, suppliedForm = null) {
+    const form = suppliedForm || state.simulationForm || simulationDefaults();
+    form.blue = form.blue || simulationDefaults().blue;
+    const existing = Array.isArray(form.blue.fallbacks) ? form.blue.fallbacks : [];
+    const next = [];
+    simulationPositionDefs().map(x => x.key).forEach(key => {
+      const def = simulationPositionDefs().find(x => x.key === key); if (!def) return;
+      const toolName = form.positions?.[key]?.blueToolName || 'Locate';
+      const found = existing.find(x => x && x.slotKey === key && String(x.toolName || '').toLowerCase() === String(toolName).toLowerCase()) || existing.find(x => x && x.slotKey === key);
+      next.push(Object.assign(simulationDefaultFallback(key,def.label,toolName), found || {}, {slotKey:key,displayName:def.label,toolName}));
+    });
+    form.blue.fallbacks = next;
+    if (!suppliedForm) { persistSimulationForm(); if (rerender) renderSimulationPreserveScroll(); }
+  }
+
+  async function pickSimulationFallbackSample(index) {
+    const form = ensureSimulationForm(); const row = form.blue.fallbacks[index]; if (!row) return;
+    if (state.simulationPickerPending) { showToast('이미 열린 파일/폴더 선택 창을 먼저 완료하거나 취소하세요.', true); return; }
+    const slotKey = row.slotKey;
+    if (state.simulationAgent.status !== 'connected') { showToast('먼저 Local Agent를 연결하세요.', true); return; }
+    const button = $(`[data-vq-action="simulation-fallback-sample"][data-index="${index}"]`);
+    const originalText = button?.textContent || '선택';
+    if (button) { button.disabled = true; button.textContent = '선택 중...'; }
+    try {
+      const data = await requestSimulationPicker('/api/pick/file', { initialPath:row.sampleImagePath || '',fileType:'image' });
+      if (data.ok && data.path) {
+        const current = ensureSimulationForm().blue.fallbacks.find((item) => item.slotKey === slotKey);
+        if (!current) return;
+        current.sampleImagePath = data.path;
+        persistSimulationForm();
+        const currentIndex = ensureSimulationForm().blue.fallbacks.findIndex((item) => item.slotKey === slotKey);
+        const input = $(`[data-sim-fallback-index="${currentIndex}"][data-sim-fallback-field="sampleImagePath"]`);
+        if (input) input.value = data.path;
+        showToast(`${current.displayName} 미리보기 이미지를 선택했습니다.`);
+      } else if (data.error) showToast(`샘플 선택 실패: ${data.error}`, true);
+    } catch (error) { showToast(`샘플 선택 실패: ${error.message}`, true); }
+    finally { if (button?.isConnected) { button.disabled = false; button.textContent = originalText; } }
+  }
+
+  async function previewSimulationFallback(index) {
+    flushSimulationControls();
+    const form = ensureSimulationForm(); const row = form.blue.fallbacks[index]; if (!row) return;
+    const slotKey = row.slotKey;
+    if (state.simulationAgent.status !== 'connected') { showToast('먼저 Local Agent를 연결하세요.', true); return; }
+    if (!row.sampleImagePath) { showToast('샘플 이미지를 먼저 선택하세요.', true); return; }
+    const button = $(`[data-vq-action="simulation-fallback-preview"][data-index="${index}"]`);
+    const originalText = button?.textContent || '미리보기';
+    if (button) { button.disabled = true; button.textContent = '생성 중...'; }
+    try {
+      const data = await agentFetch('/api/blue/fallback/preview', { method:'POST', timeout:120000, body:{
+        sampleImagePath:row.sampleImagePath, cropWidth:Number(form.blue.cropWidth), cropHeight:Number(form.blue.cropHeight),
+        fallbackShiftX:Number(row.fallbackShiftX), fallbackShiftY:Number(row.fallbackShiftY),
+        previewRoiX:Number(row.previewRoiX), previewRoiY:Number(row.previewRoiY), previewRoiW:Number(row.previewRoiW), previewRoiH:Number(row.previewRoiH)
+      }});
+      if (!data.ok) throw new Error(data.error || 'Preview 실패');
+      const current = ensureSimulationForm().blue.fallbacks.find((item) => item.slotKey === slotKey) || row;
+      const modal = $('#vq43-sim-preview-modal');
+      if (modal) {
+        modal.innerHTML = `<div class="vq43-sim-preview-dialog"><div class="vq43-sim-preview-head"><strong>${escapeHtml(current.displayName)} · ${escapeHtml(current.toolName)} Fallback Preview</strong><button data-vq-action="simulation-preview-close">×</button></div><div class="vq43-sim-preview-grid"><figure><img src="${data.original}" alt="Original + Fallback Crop"><figcaption>Original + Fallback Crop</figcaption></figure><figure><img src="${data.crop}" alt="Fallback Crop + ROI"><figcaption>Fallback Crop + ROI</figcaption></figure><figure><img src="${data.roi}" alt="ROI"><figcaption>ROI</figcaption></figure></div></div>`;
+        modal.classList.add('open'); bindPageControls();
+      }
+    } catch (error) { showToast(`Fallback Preview 실패: ${error.message}`, true); }
+    finally { if (button?.isConnected) { button.disabled = false; button.textContent = originalText; } }
+  }
+
+  function closeSimulationPreview() {
+    const modal = $('#vq43-sim-preview-modal'); if (modal) { modal.classList.remove('open'); modal.innerHTML = ''; }
+  }
+
+  function buildSimulationRequest() {
+    const form = ensureSimulationForm();
+    syncSimulationFallbackRows(false);
+    const green = cloneSimulation(form.green);
+    green.tools = (green.tools || []).map(tool => ({
+      toolName:String(tool.toolName || ''), threshold:Number(tool.threshold), judgement:String(tool.judgement || '')
+    }));
+    return {
+      mode:state.simulationMode || 'integrated', webVersion:VERSION, agentAnalysis:state.simulationAgent.analysisApiVersion>=1, outputRoot:form.outputRoot, csvMaxRows:form.csvMaxRows, csvSplitByDate:form.csvSplitByDate, namingProfile:state.namingProfile,
+      parallelPositions:form.execution.parallelPositions !== false,
+      autoDistributeGpu:form.execution.autoDistributeGpu !== false,
+      maxParallelPositions:Math.max(1, Math.min(10, Number(form.execution.maxParallelPositions || 10))),
+      green, blue:cloneSimulation(form.blue), integrated:cloneSimulation(form.integrated),
+      positions:simulationActivePositions(state.simulationMode || 'integrated', form).map(key => {
+        const p = form.positions[key];
+        return {
+          key:p.key, displayName:p.displayName, enabled:true,
+          greenWorkspacePath:p.greenWorkspacePath, blueWorkspacePath:p.blueWorkspacePath,
+          greenImageRoot:p.greenImageRoot, blueImageRoot:p.blueImageRoot,
+          greenImageRoots:imageRootsForPosition(p, 'greenImageRoot'), blueImageRoots:imageRootsForPosition(p, 'blueImageRoot'),
+          greenStreamName:p.greenStreamName, blueStreamName:p.blueStreamName, blueToolName:p.blueToolName,
+          greenKeyword:p.greenKeyword, integratedKeyword:p.integratedKeyword
+        };
+      })
+    };
+  }
+
+  function runtimeSignaturePath(path) {
+    return String(path || '').trim().replace(/\//g, '\\').replace(/[\\/]+$/g, '').toUpperCase();
+  }
+
+  function simulationRuntimeSignature(request) {
+    const mode = String(request?.mode || 'green').trim().toLowerCase();
+    const options = mode === 'green' ? request?.green || {} : request?.blue || {};
+    let signature = `${mode}|${options.useGpu ? 'True' : 'False'}|${String(options.gpuDevices || '')}`;
+    signature += `|P:${request?.parallelPositions ? 'True' : 'False'}|A:${request?.autoDistributeGpu ? 'True' : 'False'}`;
+    signature += `|D:${mode === 'green' && options.detailedDiagnostics !== false ? 'True' : 'False'}|M:${mode === 'green' && options.disableOptimizedGpuMemory ? 'True' : 'False'}`;
+    const positions = Array.isArray(request?.positions) ? [...request.positions] : [];
+    positions.sort((left, right) => {
+      const a = String(left?.key || '').toUpperCase(), b = String(right?.key || '').toUpperCase();
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    positions.forEach((position) => {
+      signature += `|${String(position?.key || '')}`;
+      if (mode !== 'blue') signature += `|G:${runtimeSignaturePath(position?.greenWorkspacePath)}`;
+      if (mode !== 'green') signature += `|B:${runtimeSignaturePath(position?.blueWorkspacePath)}`;
+    });
+    return signature;
+  }
+
+  function simulationRuntimeControlSignature(request) {
+    const mode = String(request?.mode || 'green').trim().toLowerCase();
+    const options = mode === 'green' ? request?.green || {} : request?.blue || {};
+    return `${options.useGpu ? 'True' : 'False'}|${String(options.gpuDevices || '')}|D:${mode === 'green' && options.detailedDiagnostics !== false ? 'True' : 'False'}|M:${mode === 'green' && options.disableOptimizedGpuMemory ? 'True' : 'False'}|P:${request?.parallelPositions ? 'True' : 'False'}|A:${request?.autoDistributeGpu ? 'True' : 'False'}`;
+  }
+
+  function simulationGreenWorkspaceSignature(request) {
+    const positions = Array.isArray(request?.positions) ? [...request.positions] : [];
+    positions.sort((left, right) => {
+      const a = String(left?.key || '').toUpperCase(), b = String(right?.key || '').toUpperCase();
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    return positions.map((position) => `|${String(position?.key || '')}|G:${runtimeSignaturePath(position?.greenWorkspacePath)}`).join('');
+  }
+
+  function isCompatiblePreloadedRuntime(request, runtime = state.simulationAgent) {
+    if (!runtime?.runtimePreloaded) return false;
+    // Browser checks configuration only; Agent validates the actual file hashes before reuse.
+    const configurationSignature = value => String(value || '').replace(/#[A-Fa-f0-9]{64}(?=\||$)/g, '');
+    const expectedSignature = simulationRuntimeSignature(request);
+    if (configurationSignature(runtime.runtimePreloadSignature) === expectedSignature) return true;
+    return String(request?.mode || '').toLowerCase() === 'green'
+      && runtime.runtimePreloadMode === 'integrated'
+      && runtime.runtimePreloadControlSignature === simulationRuntimeControlSignature(request)
+      && configurationSignature(runtime.runtimePreloadGreenWorkspaceSignature) === simulationGreenWorkspaceSignature(request);
+  }
+
+  function clearSimulationRuntimeReadiness() {
+    state.simulationRuntimeToken = '';
+    state.simulationRuntimeSignature = '';
+    state.simulationRuntimeAgentInstance = '';
+  }
+
+  function clearSimulationLoadedWorkspaces({ render=false } = {}) {
+    let changed = !!state.simulationRuntimeToken || !!state.simulationRuntimeSignature || !!state.simulationWorkspaceLoading ||
+      workspaceInspectStatus.size > 0 || workspaceInspectCache.size > 0;
+    clearSimulationRuntimeReadiness();
+    state.simulationWorkspaceLoading = false;
+    state.simulationWorkspaceLoadProgress = { completed:0, total:0 };
+    if (state.simulationAgent) {
+      state.simulationAgent.runtimePreloaded = false;
+      state.simulationAgent.runtimePreloadMode = '';
+      state.simulationAgent.runtimePreloadToken = '';
+      state.simulationAgent.runtimePreloadSignature = '';
+      state.simulationAgent.runtimePreloadControlSignature = '';
+      state.simulationAgent.runtimePreloadGreenWorkspaceSignature = '';
+      if (state.simulationAgent.status === 'connected') state.simulationAgent.vpdl = '미로드';
+    }
+    workspaceInspectCache.clear();
+    workspaceInspectInflight.clear();
+    workspaceInspectStatus.clear();
+    workspaceInspectGeneration.clear();
+    const form = ensureSimulationForm();
+    Object.values(form.positions || {}).forEach((position) => {
+      if (position.greenWorkspaceInfo || position.blueWorkspaceInfo) changed = true;
+      position.greenWorkspaceInfo = null;
+      position.blueWorkspaceInfo = null;
+    });
+    if (changed) persistSimulationForm();
+    if (render && changed && state.page === 'simulation') renderSimulationPreserveScroll();
+    return changed;
+  }
+
+  function prepareLiveSimulationData(request) {
+    if (!request || request.mode === 'blue') return;
+    state.remoteAnalysis=null;
+    state.dashboardDate = '';
+    state.resultInputs = {};
+    request.positions.forEach(p => {
+      const position = normalizePosition(p.displayName);
+      if (!position) return;
+      state.resultInputs[position] = { position, fileName:'LIVE Simulation', fileSize:0, rows:[], warnings:[], updatedAt:Date.now() };
+    });
+    state.simulationLiveActive = true;
+    state.simulationLiveRows = 0;
+    state.simulationLiveRunId = '';
+    state.simulationSyncedRunId = '';
+    state.simulationResultSyncPromise = null;
+    state.simulationResultSyncRetryAt = 0;
+    state.simulationResultSyncFailureNotifiedRunId = '';
+    state.simulationDbLiveEnabled = false;
+    state.simulationDbLiveAfterImageId = 0;
+    state.simulationDbLiveSyncPromise = null;
+    state.simulationLiveAccumulator = null;
+    rebuildModel(false);
+  }
+
+  function simulationAnalysisRow(record, sourceRowNumber) {
+    const position = normalizePosition(record?.Position ?? record?.position);
+    if (!position) return null;
+    const cellId = String(record?.CellId ?? record?.cellId ?? '').trim().toUpperCase();
+    if (!cellId) return null;
+    const tools = {};
+    const sourceTools = record?.Tools ?? record?.tools ?? {};
+    Object.entries(sourceTools).forEach(([name, value]) => {
+      const toolName = String(value?.Tool ?? value?.tool ?? name).trim();
+      if (!toolName) return;
+      tools[toolName] = { tool:toolName, result:normalizeResult(value?.Result ?? value?.result), score:parseNumber(value?.Score ?? value?.score), overlayPath:String(value?.OverlayPath ?? value?.overlayPath ?? '') };
+    });
+    return {
+        sourceFileName:String(record.FileName ?? record.fileName ?? 'LIVE'),
+        sourceRowNumber,
+        captureTimestamp:String(record.CaptureTimestamp ?? record.captureTimestamp ?? ''),
+        workspaceType:String(record.WorkspaceType ?? record.workspaceType ?? ''),
+        workspaceName:String(record.WorkspaceName ?? record.workspaceName ?? ''),
+        workspaceKey:String(record.WorkspaceKey ?? record.workspaceKey ?? ''),
+        fullPath:String(record.FullPath ?? record.fullPath ?? ''),
+        processedPath:String(record.ProcessingPath ?? record.processingPath ?? record.ProcessedPath ?? record.processedPath ?? ''),
+        cellId, position,
+        totalResult:normalizeResult(record.TotalResult ?? record.totalResult),
+        tools
+    };
+  }
+
+  function replaceSimulationAnalysisRecords(records, runId, expectedTotal = null, resultCsv = '') {
+    const nextInputs = {};
+    let accepted = 0;
+    (Array.isArray(records) ? records : []).forEach((record) => {
+      const row = simulationAnalysisRow(record, accepted + 1);
+      if (!row) return;
+      if (!nextInputs[row.position]) nextInputs[row.position] = { position:row.position, simulationRunId:String(runId || ''), resultCsv:String(resultCsv || ''), fileName:'LIVE Simulation', fileSize:0, rows:[], warnings:[], updatedAt:Date.now() };
+      nextInputs[row.position].rows.push(row);
+      accepted += 1;
+    });
+    if (expectedTotal !== null && expectedTotal !== undefined && Number.isFinite(Number(expectedTotal)) && accepted !== Number(expectedTotal))
+      throw new Error(`완료 결과 변환 수가 맞지 않습니다. 저장 ${numberText(expectedTotal)}건 / 반영 ${numberText(accepted)}건`);
+    state.dashboardDate = '';
+    state.resultInputs = nextInputs;
+    state.simulationLiveRows = accepted;
+    state.simulationSyncedRunId = String(runId || '');
+    state.simulationLiveAccumulator = null;
+    rebuildModel(false);
+    if (state.page === 'main' || state.page === 'analysis') queueLiveUiRender(true);
+    updateSimulationStatusDom();
+    return accepted;
+  }
+
+  function appendSimulationAnalysisRecords(records) {
+    if(state.simulationAgent.analysisApiVersion>=1)return 0;
+    let accepted = 0;
+    const appendedRows = [];
+    (Array.isArray(records) ? records : []).forEach((record) => {
+      const row = simulationAnalysisRow(record, state.simulationLiveRows + 1);
+      if (!row) return;
+      if (!state.resultInputs[row.position]) state.resultInputs[row.position] = { position:row.position, fileName:'LIVE Simulation', fileSize:0, rows:[], warnings:[], updatedAt:Date.now() };
+      state.resultInputs[row.position].rows.push(row);
+      appendedRows.push(row);
+      state.simulationLiveRows += 1;
+      accepted += 1;
+    });
+    if (accepted) {
+      if (state.simulationLiveActive && state.simulationLiveAccumulator) {
+        appendRowsToLiveAnalysisAccumulator(state.simulationLiveAccumulator, appendedRows);
+        applyAnalysisModel(liveAnalysisModel(state.simulationLiveAccumulator));
+      } else rebuildModel(false);
+      if (state.page === 'main' || state.page === 'analysis') queueLiveUiRender();
+    }
+    return accepted;
+  }
+
+  async function syncAgentSimulation(simulationState, final) {
+    const runId=String(simulationState?.simulationRunId || state.simulationLiveRunId || '');
+    if(simulationState?.mode==='blue'){if(final)state.simulationSyncedRunId=runId;return;}
+    if(!runId || runId!==state.simulationLiveRunId || state.simulationSyncedRunId===runId)return;
+    if(state.simulationDbLiveSyncPromise){
+      await state.simulationDbLiveSyncPromise;
+      if(final)return syncAgentSimulation(simulationState,true);
+      return;
+    }
+    if(!final && Date.now()<(state.agentLiveNextAt||0))return;
+    const task=(async()=>{
+      const current=state.remoteAnalysis;
+      if(current?.refreshing)await current.refreshing;
+      if(current?.scoresLoading)return;
+      const started=await agentFetch('/api/simulation/analysis',{method:'POST',body:{runId},timeout:15000});
+      if(!started?.ok)throw new Error(started?.error || '실시간 분석 연결 실패');
+      const completed=await waitAnalysisOperation(started);
+      if(runId!==state.simulationLiveRunId)return;
+      if(!state.remoteAnalysis || state.remoteAnalysis.analysisId!==completed.analysisId){
+        state.remoteAnalysis={analysisId:completed.analysisId,runId,inputs:{},filePaths:[],live:true};
+        await syncAgentActualNg(completed.analysisId);
+        const thresholds=Object.entries(state.thresholds).map(([key,value])=>{const split=key.indexOf('|');return {position:key.slice(0,split),tool:key.slice(split+1),value};});
+        await agentAnalysisOperation('thresholds',{analysisId:completed.analysisId,thresholds});
+      }
+      await refreshAgentDashboard({actual:false,thresholds:false});
+      if(state.remoteAnalysis?.error)throw new Error(state.remoteAnalysis.error);
+      if(runId!==state.simulationLiveRunId)return;
+      state.simulationLiveRows=Number(state.model.rawRowCount||0);
+      for(const p of state.model.positionSummaries){
+        state.resultInputs[p.position]={position:p.position,remote:true,rows:[],rowCount:p.rawRows ?? p.total,
+          warnings:[],simulationRunId:runId,resultCsv:simulationState?.resultCsv||'',fileName:simulationState?.resultCsv?.split(/[\\/]/).pop()||'LIVE Simulation',updatedAt:Date.now()};
+      }
+      if(final){
+        const expected=Number(simulationState?.processed);
+        if(Number.isFinite(expected)&&expected!==state.simulationLiveRows)throw new Error(`처리 ${numberText(expected)}건 / 분석 ${numberText(state.simulationLiveRows)}건: 재동기화가 필요합니다.`);
+        state.simulationSyncedRunId=runId;
+        state.simulationLiveActive=false;
+        appendSimulationLog({level:'INFO',message:`에이전트 완료 결과 검증 · ${numberText(state.simulationLiveRows)}건`});
+      }
+      if(final||!state.remoteAnalysis.snapshotSaved){await saveAnalysisSnapshot();state.remoteAnalysis.snapshotSaved=true;}else scheduleAnalysisSnapshot();updateSimulationStatusDom();
+    })().catch(error=>{
+      if(final)showToast(`완료 결과 확인 실패: ${error.message}`,true);
+      else console.warn('VisionQC agent live analysis',error);
+    }).finally(()=>{state.agentLiveNextAt=Date.now()+3000;if(state.simulationDbLiveSyncPromise===task)state.simulationDbLiveSyncPromise=null;});
+    state.simulationDbLiveSyncPromise=task;return task;
+  }
+
+  async function syncSimulationLiveResults(simulationState) {
+    if(state.simulationAgent.analysisApiVersion>=1)return syncAgentSimulation(simulationState,false);
+    const runId = String(simulationState?.simulationRunId || state.simulationLiveRunId || '');
+    if (!state.simulationDbLiveEnabled || !runId || state.simulationLiveRunId !== runId) return;
+    if (state.simulationDbLiveSyncPromise) return state.simulationDbLiveSyncPromise;
+    const task = (async () => {
+      const records = [];
+      let afterImageId = Number(state.simulationDbLiveAfterImageId || 0);
+      while (true) {
+        const page = await agentFetch('/api/simulation/results', { method:'POST', body:{ runId, afterImageId, pageSize:1000 }, timeout:15000 });
+        if (!page?.ok) throw new Error(page?.error || '실시간 결과를 읽지 못했습니다.');
+        const batch = Array.isArray(page.records) ? page.records : [];
+        records.push(...batch);
+        const nextImageId = Number(page.nextImageId || afterImageId);
+        if (page.hasMore && (!batch.length || nextImageId <= afterImageId)) throw new Error('실시간 결과 페이지 순서가 올바르지 않습니다.');
+        afterImageId = nextImageId;
+        if (!page.hasMore) break;
+      }
+      if (!state.simulationDbLiveEnabled || state.simulationLiveRunId !== runId) return;
+      appendSimulationAnalysisRecords(records);
+      state.simulationDbLiveAfterImageId = afterImageId;
+      updateSimulationStatusDom();
+    })().catch((error) => {
+      if (state.simulationDbLiveEnabled && state.simulationLiveRunId === runId)
+        console.warn('VisionQC live DB sync error', error);
+    }).finally(() => {
+      if (state.simulationDbLiveSyncPromise === task) state.simulationDbLiveSyncPromise = null;
+    });
+    state.simulationDbLiveSyncPromise = task;
+    return task;
+  }
+
+  async function reconcileSimulationResults(simulationState) {
+    if(state.simulationAgent.analysisApiVersion>=1)return syncAgentSimulation(simulationState,true);
+    const runId = String(simulationState?.simulationRunId || state.simulationLiveRunId || '');
+    if (!runId || state.simulationLiveRunId !== runId || state.simulationSyncedRunId === runId) return;
+    state.simulationDbLiveEnabled = false;
+    if (Date.now() < Number(state.simulationResultSyncRetryAt || 0)) return;
+    if (state.simulationResultSyncPromise) return state.simulationResultSyncPromise;
+    const task = (async () => {
+      const records = [];
+      let afterImageId = 0;
+      let expectedTotal = 0;
+      let pageCount = 0;
+      while (true) {
+        pageCount += 1;
+        if (pageCount > 100000) throw new Error('완료 결과 페이지 수가 비정상적으로 많습니다.');
+        const page = await agentFetch('/api/simulation/results', { method:'POST', body:{ runId, afterImageId, pageSize:1000 }, timeout:15000 });
+        if (!page?.ok) throw new Error(page?.error || '완료 결과를 읽지 못했습니다.');
+        const batch = Array.isArray(page.records) ? page.records : [];
+        records.push(...batch);
+        expectedTotal = Number(page.totalCount || expectedTotal || 0);
+        const nextImageId = Number(page.nextImageId || 0);
+        if (page.hasMore && (!batch.length || nextImageId <= afterImageId)) throw new Error('완료 결과 페이지 순서가 올바르지 않습니다.');
+        afterImageId = nextImageId;
+        if (!page.hasMore) break;
+      }
+      if (expectedTotal !== records.length) throw new Error(`완료 결과 수가 맞지 않습니다. 저장 ${numberText(expectedTotal)}건 / 조회 ${numberText(records.length)}건`);
+      const processedTotal = Number(simulationState?.processed);
+      if (Number.isFinite(processedTotal) && processedTotal >= 0 && processedTotal !== expectedTotal)
+        throw new Error(`완료 처리 수와 DB 저장 수가 맞지 않습니다. 처리 ${numberText(processedTotal)}건 / 저장 ${numberText(expectedTotal)}건`);
+      if (state.simulationLiveRunId !== runId) return;
+      const accepted = replaceSimulationAnalysisRecords(records, runId, expectedTotal, simulationState?.resultCsv || '');
+      state.simulationResultSyncRetryAt = 0;
+      state.simulationResultSyncFailureNotifiedRunId = '';
+      appendSimulationLog({ level:'INFO', message:`대시보드 완료 결과 재동기화 · ${numberText(accepted)}건` });
+    })().catch((error) => {
+      if (state.simulationLiveRunId !== runId) return;
+      state.simulationResultSyncRetryAt = Date.now() + 5000;
+      if (state.simulationResultSyncFailureNotifiedRunId !== runId) {
+        state.simulationResultSyncFailureNotifiedRunId = runId;
+        appendSimulationLog({ level:'WARN', message:`대시보드 완료 결과 재동기화 실패: ${error.message}` });
+        addNotification(`대시보드 결과 재동기화 실패: ${error.message}`, 'WARN');
+      }
+    }).finally(() => {
+      if (state.simulationResultSyncPromise === task) state.simulationResultSyncPromise = null;
+    });
+    state.simulationResultSyncPromise = task;
+    return task;
+  }
+
+  function applySimulationAnalysisBatch(data) {
+    const records = Array.isArray(data?.records) ? data.records : [];
+    if (data?.state && typeof data.state === 'object') state.simulationProgress = { ...state.simulationProgress, ...data.state };
+    else if (Number.isFinite(Number(data?.processed))) state.simulationProgress.processed = Number(data.processed);
+    if (!state.simulationDbLiveEnabled) appendSimulationAnalysisRecords(records);
+    updateSimulationStatusDom();
+  }
+
+  async function startSimulation() {
+    if (state.simulationStartPending || state.simulationProgress?.running) {
+      showToast('Simulation 시작 요청이 이미 처리 중이거나 실행 중입니다.');
+      return;
+    }
+    if (state.simulationAgent.status !== 'connected') { launchSimulationAgent(); return; }
+    if (state.simulationProgress?.historyDecision === 'pending') {
+      offerSimulationHistorySave(state.simulationProgress);
+      showToast('이전 Simulation 결과의 DB 저장 여부를 먼저 선택하세요.', true); return;
+    }
+    if (state.simulationAgent.version !== EXPECTED_AGENT_VERSION) {
+      showToast(`완료 후 DB 저장 선택에는 Agent ${EXPECTED_AGENT_VERSION}가 필요합니다. Agent를 업데이트하세요.`, true); return;
+    }
+    if (state.simulationAgent.vpdlAvailable === false) { showToast('VPDL이 설치되어 있지 않아 Simulation을 실행할 수 없습니다.', true); return; }
+    if (state.simulationWorkspaceLoading) { showToast('Runtime File Load가 끝날 때까지 기다려 주세요.', true); return; }
+    state.simulationStartPending = true;
+    applySimulationLockDom();
+    try {
+      flushSimulationControls();
+      persistSimulationForm();
+      const targets = requiredSimulationWorkspaceTargets();
+      const notReady = targets.filter((target) => !target.path || !target.info?.ok || !workspacePathMatches(target.info.path, target.path));
+      if (notReady.length) throw new Error(`Runtime File Load를 먼저 완료하세요: ${notReady.map((target) => `${target.displayName} ${target.kind.toUpperCase()}`).join(', ')}`);
+      const request = buildSimulationRequest();
+      if (!request.positions.length) throw new Error('현재 시뮬레이션 모드에서 사용할 Position을 1개 이상 체크하세요.');
+      if (request.mode === 'green' && (request.green.originalProcess || request.green.disableTensorRt || request.green.freshRuntime || request.green.detailedDiagnostics || request.green.disableOptimizedGpuMemory) && state.simulationAgent.version !== EXPECTED_AGENT_VERSION) {
+        throw new Error(`Green 호환 옵션은 Agent ${EXPECTED_AGENT_VERSION}에서 확인되었습니다. 먼저 해당 Agent로 업데이트하세요.`);
+      }
+      const runtimeReady = !!state.simulationRuntimeToken &&
+        isCompatiblePreloadedRuntime(request) &&
+        state.simulationRuntimeAgentInstance === String(state.simulationAgent.instanceId || '') &&
+        state.simulationAgent.runtimePreloaded !== false &&
+        (!state.simulationAgent.runtimePreloadToken || state.simulationAgent.runtimePreloadToken === state.simulationRuntimeToken);
+      if (!runtimeReady) {
+        clearSimulationRuntimeReadiness();
+        throw new Error('현재 설정과 일치하는 사전 로드 Runtime이 없습니다. Workspace Runtime Structure의 Runtime File Load를 다시 실행하세요.');
+      }
+      const runtime = await checkSimulationRuntime({ silent:true, reason:'simulation-start' });
+      if (!runtime?.ok) throw new Error(runtime?.error || 'Simulation 시작 전 Runtime/License 확인 실패');
+      if (runtime.preloaded === false || (runtime.token && runtime.token !== state.simulationRuntimeToken)) {
+        clearSimulationRuntimeReadiness();
+        throw new Error('Agent의 Runtime 세션이 변경되었습니다. Runtime File Load를 다시 실행하세요.');
+      }
+      prepareLiveSimulationData(request);
+      appendSimulationLog({level:'START',message:`Simulation 시작 요청 · Mode=${request.mode} · Position=${request.positions.map(p=>p.displayName).join(', ')} · Batch=${request.mode==='blue'?request.blue.printEvery:request.green.printEvery}`});
+      state.simulationProgress = { ...state.simulationProgress, running:true, message:'Simulation 시작 요청 중...', error:'' };
+      updateSimulationStatusDom();
+      const data = await agentFetch('/api/simulation/start', { method:'POST', body:request, timeout:10000 });
+      if (!data.ok) throw new Error(data.error || 'Simulation 시작 실패');
+      state.simulationProgress = { ...state.simulationProgress, ...(data.state || {}), running:true };
+      state.simulationLiveRunId = String(data.state?.simulationRunId || '');
+      if (state.simulationLiveRunId) {
+        Object.values(state.resultInputs).forEach(input => { input.rows = []; });
+        state.simulationLiveRows = 0;
+        state.simulationDbLiveAfterImageId = 0;
+        state.simulationDbLiveEnabled = true;
+        rebuildModel(false);
+        syncSimulationLiveResults(data.state);
+      }
+      updateSimulationStatusDom();
+    } catch (error) {
+      state.simulationLiveActive = false;
+      state.simulationProgress = { ...state.simulationProgress, running:false, message:'Simulation 시작 실패', error:error.message || String(error) };
+      updateSimulationStatusDom();
+      showToast(error.message, true);
+    } finally {
+      state.simulationStartPending = false;
+      updateSimulationStatusDom();
+    }
+  }
+
+  async function stopSimulation() {
+    try { await agentFetch('/api/simulation/stop', { method:'POST', body:{}, timeout:5000 }); }
+    catch (error) { showToast(`중지 실패: ${error.message}`, true); }
+  }
+
+  function updateGlobalSimulationProgress() {
+    const element = $('#vq43-global-sim-progress');
+    if (!element) return;
+    const s = state.simulationProgress || {};
+    const total = Number(s.total || 0), processed = Number(s.processed || 0);
+    const rate = total > 0 ? Math.min(100, Math.max(0, processed * 100 / total)) : 0;
+    const active = Boolean(s.running);
+    element.hidden = !active;
+    element.classList.toggle('show', active);
+    if (!active) return;
+    const current = $('#vq43-global-sim-current'); if (current) current.textContent = s.current || s.message || '검사 중';
+    const count = $('#vq43-global-sim-count'); if (count) count.textContent = `${numberText(processed)} / ${numberText(total)}`;
+    const percent = $('#vq43-global-sim-percent'); if (percent) percent.textContent = `${rate.toFixed(2)}%`;
+    const bar = $('#vq43-global-sim-bar'); if (bar) bar.style.width = `${rate}%`;
+  }
+
+  function updateSimulationStatusDom() {
+    updateGlobalSimulationProgress();
+    if (state.page !== 'simulation') return;
+    const s = state.simulationProgress || {};
+    const total = Number(s.total || 0), processed = Number(s.processed || 0);
+    const rate = total > 0 ? Math.min(100, Math.max(0, processed * 100 / total)) : 0;
+    const count = $('#vq43-sim-progress-count'); if (count) count.textContent = `${numberText(processed)} / ${numberText(total)}`;
+    const pct = $('#vq43-sim-progress-pct'); if (pct) pct.textContent = `${rate.toFixed(2)}%`;
+    const bar = $('#vq43-sim-progress-bar'); if (bar) bar.style.width = `${rate}%`;
+    const ok = $('#vq43-sim-ok'); if (ok) ok.textContent = numberText(s.ok || 0);
+    const ng = $('#vq43-sim-ng'); if (ng) ng.textContent = numberText(s.ng || 0);
+    const cur = $('#vq43-sim-current'); if (cur) cur.textContent = s.current || '-';
+    const live = $('#vq43-sim-live-count'); if (live) live.textContent = numberText(state.simulationLiveRows || 0);
+    const log = $('#vq43-sim-log'); if (log) log.innerHTML = `<span>${s.error ? '[ERROR]' : s.running ? '[RUN]' : '[READY]'}</span> ${escapeHtml(s.message || 'Ready')}`;
+    const elapsed=$('#vq43-sim-elapsed'); if(elapsed) elapsed.textContent=formatDuration(s.elapsedSeconds);
+    const eta=$('#vq43-sim-eta'); if(eta) eta.textContent=formatDuration(s.etaSeconds);
+    const speed=$('#vq43-sim-speed'); if(speed) speed.textContent=`${Number(s.imagesPerSecond||0).toFixed(2)} img/s`;
+    const batch=$('#vq43-sim-batch'); if(batch) batch.textContent=numberText(s.batchSize || (state.simulationMode==='blue'?ensureSimulationForm().blue.printEvery:ensureSimulationForm().green.printEvery));
+    const start = $('#vq43-sim-start'); if (start) start.disabled = !!s.running || state.simulationAgent.status !== 'connected';
+    const stop = $('#vq43-sim-stop'); if (stop) stop.disabled = !s.running;
+    applySimulationLockDom();
+  }
+
+  function simulationModeLabel(mode) {
+    if (mode === 'green') return 'Green Simulation';
+    if (mode === 'blue') return 'Blue Crop';
+    return 'Integrated Simulation';
+  }
+
+  function workspaceInfoFor(positionKey, kind) {
+    const p = ensureSimulationForm().positions?.[positionKey];
+    return p ? (kind === 'green' ? p.greenWorkspaceInfo : p.blueWorkspaceInfo) : null;
+  }
+
+  function normalizeStoredWorkspaceInfo(info) {
+    if (!info || typeof info !== 'object') return null;
+    const error = String(info.error || '');
+    if (!info.ok && /(signal is aborted without reason|aborterror|request_timeout|요청 제한 시간 초과)/i.test(error)) return null;
+    return info;
+  }
+
+  function workspaceStatusKey(positionKey, kind) {
+    return `${positionKey}:${kind}`;
+  }
+
+  function workspacePathFor(positionKey, kind) {
+    const p = ensureSimulationForm().positions?.[positionKey];
+    return p ? String(kind === 'green' ? p.greenWorkspacePath || '' : p.blueWorkspacePath || '') : '';
+  }
+
+  function workspacePathMatches(left, right) {
+    return String(left || '').replace(/\//g, '\\').toLowerCase() === String(right || '').replace(/\//g, '\\').toLowerCase();
+  }
+
+  function workspaceInspectStatusFor(positionKey, kind, path = workspacePathFor(positionKey, kind)) {
+    const status = workspaceInspectStatus.get(workspaceStatusKey(positionKey, kind)) || null;
+    return status && workspacePathMatches(status.path, path) ? status : null;
+  }
+
+  function setWorkspaceInspectStatus(positionKey, kind, path, phase, message = '', refresh = true) {
+    workspaceInspectStatus.set(workspaceStatusKey(positionKey, kind), {
+      phase, path:String(path || ''), message:String(message || ''), updatedAt:Date.now()
+    });
+    if (refresh && state.page === 'simulation') refreshWorkspaceInspectionUi(positionKey, kind);
+  }
+
+  function clearWorkspaceInspectStatus(positionKey, kind, refresh = false) {
+    workspaceInspectStatus.delete(workspaceStatusKey(positionKey, kind));
+    if (refresh && state.page === 'simulation') refreshWorkspaceInspectionUi(positionKey, kind);
+  }
+
+  function workspaceLoadingPresentation(status) {
+    if (!status) return null;
+    if (status.phase === 'picking') return { cls:'loading', title:'파일 선택 중', badge:'FILE PICKER', detail:status.message || 'Workspace 선택 창을 확인하세요.' };
+    if (status.phase === 'queued') return { cls:'loading', title:'읽기 대기 중', badge:'QUEUED', detail:status.message || '앞선 Workspace 작업이 끝나면 자동으로 읽습니다.' };
+    if (status.phase === 'reading') return { cls:'loading', title:'구조 읽는 중', badge:'READING', detail:status.message || 'Agent가 VPDL Runtime으로 Workspace 구조를 읽고 있습니다.' };
+    return null;
+  }
+
+  function requiredSimulationWorkspaceTargets(mode = state.simulationMode || 'integrated', form = ensureSimulationForm()) {
+    const kinds = mode === 'green' ? ['green'] : mode === 'blue' ? ['blue'] : ['green','blue'];
+    return simulationActivePositions(mode, form).flatMap((positionKey) => kinds.map((kind) => {
+      const position = form.positions?.[positionKey] || {};
+      return {
+        positionKey,
+        displayName:position.displayName || positionDefByKey(positionKey)?.name || positionKey,
+        kind,
+        path:String(kind === 'green' ? position.greenWorkspacePath || '' : position.blueWorkspacePath || ''),
+        info:kind === 'green' ? position.greenWorkspaceInfo : position.blueWorkspaceInfo
+      };
+    }));
+  }
+
+  function updateRuntimeLoadButtonDom() {
+    const button = $('#vq43-runtime-file-load');
+    if (!button) return;
+    const progress = state.simulationWorkspaceLoadProgress || {completed:0,total:0};
+    button.textContent = state.simulationWorkspaceLoading
+      ? `Runtime 로드 중 ${progress.completed}/${progress.total}`
+      : 'Runtime File Load';
+    button.disabled = state.simulationWorkspaceLoading || !!state.simulationProgress?.running || state.simulationAgent.status !== 'connected' || state.simulationAgent.vpdlAvailable === false;
+  }
+
+  async function loadSelectedRuntimeFiles() {
+    if (state.simulationAgent.status !== 'connected') { showToast('먼저 Local Agent를 실행하세요.', true); return; }
+    if (state.simulationAgent.vpdlAvailable === false) { showToast('VPDL이 설치되어 있지 않아 Runtime File Load를 사용할 수 없습니다.', true); return; }
+    if (state.simulationWorkspaceLoading || state.simulationProgress?.running) return;
+    flushSimulationControls();
+    const form = ensureSimulationForm();
+    const targets = requiredSimulationWorkspaceTargets(state.simulationMode, form);
+    if (!targets.length) { showToast('사용할 Position을 1개 이상 체크하세요.', true); return; }
+    const missing = targets.filter((target) => !target.path);
+    if (missing.length) {
+      showToast(`Workspace 경로를 먼저 선택하세요: ${missing.map((target) => `${target.displayName} ${target.kind.toUpperCase()}`).join(', ')}`, true);
+      return;
+    }
+
+    state.simulationWorkspaceLoading = true;
+    state.simulationWorkspaceLoadProgress = { completed:0, total:targets.length };
+    targets.forEach((target) => {
+      const current = ensureSimulationForm().positions?.[target.positionKey];
+      if (!current) return;
+      if (target.kind === 'green') current.greenWorkspaceInfo = null;
+      else current.blueWorkspaceInfo = null;
+      clearWorkspaceInspectStatus(target.positionKey, target.kind, false);
+      setWorkspaceInspectStatus(target.positionKey, target.kind, target.path, 'reading', 'VPDL Runtime 객체를 메모리에 선로딩 중', false);
+    });
+    persistSimulationForm();
+    renderSimulationPreserveScroll();
+    appendSimulationLog({level:'INFO', message:`Runtime File Load 시작 · ${targets.length}개 Workspace 실제 Runtime 선로딩`});
+
+    try {
+      const request = buildSimulationRequest();
+      const runtimeSignature = simulationRuntimeSignature(request);
+      const data = await agentFetch('/api/runtime/preload', {
+        method:'POST', body:request, timeout:RUNTIME_PRELOAD_TIMEOUT_MS,
+        timeoutMessage:'Runtime File Load 응답 제한 시간 초과 (15분)'
+      });
+      if (!data?.ok) throw new Error(data?.error || 'Runtime File Load 실패');
+      const items = Array.isArray(data.items) ? data.items : [];
+      items.forEach((item) => {
+        const current = ensureSimulationForm().positions?.[item.positionKey];
+        const info = item.info;
+        if (!current || !info?.ok) return;
+        if (item.kind === 'green') {
+          current.greenWorkspaceInfo = info;
+          current.greenStreamName = preferredWorkspaceStream(info, 'Green', current.greenStreamName);
+        } else {
+          current.blueWorkspaceInfo = info;
+          current.blueStreamName = preferredWorkspaceStream(info, 'Blue', current.blueStreamName);
+          const blueTools = workspaceTools(info, current.blueStreamName, 'Blue');
+          if (!blueTools.some(tool => tool.name === current.blueToolName)) current.blueToolName = blueTools.find(tool => tool.name === 'Locate')?.name || blueTools[0]?.name || current.blueToolName || 'Locate';
+        }
+        setWorkspaceInspectStatus(item.positionKey, item.kind, info.path, 'success', '', false);
+      });
+      const addedTools = syncDetectedGreenTools(ensureSimulationForm());
+      syncSimulationFallbackRows(false, ensureSimulationForm());
+      state.simulationWorkspaceLoadProgress = { completed:items.length, total:targets.length };
+      state.simulationRuntimeToken = String(data.token || '');
+      state.simulationRuntimeSignature = String(data.signature || runtimeSignature);
+      state.simulationRuntimeAgentInstance = String(state.simulationAgent.instanceId || '');
+      state.simulationAgent.runtimePreloaded = true;
+      state.simulationAgent.runtimePreloadMode = String(data.mode || state.simulationMode || '');
+      state.simulationAgent.runtimePreloadToken = state.simulationRuntimeToken;
+      state.simulationAgent.runtimePreloadSignature = state.simulationRuntimeSignature;
+      state.simulationAgent.runtimePreloadControlSignature = String(data.controlSignature || simulationRuntimeControlSignature(request));
+      state.simulationAgent.runtimePreloadGreenWorkspaceSignature = String(data.greenWorkspaceSignature || simulationGreenWorkspaceSignature(request));
+      state.simulationAgent.positionGpuAssignments = data.positionGpuAssignments || {};
+      state.simulationAgent.installedVpdl = data.installedVpdlVersion || data.vpdlVersion || state.simulationAgent.installedVpdl || '-';
+      state.simulationAgent.vpdl = data.vpdlVersion || state.simulationAgent.installedVpdl;
+      persistSimulationForm();
+      if (state.page === 'simulation') renderSimulationPreserveScroll();
+      const elapsed = Number(data.elapsedMs || 0) / 1000;
+      appendSimulationLog({level:'INFO', message:`Runtime File Load 완료 · ${items.length}개 Workspace가 실제 Simulation Runtime으로 준비됨 · ${elapsed.toFixed(1)}초`});
+      const assignments = Object.entries(data.positionGpuAssignments || {}).map(([position,gpu]) => `${position}=GPU ${gpu}`).join(' · ');
+      if (assignments) appendSimulationLog({level:'INFO', message:`Position Worker GPU 배분 · ${assignments.replaceAll('GPU CPU','CPU')}`});
+      if (addedTools.length) appendSimulationLog({level:'INFO', message:`Runtime Tool 자동 반영 · ${addedTools.join(', ')}`});
+      showToast(request.mode === 'green' && request.green.originalProcess
+        ? '구성 확인 완료. 검사 시작 시 독립 Green 프로세스에서 원본 방식으로 다시 로드합니다.'
+        : request.mode === 'green' && request.green.freshRuntime
+        ? 'Runtime 확인 완료. 새 Runtime 진단 옵션에 따라 검사 시작 시 다시 로드합니다.'
+        : 'Runtime 사전 로드가 완료되었습니다. Simulation Start는 Workspace를 다시 열지 않습니다.');
+    } catch (error) {
+      clearSimulationRuntimeReadiness();
+      state.simulationAgent.runtimePreloaded = false;
+      state.simulationAgent.vpdl = '미로드';
+      targets.forEach((target) => {
+        const current = ensureSimulationForm().positions?.[target.positionKey];
+        if (!current) return;
+        const info = { ok:false, path:target.path, workspaceName:target.path.split(/[\\/]/).pop() || target.path, error:error.message || String(error), streams:[] };
+        if (target.kind === 'green') current.greenWorkspaceInfo = info; else current.blueWorkspaceInfo = info;
+        setWorkspaceInspectStatus(target.positionKey, target.kind, target.path, 'error', info.error, false);
+      });
+      persistSimulationForm();
+      appendSimulationLog({level:'ERROR', message:`Runtime File Load 실패 · ${error.message || error}`});
+      if (state.page === 'simulation') renderSimulationPreserveScroll();
+      showToast(`Runtime File Load 실패: ${error.message || error}`, true);
+    } finally {
+      state.simulationWorkspaceLoading = false;
+      if (state.page === 'simulation') renderSimulationPreserveScroll();
+      updateRuntimeLoadButtonDom();
+      applySimulationLockDom();
+    }
+  }
+
+  function workspaceStreams(info) {
+    return Array.isArray(info?.streams) ? info.streams : [];
+  }
+
+  function workspaceTools(info, streamName = '', typePrefix = '') {
+    const streams = workspaceStreams(info);
+    const selected = streamName ? streams.filter(s => String(s.name) === String(streamName)) : streams;
+    const tools = selected.flatMap(s => Array.isArray(s.tools) ? s.tools : []);
+    return tools.filter(t => !typePrefix || String(t.type || '').toLowerCase().startsWith(typePrefix.toLowerCase()) || (typePrefix === 'Green' && String(t.type || '').toLowerCase().startsWith('red')));
+  }
+
+  function workspaceSelectHtml(positionKey, kind, field, value, typePrefix = '') {
+    const info = workspaceInfoFor(positionKey, kind);
+    const p = ensureSimulationForm().positions[positionKey];
+    const isStream = field.toLowerCase().includes('stream');
+    let options = [];
+    if (isStream) options = workspaceStreams(info).map(x => String(x.name || '')).filter(Boolean);
+    else {
+      const streamField = kind === 'green' ? 'greenStreamName' : 'blueStreamName';
+      options = workspaceTools(info, p?.[streamField] || '', typePrefix).map(x => String(x.name || '')).filter(Boolean);
+    }
+    if (value && !options.includes(value)) options.unshift(value);
+    if (!options.length) options = [value || (isStream ? '기본값' : typePrefix === 'Blue' ? 'Locate' : '')].filter(Boolean);
+    const label = isStream ? 'Stream' : (typePrefix === 'Blue' ? 'Blue Tool' : 'Tool');
+    return `<label class="vq43-sim-compact-field" data-vq-workspace-select="${escapeHtml(`${positionKey}:${kind}:${field}`)}"><span>${label}</span><select data-sim-scope="position" data-sim-field="${field}" data-sim-key="${positionKey}">${options.map(x=>`<option value="${escapeHtml(x)}" ${x===value?'selected':''}>${escapeHtml(x)}</option>`).join('')}</select></label>`;
+  }
+
+  function workspaceInfoSummary(positionKey, kind) {
+    const info = workspaceInfoFor(positionKey, kind);
+    const marker = ` data-vq-workspace-summary="${escapeHtml(`${positionKey}:${kind}`)}"`;
+    const loading = workspaceLoadingPresentation(workspaceInspectStatusFor(positionKey, kind));
+    if (loading) return `<div class="vq43-workspace-inspect ${loading.cls}"${marker}><em>${kind.toUpperCase()}</em><span><b>${escapeHtml(loading.title)}</b><small>${escapeHtml(loading.detail)}</small></span></div>`;
+    if (!info) return `<div class="vq43-workspace-inspect pending"${marker}><em>${kind.toUpperCase()}</em><span><b>로드 대기</b><small>경로 선택 후 Runtime File Load를 누르세요.</small></span></div>`;
+    if (!info.ok) return `<div class="vq43-workspace-inspect error"${marker}><em>${kind.toUpperCase()}</em><span><b>구조 읽기 실패</b><small>${escapeHtml(info.error || '알 수 없는 오류')}</small></span></div>`;
+    const p = ensureSimulationForm().positions[positionKey];
+    const streamName = kind === 'green' ? p.greenStreamName : p.blueStreamName;
+    const streams=workspaceStreams(info);
+    const stream = streams.find(x => x.name === streamName) || streams[0];
+    if (!stream) return `<div class="vq43-workspace-inspect error"${marker}><em>${kind.toUpperCase()}</em><span><b>Stream 없음</b><small>${escapeHtml(info.workspaceName || '')}</small></span></div>`;
+    const chips = (stream.tools || []).map(t => {
+      const details = [];
+      if (Array.isArray(t.tags) && t.tags.length) details.push(`Tags: ${t.tags.join(', ')}`);
+      if (Array.isArray(t.classes) && t.classes.length) details.push(`Classes: ${t.classes.join(', ')}`);
+      if (Array.isArray(t.features) && t.features.length) details.push(`Features: ${t.features.join(', ')}`);
+      return `<span><b>${escapeHtml(t.type || 'Tool')}</b> ${escapeHtml(t.name || '')}${details.length ? `<small>${escapeHtml(details.join(' · '))}</small>` : ''}</span>`;
+    }).join('');
+    return `<div class="vq43-workspace-inspect ok"${marker}><em>${escapeHtml(stream.name || '')}</em>${chips || '<span><b>Tool 없음</b></span>'}</div>`;
+  }
+
+  function preferredWorkspaceStream(info, typePrefix, current) {
+    const streams = workspaceStreams(info);
+    if (!streams.length) return current || '기본값';
+    if (current && streams.some(x => x.name === current)) return current;
+    const typed = streams.find(s => workspaceTools({streams:[s]}, '', typePrefix).length);
+    return typed?.name || streams.find(s => s.name === '기본값')?.name || streams[0].name;
+  }
+
+  function elementByDataValue(attribute, value, root = document) {
+    return $$(`[${attribute}]`, root).find((element) => element.getAttribute(attribute) === value) || null;
+  }
+
+  function refreshWorkspaceInspectionUi(positionKey, kind) {
+    if (state.page !== 'simulation') return;
+    const view = captureSimulationViewport();
+    const oldPanel = $('.vq43-workspace-panel');
+    if (oldPanel) {
+      const holder = document.createElement('div'); holder.innerHTML = simulationWorkspaceInspectorPanel();
+      oldPanel.replaceWith(holder.firstElementChild);
+    }
+    const summaryKey = `${positionKey}:${kind}`;
+    const oldSummary = elementByDataValue('data-vq-workspace-summary', summaryKey, $('#vq43-page'));
+    if (oldSummary) {
+      const holder = document.createElement('div');
+      holder.innerHTML = workspaceInfoSummary(positionKey, kind);
+      oldSummary.replaceWith(holder.firstElementChild);
+    }
+    const form = ensureSimulationForm();
+    const p = form.positions?.[positionKey];
+    const selectFields = kind === 'green'
+      ? [['greenStreamName', p?.greenStreamName || '기본값', 'Green']]
+      : [['blueStreamName', p?.blueStreamName || '기본값', 'Blue'], ['blueToolName', p?.blueToolName || 'Locate', 'Blue']];
+    selectFields.forEach(([field,value,typePrefix]) => {
+      const selectKey = `${positionKey}:${kind}:${field}`;
+      const oldField = elementByDataValue('data-vq-workspace-select', selectKey, $('#vq43-page'));
+      if (!oldField) return;
+      const holder = document.createElement('div');
+      holder.innerHTML = workspaceSelectHtml(positionKey, kind, field, value, typePrefix);
+      oldField.replaceWith(holder.firstElementChild);
+    });
+    const workspaceField = kind === 'green' ? 'greenWorkspacePath' : 'blueWorkspacePath';
+    const pathInput = $(`input[data-sim-scope="position"][data-sim-key="${CSS.escape(positionKey)}"][data-sim-field="${workspaceField}"]`, $('#vq43-page'));
+    const pathButton = pathInput?.parentElement?.querySelector('button[data-vq-action="simulation-browse"]');
+    if (pathInput && pathButton) {
+      const status = workspaceInspectStatusFor(positionKey, kind, pathInput.value);
+      const busy = !!status && ['picking','queued','reading'].includes(status.phase);
+      pathButton.dataset.vqWorkspaceBusy = busy ? '1' : '0';
+      pathButton.setAttribute('aria-busy', busy ? 'true' : 'false');
+      pathButton.textContent = status?.phase === 'picking' ? '선택 중' : status?.phase === 'queued' ? '대기 중' : status?.phase === 'reading' ? '읽는 중' : pathInput.value ? '변경' : '선택';
+    }
+    bindPageControls();
+    restoreSimulationViewport(view);
+    refreshAllToolNameValidation();
+  }
+
+  function workspaceInspectRequestKey(path, opt) {
+    return `${String(path || '').replace(/\//g,'\\').toLowerCase()}|${opt.useGpu?'gpu':'cpu'}|${String(opt.gpuDevices || '0')}`;
+  }
+
+  function requestWorkspaceInspection(path, opt, onPhase = () => {}) {
+    const requestKey = workspaceInspectRequestKey(path, opt);
+    const cached = workspaceInspectCache.get(requestKey);
+    if (cached && Date.now() - cached.time < WORKSPACE_INSPECT_CACHE_MS) {
+      onPhase('cached');
+      return Promise.resolve(cached.data);
+    }
+    if (cached) workspaceInspectCache.delete(requestKey);
+    const existing = workspaceInspectInflight.get(requestKey);
+    if (existing) {
+      existing.listeners.add(onPhase);
+      onPhase(existing.phase);
+      return existing.promise;
+    }
+
+    const record = { phase:'queued', listeners:new Set([onPhase]), promise:null };
+    const notify = (phase) => {
+      record.phase = phase;
+      record.listeners.forEach((listener) => { try { listener(phase); } catch (_) { } });
+    };
+    onPhase('queued');
+    const started = workspaceInspectQueueTail.catch(() => undefined).then(() => {
+      notify('reading');
+      return agentFetch('/api/workspace/inspect', {
+        method:'POST',
+        body:{ path, useGpu:!!opt.useGpu, gpuDevices:String(opt.gpuDevices || '0') },
+        timeout:WORKSPACE_INSPECT_TIMEOUT_MS,
+        timeoutMessage:'Workspace 구조 읽기 제한 시간 초과 (180초)'
+      });
+    });
+    const request = started.then((data) => {
+      if (data?.ok) workspaceInspectCache.set(requestKey, { data, time:Date.now() });
+      return data;
+    }).finally(() => {
+      if (workspaceInspectInflight.get(requestKey) === record) workspaceInspectInflight.delete(requestKey);
+    });
+    record.promise = request;
+    workspaceInspectInflight.set(requestKey, record);
+    workspaceInspectQueueTail = request.catch(() => undefined);
+    return request;
+  }
+
+  async function inspectSimulationWorkspace(positionKey, kind, path, preserveScroll = true) {
+    const form = ensureSimulationForm();
+    if (!form.positions?.[positionKey] || !path || state.simulationAgent.status !== 'connected') return;
+    const opt = kind === 'blue' ? form.blue : form.green;
+    const targetKey = workspaceStatusKey(positionKey, kind);
+    const generation = (workspaceInspectGeneration.get(targetKey) || 0) + 1;
+    workspaceInspectGeneration.set(targetKey, generation);
+    const isCurrent = () => workspaceInspectGeneration.get(targetKey) === generation
+      && workspacePathMatches(workspacePathFor(positionKey, kind), path);
+    const onPhase = (phase) => {
+      if (!isCurrent()) return;
+      if (phase === 'queued') setWorkspaceInspectStatus(positionKey, kind, path, 'queued', 'Agent 순차 처리 대기 중');
+      else if (phase === 'reading' || phase === 'cached') setWorkspaceInspectStatus(positionKey, kind, path, 'reading', phase === 'cached' ? '최근 읽은 구조를 불러오는 중' : 'VPDL Runtime 구조 분석 중');
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const data = await requestWorkspaceInspection(path, opt, onPhase);
+        if (!isCurrent()) return;
+        if (!data?.ok) throw Object.assign(new Error(data?.error || 'Workspace 구조 확인 실패'), { workspaceData:data });
+        const currentForm = ensureSimulationForm();
+        const currentPosition = currentForm.positions?.[positionKey];
+        if (!currentPosition) return;
+        if (kind === 'green') {
+          currentPosition.greenWorkspaceInfo = data;
+          currentPosition.greenStreamName = preferredWorkspaceStream(data, 'Green', currentPosition.greenStreamName);
+        } else {
+          currentPosition.blueWorkspaceInfo = data;
+          currentPosition.blueStreamName = preferredWorkspaceStream(data, 'Blue', currentPosition.blueStreamName);
+          const blueTools = workspaceTools(data, currentPosition.blueStreamName, 'Blue');
+          if (!blueTools.some(x => x.name === currentPosition.blueToolName)) currentPosition.blueToolName = blueTools.find(x => x.name === 'Locate')?.name || blueTools[0]?.name || currentPosition.blueToolName || 'Locate';
+          syncSimulationFallbackRows(false, currentForm);
+        }
+        const addedTools = kind === 'green' ? syncDetectedGreenTools(currentForm) : [];
+        setWorkspaceInspectStatus(positionKey, kind, path, 'success', '', false);
+        persistSimulationForm();
+        appendSimulationLog({ level:'INFO', message:`Workspace 화면 반영 완료: ${data.workspaceName || path} · Method=${data.loadMethod || data.method || 'Agent'} · Stream ${data.streamCount ?? workspaceStreams(data).length} · Tool ${data.toolCount ?? 0}` });
+        if (state.page === 'simulation') {
+          if (addedTools.length) renderSimulationPreserveScroll();
+          else refreshWorkspaceInspectionUi(positionKey, kind);
+        }
+        return data;
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (error?.code === 'REQUEST_TIMEOUT' && attempt === 0) {
+          setWorkspaceInspectStatus(positionKey, kind, path, 'queued', 'Agent 완료 확인을 한 번 더 시도합니다.');
+          appendSimulationLog({ level:'WARN', message:`Workspace 응답 확인 재시도: ${path.split(/[\\/]/).pop() || path} · Agent 작업은 계속 진행 중` });
+          continue;
+        }
+        const failInfo = { ok:false, path, error:error.message || String(error), streams:[], workspaceName:path.split(/[\\/]/).pop() || path };
+        const currentPosition = ensureSimulationForm().positions?.[positionKey];
+        if (currentPosition) {
+          if (kind === 'green') currentPosition.greenWorkspaceInfo = failInfo;
+          else currentPosition.blueWorkspaceInfo = failInfo;
+        }
+        setWorkspaceInspectStatus(positionKey, kind, path, 'error', failInfo.error, false);
+        persistSimulationForm();
+        appendSimulationLog({ level:'ERROR', message:`Workspace 구조 읽기 실패: ${failInfo.workspaceName} · ${failInfo.error}` });
+        const noticeKey = `${workspaceInspectRequestKey(path, opt)}|${failInfo.error}`;
+        const now = Date.now();
+        if (!inspectSimulationWorkspace.lastNotice || inspectSimulationWorkspace.lastNotice.key !== noticeKey || now - inspectSimulationWorkspace.lastNotice.time > 2000) {
+          inspectSimulationWorkspace.lastNotice = { key:noticeKey, time:now };
+          showToast(`Workspace 구조 읽기 실패: ${failInfo.error}`, true);
+        }
+        if (state.page === 'simulation') refreshWorkspaceInspectionUi(positionKey, kind);
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function simulationWorkspaceInspectorPanel() {
+    const form = ensureSimulationForm();
+    const revealStructure = !!state.simulationWorkspaceLoading ||
+      (!!state.simulationRuntimeToken && (!!state.simulationAgent.runtimePreloaded || !!state.simulationProgress?.running));
+    const progress = state.simulationWorkspaceLoadProgress || {completed:0,total:0};
+    const buttonText = state.simulationWorkspaceLoading ? `Runtime 로드 중 ${progress.completed}/${progress.total}` : 'Runtime File Load';
+    const loadButton = `<button id="vq43-runtime-file-load" class="vq43-btn vq43-btn-blue" data-vq-action="simulation-runtime-load" ${state.simulationWorkspaceLoading || state.simulationAgent.status !== 'connected' || state.simulationAgent.vpdlAvailable === false ? 'disabled' : ''}>${buttonText}</button>`;
+    if (!revealStructure) {
+      return `<section class="vq43-sim-panel vq43-workspace-panel collapsed"><div class="vq43-sim-panel-head"><div><strong>Workspace Runtime Structure</strong><span>Runtime File Load 완료 후 Position별 구조를 표시합니다.</span></div>${loadButton}</div></section>`;
+    }
+    const cards = simulationPositionDefs().map(({key,label}) => {
+      const position = form.positions[key];
+      if (!position) return '';
+      const kinds = [
+        {kind:'green', title:'Green', info:position.greenWorkspaceInfo, path:position.greenWorkspacePath},
+        {kind:'blue', title:'Blue', info:position.blueWorkspaceInfo, path:position.blueWorkspacePath}
+      ].filter((item) => item.path || item.info || workspaceInspectStatusFor(key,item.kind,item.path));
+      if (!kinds.length) return '';
+
+      const sections = kinds.map((item) => {
+        const loadState = workspaceInspectStatusFor(key,item.kind,item.path);
+        const loading = workspaceLoadingPresentation(loadState);
+        const status = loading ? 'loading' : !item.info ? 'pending' : item.info.ok ? 'ok' : 'error';
+        const streamHtml = workspaceStreams(item.info).map((stream) => `<div class="vq43-workspace-stream"><strong>${escapeHtml(stream.name || '기본값')}</strong>${(stream.tools || []).map((tool) => {
+          const meta=[];
+          if (tool.tags?.length) meta.push(`Tags ${tool.tags.join(', ')}`);
+          if (tool.classes?.length) meta.push(`Classes ${tool.classes.join(', ')}`);
+          if (tool.features?.length) meta.push(`Features ${tool.features.join(', ')}`);
+          const typeText = String(tool.type || '').toLowerCase();
+          const color = typeText.includes('red') ? 'red' : typeText.includes('blue') ? 'blue' : typeText.includes('green') ? 'green' : item.kind;
+          return `<span class="vq43-workspace-tool ${color}"><b>${escapeHtml(tool.type || 'Tool')}</b> ${escapeHtml(tool.name || '')}<small>${escapeHtml(meta.join(' · ') || '-')}</small></span>`;
+        }).join('') || '<em>Tool 없음</em>'}</div>`).join('');
+        const badge = loading?.badge || (status === 'ok' ? 'READ OK' : status === 'error' ? 'READ ERROR' : 'LOAD WAIT');
+        const content = loading
+          ? `<p>${escapeHtml(loading.detail)}</p>`
+          : status === 'error'
+            ? `<p>${escapeHtml(item.info?.error || '구조 읽기 실패')}</p>`
+            : streamHtml || '<p>Runtime File Load를 누르면 Stream / Tool / Tag / Class / Feature를 표시합니다.</p>';
+        return { status, html:`<section class="vq43-workspace-kind-card ${status}"><header><div><b>${item.title}</b><small title="${escapeHtml(item.path || '')}">${escapeHtml(item.path || 'Workspace 경로 미선택')}</small></div><span>${escapeHtml(badge)}</span></header>${content}</section>` };
+      });
+
+      const statuses = sections.map((section) => section.status);
+      const status = statuses.includes('error') ? 'error' : statuses.includes('loading') ? 'loading' : statuses.every((value) => value === 'ok') ? 'ok' : 'pending';
+      const badge = status === 'error' ? 'READ ERROR' : status === 'loading' ? 'LOADING' : status === 'ok' ? 'READY' : 'LOAD WAIT';
+      return `<article class="vq43-workspace-position-card ${status}"><header><strong>${escapeHtml(label)}</strong><span>${badge}</span></header><div class="vq43-workspace-kind-grid">${sections.map((section) => section.html).join('')}</div></article>`;
+    }).filter(Boolean);
+    return `<section class="vq43-sim-panel vq43-workspace-panel"><div class="vq43-sim-panel-head"><div><strong>Workspace Runtime Structure</strong><span>Position별 Green · Blue 구조 · 실제 Simulation Runtime 선로딩</span></div>${loadButton}</div><div class="vq43-workspace-card-grid">${cards.join('') || '<div class="vq43-workspace-empty">Runtime File Load 결과가 없습니다.</div>'}</div></section>`;
+  }
+
+  function simPathField(scope, key, field, title, placeholder, kind='file', fileType='workspace', disabled=false) {
+    const target = simulationScopeObject(scope, key);
+    const multipleImageFolders = kind === 'folder' && isMultiFolderSelectionField(scope, field);
+    const imageRoots = multipleImageFolders ? simulationFolderRoots(target, scope, field) : [];
+    const value = multipleImageFolders ? imageRoots.join('; ') : target?.[field] || '';
+    const workspaceKind = fileType === 'workspace' && scope === 'position' && key ? (field.toLowerCase().startsWith('blue') ? 'blue' : 'green') : '';
+    const status = workspaceKind ? workspaceInspectStatusFor(key, workspaceKind, value) : null;
+    const busy = !!status && ['picking','queued','reading'].includes(status.phase);
+    const buttonText = status?.phase === 'picking' ? '선택 중' : status?.phase === 'queued' ? '대기 중' : status?.phase === 'reading' ? '읽는 중' : value ? '변경' : '선택';
+    const displayTitle = multipleImageFolders ? `${title} (다중 선택)` : title;
+    const displayPlaceholder = multipleImageFolders ? `${placeholder} — Ctrl/Shift로 여러 폴더 선택` : placeholder;
+    return `<div class="vq43-sim-path ${disabled?'disabled':''}"><span>${escapeHtml(displayTitle)}</span><div><input data-sim-scope="${scope}" data-sim-field="${field}" data-vq-base-disabled="${disabled?'1':'0'}" ${key?`data-sim-key="${key}"`:''} value="${escapeHtml(value)}" placeholder="${escapeHtml(displayPlaceholder)}" ${disabled?'disabled':''}><button type="button" data-vq-action="simulation-browse" data-sim-scope="${scope}" data-sim-kind="${kind}" data-sim-file-type="${fileType}" data-sim-multiple="${multipleImageFolders?'1':'0'}" data-sim-field="${field}" data-vq-base-disabled="${disabled?'1':'0'}" ${key?`data-sim-key="${key}"`:''} data-vq-workspace-busy="${busy?'1':'0'}" ${disabled||busy?'disabled':''} aria-busy="${busy?'true':'false'}">${escapeHtml(buttonText)}</button></div></div>`;
+  }
+
+  function simulationPositionRows() {
+    const mode = state.simulationMode || 'integrated';
+    const form = ensureSimulationForm();
+    const active = simulationActivePositions(mode, form);
+    const keywordMode = mode === 'green' ? !!form.green.keywordMode : mode === 'integrated' ? !!form.integrated.keywordMode : false;
+    return simulationPositionDefs().map(({key,label}) => {
+      const p = form.positions[key], enabled = active.includes(key);
+      const head = `<div class="vq43-sim-position-ident"><label class="vq43-sim-position-enable"><input type="checkbox" data-sim-active-position="${key}" data-sim-mode="${mode}" ${enabled?'checked':''}><strong>${escapeHtml(label)}</strong></label><button class="vq43-sim-remove-position" data-vq-action="simulation-remove-position" data-sim-key="${key}" title="Position 전체 제거">×</button></div>`;
+      if (mode === 'green') {
+        return `<div class="vq43-sim-position-row-new">${head}${simPathField('position',key,'greenWorkspacePath','Workspace','Green Runtime Workspace','file','workspace')}${simPathField('position',key,'greenImageRoot','Image Folder','Green 이미지 폴더','folder','folder',keywordMode)}${workspaceSelectHtml(key,'green','greenStreamName',p.greenStreamName,'Green')}${keywordMode?`<label class="vq43-sim-compact-field"><span>Keyword</span><input data-sim-scope="position" data-sim-field="greenKeyword" data-sim-key="${key}" value="${escapeHtml(p.greenKeyword)}"></label>`:''}${workspaceInfoSummary(key,'green')}</div>`;
+      }
+      if (mode === 'blue') {
+        return `<div class="vq43-sim-position-row-new">${head}${simPathField('position',key,'blueWorkspacePath','Workspace','Blue Runtime Workspace','file','workspace')}${simPathField('position',key,'blueImageRoot','Image Folder','Blue 원본 이미지 폴더','folder','folder')}${workspaceSelectHtml(key,'blue','blueStreamName',p.blueStreamName,'Blue')}${workspaceSelectHtml(key,'blue','blueToolName',p.blueToolName,'Blue')}${workspaceInfoSummary(key,'blue')}</div>`;
+      }
+      return `<div class="vq43-sim-position-row-new integrated">${head}${simPathField('position',key,'greenWorkspacePath','Green Workspace','Green Runtime Workspace','file','workspace')}${simPathField('position',key,'blueWorkspacePath','Blue Workspace','Blue Runtime Workspace','file','workspace')}${simPathField('position',key,'blueImageRoot','Image Folder','Blue Crop와 공유되는 원본 이미지 폴더','folder','folder',keywordMode)}${workspaceSelectHtml(key,'green','greenStreamName',p.greenStreamName,'Green')}${workspaceSelectHtml(key,'blue','blueStreamName',p.blueStreamName,'Blue')}${workspaceSelectHtml(key,'blue','blueToolName',p.blueToolName,'Blue')}${keywordMode?`<label class="vq43-sim-compact-field"><span>Keyword</span><input data-sim-scope="position" data-sim-field="integratedKeyword" data-sim-key="${key}" value="${escapeHtml(p.integratedKeyword)}"></label>`:''}<div class="vq43-workspace-summary-pair">${workspaceInfoSummary(key,'green')}${workspaceInfoSummary(key,'blue')}</div></div>`;
+    }).join('');
+  }
+
+  function simulationPositionToolbar() {
+    return `<div class="vq43-sim-position-toolbar"><div><strong>Position 구성</strong><span>체크박스는 현재 모드의 사용 여부입니다. Position 추가/삭제는 메인·분석·설정에도 공통 반영됩니다.</span></div><div><input id="vq43-sim-new-position-name" placeholder="새 Position 이름"><button class="vq43-btn vq43-btn-blue" data-vq-action="simulation-add-position">+ Position 추가</button></div></div>`;
+  }
+
+  function simulationCheck(scope, field, label, tooltip = '') {
+    const target = simulationScopeObject(scope, '');
+    const help = tooltip || SIMULATION_TOOLTIPS[field] || '';
+    const title = help ? ` title="${escapeHtml(help)}"` : '';
+    const dataTooltip = help ? ` data-vq-tooltip="${escapeHtml(help)}"` : '';
+    return `<label class="vq43-sim-check"${title}${dataTooltip}><input type="checkbox" data-sim-scope="${scope}" data-sim-field="${field}"${title}${dataTooltip} ${target?.[field]?'checked':''}><span>${escapeHtml(label)}</span></label>`;
+  }
+
+  function simulationNumber(scope, field, label, min='', max='', step='1') {
+    const target = simulationScopeObject(scope,'');
+    return `<label class="vq43-sim-option-field"><span>${escapeHtml(label)}</span><input type="number" data-sim-scope="${scope}" data-sim-field="${field}" value="${escapeHtml(target?.[field] ?? '')}" ${min!==''?`min="${min}"`:''} ${max!==''?`max="${max}"`:''} step="${step}"></label>`;
+  }
+
+  function simulationText(scope, field, label, placeholder='') {
+    const target = simulationScopeObject(scope,'');
+    return `<label class="vq43-sim-option-field"><span>${escapeHtml(label)}</span><input data-sim-scope="${scope}" data-sim-field="${field}" value="${escapeHtml(target?.[field] ?? '')}" placeholder="${escapeHtml(placeholder)}"></label>`;
+  }
+
+  function positionParallelOptions() {
+    const execution = ensureSimulationForm().execution;
+    const activeCount = simulationActivePositions().length;
+    const detected = Array.isArray(state.simulationAgent?.gpuDeviceIndices) ? state.simulationAgent.gpuDeviceIndices : [];
+    const gpuText = detected.length ? detected.join(', ') : 'Agent 연결 후 확인';
+    return `<section class="vq43-sim-option-section"><h3>Position 병렬 실행</h3><div class="vq43-sim-option-grid">
+      ${simulationCheck('execution','parallelPositions','Position 독립 병렬 실행')}${simulationCheck('execution','autoDistributeGpu','GPU 자동 균등 배분')}
+      ${simulationNumber('execution','maxParallelPositions','최대 동시 Position',1,10)}<label class="vq43-sim-option-field"><span>감지 GPU</span><input value="${escapeHtml(gpuText)}" readonly></label>
+    </div><p class="vq43-sim-option-note">활성 Position ${numberText(activeCount)}개를 각각 독립 Runtime으로 실행합니다. GPU 1개면 모든 Worker가 GPU 0을 공유하고, 여러 GPU면 0·1·0·1 순서로 균등 배분합니다. Runtime File Load에서 Worker별 Workspace를 한 번만 준비해 Simulation과 AI SUGGEST에서 재사용합니다.</p></section>`;
+  }
+
+  function greenFilterOptions(integrated=false) {
+    const scope = integrated ? 'integrated' : 'green';
+    const obj = simulationScopeObject(scope,'');
+    return `<section class="vq43-sim-option-section"><h3>${integrated?'Integrated Filter / Save':'Green Filter'}</h3>
+      ${simPathField(scope,'','cellIdCsvPath','Cell ID CSV','비워두면 전체 검사','file','csv')}
+      ${simulationCheck(scope,'keywordMode','Keyword 모드')}
+      ${simPathField(scope,'','keywordInputRoot','Keyword Input Root','Keyword 모드 공통 이미지 입력 폴더','folder','folder',!obj.keywordMode)}
+      ${integrated?`${simulationCheck('integrated','keepCropImages','결과 Crop 이미지 유지 (Viewer용)')}<p class="vq43-sim-option-note">통합 결과의 원본·Heatmap Viewer를 위해 Crop 이미지를 Output 아래에 보존합니다. 해제하면 원본 Viewer는 계속 사용할 수 있지만, Crop 및 Green Heatmap 재생성은 사용할 수 없습니다.</p>`:''}
+    </section>`;
+  }
+
+  function greenRuntimeOptions(integrated=false) {
+    return `<section class="vq43-sim-option-section"><h3>Green Runtime / HeatMap</h3><div class="vq43-sim-option-grid">
+      ${simulationCheck('green','useGpu','GPU 사용')}${simulationText('green','gpuDevices','GPU Devices','0')}
+      ${simulationNumber('green','jpegQuality','JPEG Quality',1,100)}${simulationNumber('green','printEvery','Progress Update',1,1000000)}
+      ${simulationCheck('green','keepSubfolders','하위 폴더 구조 유지')}${!integrated?simulationCheck('green','heatmapImageSave','NG 원본 위 Heatmap Overlay 저장'):''}
+      ${!integrated?`${simulationCheck('green','forceJet','Gray HeatMap → Jet 변환')}${simulationNumber('green','heatmapAlpha','HeatMap Alpha %',0,100)}`:''}
+      ${!integrated?simulationNumber('green','heatmapAlphaCut','Alpha Cut',0,255):''}
+    </div>${!integrated?'<p class="vq43-sim-option-note">Runtime File Load에서 준비한 Workspace와 Runtime을 Simulation 및 AI SUGGEST가 재사용합니다. 원본 Workspace 파일은 변경하지 않습니다.</p>':''}<p class="vq43-sim-option-note">Progress Update 수만큼 상세 결과를 Agent가 메모리에 모아서 Web 분석 모델로 한 번에 전송합니다.</p></section>`;
+  }
+
+
+
+  function detectedGreenToolNames() {
+    const form = ensureSimulationForm();
+    return [...new Set(Object.values(form.positions || {}).flatMap(p =>
+      workspaceTools(p.greenWorkspaceInfo, p.greenStreamName || '', 'Green').map(x => String(x.name || '').trim())
+    ).filter(Boolean))];
+  }
+
+  function syncDetectedGreenTools(form = ensureSimulationForm()) {
+    const tools = Array.isArray(form?.green?.tools) ? form.green.tools : [];
+    const existing = new Set(tools.map(tool => String(tool?.toolName || '').trim().toLowerCase()).filter(Boolean));
+    const discovered = [...new Set(Object.values(form?.positions || {}).flatMap(position =>
+      workspaceTools(position.greenWorkspaceInfo, position.greenStreamName || '', 'Green')
+        .filter(tool => !String(tool.path || '').includes('/'))
+        .map(tool => String(tool.name || '').trim())
+    ).filter(Boolean))];
+    const judgementNames = (form?.green?.judgements || []).map(item => String(item?.name || '').trim()).filter(Boolean);
+    const defaultJudgement = judgementNames.find(name => name.toLowerCase() === 'scrap') || judgementNames.find(name => name.toUpperCase() !== 'ERROR') || 'Scrap';
+    const added = [];
+    discovered.forEach((toolName) => {
+      const key = toolName.toLowerCase();
+      if (existing.has(key)) return;
+      tools.push({ toolName, threshold:0.5, judgement:defaultJudgement, selected:false });
+      existing.add(key);
+      added.push(toolName);
+    });
+    return added;
+  }
+
+  function hasSuccessfulGreenInspection() {
+    const form = ensureSimulationForm();
+    return Object.values(form.positions || {}).some(p => p.greenWorkspaceInfo?.ok && workspaceStreams(p.greenWorkspaceInfo).length);
+  }
+
+  function toolRuntimeState(toolName) {
+    const name=String(toolName||'').trim();
+    if (!name) return {cls:'unknown', label:'미입력'};
+    if (!hasSuccessfulGreenInspection()) return {cls:'unknown', label:'미확인'};
+    const found=detectedGreenToolNames().some(x=>x.toLowerCase()===name.toLowerCase());
+    return found ? {cls:'found',label:'확인'} : {cls:'missing',label:'없음'};
+  }
+
+  function updateToolNameValidation(input) {
+    if (!input) return;
+    const stateInfo=toolRuntimeState(input.value);
+    input.classList.remove('tool-found','tool-missing','tool-unknown');
+    input.classList.add(`tool-${stateInfo.cls}`);
+    const badge=input.parentElement?.querySelector('.vq43-tool-runtime-badge');
+    if (badge) { badge.className=`vq43-tool-runtime-badge ${stateInfo.cls}`; badge.textContent=stateInfo.label; }
+  }
+
+  function refreshAllToolNameValidation() {
+    $$('.vq43-tool-name-editor input[data-sim-tool-field="toolName"]', $('#vq43-shell')).forEach(updateToolNameValidation);
+  }
+
+  function toolSettingsOptions() {
+    const form = ensureSimulationForm();
+    const judgements = form.green.judgements.map(x => x.name).filter(Boolean);
+    const rows = form.green.tools.map((t,i) => {
+      const runtime=toolRuntimeState(t.toolName);
+      return `<tr><td><input type="checkbox" data-sim-tool-index="${i}" data-sim-tool-field="selected" ${t.selected?'checked':''}></td><td><div class="vq43-tool-name-editor"><input class="tool-${runtime.cls}" data-sim-tool-index="${i}" data-sim-tool-field="toolName" value="${escapeHtml(t.toolName)}" placeholder="Green ToolName"><span class="vq43-tool-runtime-badge ${runtime.cls}">${runtime.label}</span></div></td><td><input type="number" step="0.01" min="0" max="1" data-sim-tool-index="${i}" data-sim-tool-field="threshold" value="${escapeHtml(t.threshold)}"></td><td><select data-sim-tool-index="${i}" data-sim-tool-field="judgement">${judgements.map(j=>`<option ${j===t.judgement?'selected':''}>${escapeHtml(j)}</option>`).join('')}</select></td></tr>`;
+    }).join('');
+    return `<section class="vq43-sim-option-section"><div class="vq43-sim-option-titlebar"><h3>Tool Settings</h3><div><button type="button" data-vq-action="simulation-tool-add">추가</button><button type="button" data-vq-action="simulation-tool-remove">선택 제거</button><button type="button" data-vq-action="simulation-tool-reset">원본 기본값</button></div></div><p class="vq43-sim-option-note">Tool은 현재 Simulation에서 활성화된 모든 Position에 동일하게 적용됩니다. Workspace 구조에서 확인된 Green Tool은 초록색, 없는 이름은 빨간색으로 표시합니다.</p><div class="vq43-sim-table-wrap vq43-sim-tools-wrap"><table class="vq43-sim-table tools"><colgroup><col class="vq43-tool-col-select"><col class="vq43-tool-col-name"><col class="vq43-tool-col-threshold"><col class="vq43-tool-col-judgement"></colgroup><thead><tr><th>선택</th><th>ToolName</th><th>Threshold</th><th>Judgement</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+  }
+
+  function judgementOptions() {
+    const form = ensureSimulationForm();
+    return `<section class="vq43-sim-option-section"><div class="vq43-sim-option-titlebar"><h3>Judgement Setting</h3><button data-vq-action="simulation-judgement-add">추가</button></div><div class="vq43-sim-judgements">${form.green.judgements.map((j,i)=>`<div class="vq43-sim-judgement-row"><input type="number" data-sim-judgement-index="${i}" data-sim-judgement-field="priority" value="${j.priority}" min="1"><input data-sim-judgement-index="${i}" data-sim-judgement-field="name" value="${escapeHtml(j.name)}" ${String(j.name).toUpperCase()==='ERROR'?'readonly':''}><button data-vq-action="simulation-judgement-up" data-index="${i}" title="위로">↑</button><button data-vq-action="simulation-judgement-down" data-index="${i}" title="아래로">↓</button><button data-vq-action="simulation-judgement-remove" data-index="${i}" title="제거" ${String(j.name).toUpperCase()==='ERROR'?'disabled':''}>×</button></div>`).join('')}</div></section>`;
+  }
+
+  function blueRuntimeOptions() {
+    return `<section class="vq43-sim-option-section"><h3>Blue Runtime / Save</h3><div class="vq43-sim-option-grid">
+      ${simulationCheck('blue','useGpu','GPU 사용')}${simulationText('blue','gpuDevices','GPU Devices','0')}
+      ${simulationCheck('blue','keepSubfolders','하위 폴더 구조 유지')}${simulationCheck('blue','saveAsJpeg','Save as JPEG','켜면 Blue Crop 결과를 JPEG(.jpg)로 저장하고 JPEG Quality 값을 적용합니다. 끄면 원본 확장자 기준으로 저장합니다.')}
+      ${simulationCheck('blue','skipExisting','Skip Existing','켜면 같은 출력 경로에 Crop 파일이 이미 있을 때 Blue Crop을 다시 계산·저장하지 않습니다. 통합 모드에서는 기존 Crop 파일로 Green 검사를 진행하므로 원본 또는 Crop 조건을 바꿨다면 끄고 다시 실행하세요.')}${simulationNumber('blue','jpegQuality','JPEG Quality',1,100)}
+      ${simulationNumber('blue','printEvery','Progress Update',1,1000000)}
+    </div></section>`;
+  }
+
+  function blueCropOptions() {
+    return `<section class="vq43-sim-option-section"><h3>Blue Crop / Detection Condition</h3><div class="vq43-sim-option-grid">
+      ${simulationNumber('blue','cropWidth','Crop Width',1,10000)}${simulationNumber('blue','cropHeight','Crop Height',1,10000)}
+      ${simulationNumber('blue','expectedXMin','Expected X Min',0,10000,'0.1')}${simulationNumber('blue','expectedXMax','Expected X Max',0,10000,'0.1')}
+      ${simulationNumber('blue','maxYDiff','Max Y Diff',0,10000,'0.1')}
+    </div></section>`;
+  }
+
+  function fallbackOptions() {
+    const form = ensureSimulationForm();
+    const active = new Set(simulationActivePositions(state.simulationMode === 'blue' ? 'blue' : 'integrated', form));
+    const rows = form.blue.fallbacks.map((r,i) => ({r,i})).filter(x => active.has(x.r.slotKey));
+    const fields = [
+      ['fallbackShiftX','Shift X'],['fallbackShiftY','Shift Y'],
+      ['previewRoiX','ROI X'],['previewRoiY','ROI Y'],['previewRoiW','ROI W'],['previewRoiH','ROI H']
+    ];
+    const cards = rows.map(({r,i}) => `<article class="vq43-fallback-card"><header><div><strong>${escapeHtml(r.displayName)}</strong><span>${escapeHtml(r.toolName)}</span></div><button class="vq43-btn" data-vq-action="simulation-fallback-preview" data-index="${i}">미리보기</button></header><div class="vq43-fallback-metrics">${fields.map(([field,label])=>`<label class="vq43-sim-option-field"><span>${label}</span><input type="number" data-sim-fallback-index="${i}" data-sim-fallback-field="${field}" value="${escapeHtml(r[field])}"></label>`).join('')}</div><div class="vq43-fallback-sample vq43-sim-option-field"><span>Sample Image</span><div><input data-sim-fallback-index="${i}" data-sim-fallback-field="sampleImagePath" value="${escapeHtml(r.sampleImagePath || '')}" placeholder="샘플 이미지"><button class="vq43-btn" data-vq-action="simulation-fallback-sample" data-index="${i}">선택</button></div></div></article>`).join('');
+    return `<section class="vq43-sim-option-section"><div class="vq43-sim-option-titlebar"><h3>Fallback / Preview</h3><button data-vq-action="simulation-fallback-sync">목록 새로고침</button></div><div class="vq43-fallback-list">${cards || '<p class="vq43-sim-option-note">활성 Position이 없습니다.</p>'}</div></section>`;
+  }
+
+  function simulationOptionsPanel() {
+    const mode = state.simulationMode || 'integrated';
+    let body = '';
+    if (mode === 'green') body = positionParallelOptions() + greenFilterOptions(false) + greenRuntimeOptions() + toolSettingsOptions() + judgementOptions();
+    else if (mode === 'blue') body = positionParallelOptions() + blueRuntimeOptions() + blueCropOptions() + fallbackOptions();
+    else body = positionParallelOptions() + greenFilterOptions(true) + greenRuntimeOptions(true) + toolSettingsOptions() + judgementOptions() + blueRuntimeOptions() + blueCropOptions() + fallbackOptions();
+    return `<aside class="vq43-sim-options"><div class="vq43-sim-options-head"><div><strong>Simulation Options</strong><span>DL_Simulation v1.13 상세 설정</span></div><div><button data-vq-action="simulation-save-defaults">기본값 저장</button><button data-vq-action="simulation-restore-defaults">기본값 복원</button></div></div><div class="vq43-sim-options-scroll">${body}</div></aside>`;
+  }
+
+  function simulationOutputPanel() {
+    const form = ensureSimulationForm();
+    return `<section class="vq43-sim-panel vq43-sim-output-main"><div class="vq43-sim-panel-head"><div><strong>Output</strong><span>모든 Simulation 결과의 로컬 저장 위치</span></div></div><div class="vq43-sim-output-row"><input data-sim-scope="root" data-sim-field="outputRoot" value="${escapeHtml(form.outputRoot)}" placeholder="결과 저장 폴더"><button data-vq-action="simulation-browse" data-sim-scope="root" data-sim-kind="folder" data-sim-field="outputRoot">선택</button></div><div class="vq48-output-partition"><label>CSV당 최대 행 수 <input type="number" min="1" max="2147483647" step="1" data-sim-scope="root" data-sim-field="csvMaxRows" value="${form.csvMaxRows}"></label>${simulationCheck('root','csvSplitByDate','날짜별로 파일 나누기')}<small>제목 행 제외 · 날짜 미확인은 별도 저장</small></div></section>`;
+  }
+
+  function formatDuration(seconds) {
+    const n=Math.max(0,Number(seconds)||0); if(!n) return '-';
+    const h=Math.floor(n/3600), m=Math.floor((n%3600)/60), s=Math.floor(n%60);
+    return h>0?`${h}h ${String(m).padStart(2,'0')}m ${String(s).padStart(2,'0')}s`:`${m}m ${String(s).padStart(2,'0')}s`;
+  }
+
+  function formatSimulationLogTime(value) {
+    const text = String(value ?? '').trim();
+    const clock = text.match(/^(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/);
+    if (clock) return `${String(clock[1]).padStart(2,'0')}:${clock[2]}:${clock[3]}.${String(clock[4] || '0').padEnd(3,'0')}`;
+    const korean = text.match(/^(\d{1,2})시\s*(\d{1,2})분\s*(\d{1,2})초$/);
+    if (korean) return `${String(korean[1]).padStart(2,'0')}:${String(korean[2]).padStart(2,'0')}:${String(korean[3]).padStart(2,'0')}.000`;
+    const parsed = value instanceof Date ? value : (text && !Number.isNaN(Date.parse(text)) ? new Date(text) : new Date());
+    const pad2 = (number) => String(number).padStart(2, '0');
+    return `${pad2(parsed.getHours())}:${pad2(parsed.getMinutes())}:${pad2(parsed.getSeconds())}.${String(parsed.getMilliseconds()).padStart(3,'0')}`;
+  }
+
+  function appendSimulationLog(entry) {
+    const item=typeof entry==='string'?{message:entry}:entry||{};
+    const line={ time:formatSimulationLogTime(item.time), level:String(item.level||'INFO').toUpperCase(), message:String(item.message||'') };
+    if(!line.message) return;
+    if (line.level === 'ERROR' || line.level === 'WARN') addNotification(line.message, line.level);
+    state.simulationLogs.push(line); if(state.simulationLogs.length>1500) state.simulationLogs.splice(0,state.simulationLogs.length-1500);
+    const box=$('#vq43-sim-detail-log');
+    if(box){ box.insertAdjacentHTML('beforeend',simulationLogLineHtml(line)); if(box.children.length>1500) box.firstElementChild?.remove(); if(state.simulationAutoScroll!==false) scrollSimulationLogToBottom(); }
+  }
+
+  function simulationLogLineHtml(line) {
+    return `<div class="vq43-sim-log-line ${escapeHtml(String(line.level||'info').toLowerCase())}"><time>${escapeHtml(line.time||'')}</time><b>[${escapeHtml(line.level||'INFO')}]</b><span>${escapeHtml(line.message||'')}</span></div>`;
+  }
+
+  function scrollSimulationLogToBottom(){const box=$('#vq43-sim-detail-log');if(box)box.scrollTop=box.scrollHeight;}
+  function clearSimulationLogs(){state.simulationLogs=[];const box=$('#vq43-sim-detail-log');if(box)box.innerHTML='';}
+
+  function simulationExecutionLogPanel() {
+    const s=state.simulationProgress||{};
+    return `<section class="vq43-sim-panel vq43-sim-execution"><div class="vq43-sim-panel-head"><div><strong>Progress Log</strong><span>Local VPDL 상세 진행상황 · 최대 1,500줄</span></div><div class="vq43-log-controls"><label><input id="vq43-sim-log-autoscroll" type="checkbox" ${state.simulationAutoScroll!==false?'checked':''}> Auto Scroll</label><button type="button" data-vq-action="simulation-log-clear">Clear</button></div></div><div class="vq43-sim-runtime-metrics"><div><span>Elapsed</span><b id="vq43-sim-elapsed">${formatDuration(s.elapsedSeconds)}</b></div><div><span>ETA</span><b id="vq43-sim-eta">${formatDuration(s.etaSeconds)}</b></div><div><span>Speed</span><b id="vq43-sim-speed">${Number(s.imagesPerSecond||0).toFixed(2)} img/s</b></div><div><span>Batch</span><b id="vq43-sim-batch">${numberText(s.batchSize || (state.simulationMode==='blue'?ensureSimulationForm().blue.printEvery:ensureSimulationForm().green.printEvery))}</b></div></div><div id="vq43-sim-detail-log" class="vq43-sim-detail-log">${state.simulationLogs.map(simulationLogLineHtml).join('')}</div></section>`;
+  }
+
+  function simulationStatusPanel() {
+    const s = state.simulationProgress || {};
+    const total = Number(s.total || 0), processed = Number(s.processed || 0), rate = total > 0 ? Math.min(100, processed * 100 / total) : 0;
+    const batchSize = state.simulationMode === 'blue' ? Number(ensureSimulationForm().blue.printEvery || 100) : Number(ensureSimulationForm().green.printEvery || 100);
+    const connected = state.simulationAgent?.status === 'connected';
+    const vpdlAvailable = state.simulationAgent?.vpdlAvailable !== false;
+    const actions = `<div class="vq43-sim-status-actions">${state.simulationLiveActive?'<span class="vq43-live-badge">LIVE ANALYSIS</span>':''}<button id="vq43-sim-stop" class="vq43-btn vq43-btn-red" data-vq-action="simulation-stop" ${s.running?'':'disabled'}>Stop</button><button id="vq43-sim-start" class="vq43-btn vq43-btn-blue" data-vq-action="simulation-start" ${connected&&vpdlAvailable&&!s.running?'':'disabled'}>Simulation Start</button></div>`;
+    return `<section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>Simulation Status</strong><span>Agent 상세 결과 · 분석 반영 Batch ${numberText(batchSize)}장</span></div>${actions}</div><div class="vq43-sim-progress-head"><strong id="vq43-sim-progress-count">${numberText(processed)} / ${numberText(total)}</strong><b id="vq43-sim-progress-pct">${rate.toFixed(2)}%</b></div><div class="vq43-sim-progress"><i id="vq43-sim-progress-bar" style="width:${rate}%"></i></div><div class="vq43-sim-kpis"><div><span>OK</span><b id="vq43-sim-ok">${numberText(s.ok||0)}</b></div><div><span>NG</span><b id="vq43-sim-ng">${numberText(s.ng||0)}</b></div><div><span>LIVE ROWS</span><b id="vq43-sim-live-count">${numberText(state.simulationLiveRows||0)}</b></div><div class="current"><span>Current</span><b id="vq43-sim-current">${escapeHtml(s.current||'-')}</b></div></div><div class="vq43-sim-log" id="vq43-sim-log"><span>${s.error?'[ERROR]':s.running?'[RUN]':'[READY]'}</span> ${escapeHtml(s.message || 'Ready')}</div></section>`;
+  }
+
+  function packageDownloadActionsHtml() {
+    return `<button class="vq43-btn" data-vq-action="simulation-agent-download" title="Agent 설치·프로토콜 등록·실행을 한 번에 진행하는 단일 EXE를 받습니다.">Agent 다운로드</button><button class="vq43-btn" data-vq-action="simulation-offline-download" title="인터넷 없이 VisionQC UI와 Agent를 사용하는 오프라인 패키지입니다.">오프라인 패키지</button>`;
+  }
+
+  function simulationTopActionsHtml() {
+    const connected = state.simulationAgent?.status === 'connected';
+    const updateRequired = connected && state.simulationAgent?.version && state.simulationAgent.version !== '-' && state.simulationAgent.version !== EXPECTED_AGENT_VERSION;
+    return `<button class="vq43-btn" data-vq-action="simulation-agent-launch">${updateRequired?'Agent 업데이트':'Agent 실행'}</button><button class="vq43-btn vq43-btn-red" data-vq-action="simulation-agent-stop" ${connected?'':'disabled'}>Agent 종료</button>${packageDownloadActionsHtml()}`;
+  }
+
+  function downloadFile(url, message, label = '파일') {
+    if (!window.confirm(`${label}을 다운로드하시겠습니까?`)) return false;
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = '';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    showToast(message);
+    return true;
+  }
+
+  function downloadAgentInstaller() {
+    downloadFile(AGENT_INSTALLER_URL, 'VisionQC Agent 설치 파일을 다운로드합니다. 실행하면 설치·등록·오프라인 UI 실행이 자동으로 진행됩니다.', 'Agent 설치 파일');
+  }
+
+  function downloadOfflinePackage() {
+    downloadFile(OFFLINE_PACKAGE_URL, '오프라인 패키지를 다운로드합니다. 압축을 푼 뒤 VisionQC_Agent_Installer EXE를 실행하세요.', '오프라인 패키지');
+  }
+
+  function simulationAgentCardHtml() {
+    const agent = state.simulationAgent || {};
+    const connected = agent.status === 'connected';
+    const vpdlMissing = connected && agent.vpdlAvailable === false;
+    const checking = agent.status === 'checking';
+    const statusClass = vpdlMissing ? 'checking' : connected ? 'ready' : checking ? 'checking' : 'offline';
+    const statusText = vpdlMissing ? 'Connected · VPDL 없음' : connected ? 'Connected' : checking ? 'Checking...' : 'Stopped';
+    const runtimeTitle = vpdlMissing ? 'VPDL이 없어도 분석·검사 이력·이미지 조회 및 분류 기능은 사용할 수 있습니다.' : agent.runtimePreloaded || state.simulationProgress?.running
+      ? `Workspace가 Simulation Runtime에 선로딩되었습니다. VPDL ${agent.vpdl || '-'}`
+      : `설치 감지 ${agent.installedVpdl || '-'} · Runtime File Load 전에는 실제 Simulation Runtime으로 표시하지 않습니다.`;
+    const workers = (Array.isArray(agent.availableVpdl) ? agent.availableVpdl : []).filter(item => item?.workerInstalled);
+    const workerSelector = connected && !vpdlMissing && workers.length
+      ? `<div class="vq43-vpdl-worker-switch"><div class="vq43-vpdl-worker-copy"><strong>VPDL Worker</strong><small>설치된 VPDL 버전에 맞는 격리 Worker를 사용해 DLL 충돌을 방지합니다.</small></div><div class="vq43-vpdl-worker-controls"><select id="vq43-vpdl-worker-select" aria-label="VPDL Worker 버전">${workers.map(item => `<option value="${escapeHtml(item.apiVersion)}" ${String(item.apiVersion)===String(agent.activeVpdlApiVersion)?'selected':''}>${escapeHtml(item.displayName || item.productVersion || item.apiVersion)}</option>`).join('')}</select><button class="vq43-btn" data-vq-action="simulation-vpdl-select" ${workers.length < 2 ? 'disabled' : ''}>적용</button></div><small class="vq43-vpdl-worker-note">버전 전환 시 전체 Agent가 아니라 Worker만 재시작됩니다.</small></div>`
+      : '';
+    return `<section class="vq43-sim-agent-card ${statusClass}"><div class="vq43-sim-agent-title"><div><span class="vq43-sim-dot"></span><strong>Local Engine</strong></div><b>${statusText}</b></div><div class="vq43-sim-agent-grid"><div><span>Agent</span><strong>${escapeHtml(agent.version||'-')}</strong></div><div title="${escapeHtml(runtimeTitle)}"><span>VPDL Runtime</span><strong>${escapeHtml(agent.vpdl||'-')}</strong></div><div><span>License</span><strong>${escapeHtml(agent.license||'-')}</strong></div><div><span>GPU</span><strong>${escapeHtml(agent.gpu||'-')}</strong></div></div>${workerSelector}<p>${escapeHtml(agent.message||'Local Agent 상태를 2초마다 자동 확인합니다.')}</p></section>`;
+  }
+  function updateSimulationAgentDom() {
+    if (state.page !== 'simulation') return;
+    const page = $('#vq43-page');
+    if (!page) return;
+    const actions = $('.vq43-top-actions', page);
+    if (actions) actions.innerHTML = simulationTopActionsHtml();
+    const oldCard = $('.vq43-sim-agent-card', page);
+    if (oldCard) {
+      const holder = document.createElement('div');
+      holder.innerHTML = simulationAgentCardHtml();
+      oldCard.replaceWith(holder.firstElementChild);
+    }
+    bindPageControls();
+    bindSimulationOptionsScrollState();
+    updateSimulationStatusDom();
+  }
+
+  function renderSimulation() {
+    const page = $('#vq43-page'); if (!page) return;
+    const form = ensureSimulationForm();
+    const connected = state.simulationAgent?.status === 'connected';
+    const mode = state.simulationMode || 'integrated';
+    const modeText = simulationModeLabel(mode);
+    const s = state.simulationProgress || {};
+    const modeDescription = mode === 'integrated' ? 'Blue Crop → Green 검사를 사용자 PC VPDL Runtime에서 연속 실행합니다.' : mode === 'green' ? 'Green Tool 단독 시뮬레이션입니다.' : 'Blue Tool Locate 결과 기준 Crop 시뮬레이션입니다.';
+
+    page.innerHTML = `<div class="vq43-content vq43-sim-page">
+      <div class="vq43-topline"><div><div class="vq43-eyebrow">VPDL Local Simulation · Web v${VERSION} · Agent v${EXPECTED_AGENT_VERSION}</div><h1 class="vq43-title">VPDL 시뮬레이션</h1><p class="vq43-subtitle">DL_Simulation v1.13의 Runtime/Tool/Filter/Crop/Fallback 설정을 Web GUI에서 제어합니다.</p></div><div class="vq43-top-actions">${simulationTopActionsHtml()}</div></div>
+      ${simulationAgentCardHtml()}
+      <div class="vq43-sim-tabs"><button class="${mode==='integrated'?'active':''}" data-vq-action="simulation-mode" data-vq-mode="integrated">Integrated Simulation</button><button class="${mode==='green'?'active':''}" data-vq-action="simulation-mode" data-vq-mode="green">Green Simulation</button><button class="${mode==='blue'?'active':''}" data-vq-action="simulation-mode" data-vq-mode="blue">Blue Crop</button></div>
+      <div class="vq43-sim-layout"><main class="vq43-sim-maincol"><section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>${modeText}</strong><span>${modeDescription}</span></div><span class="vq43-sim-local-badge">LOCAL PC</span></div>${simulationPositionToolbar()}<div class="vq43-sim-position-list">${simulationPositionRows()}</div></section>${simulationOutputPanel()}${simulationWorkspaceInspectorPanel()}${simulationStatusPanel()}${simulationExecutionLogPanel()}</main>${simulationOptionsPanel()}</div>
+      <div id="vq43-sim-preview-modal" class="vq43-sim-preview-modal"></div>
+    </div>`;
+  }
+
+
+  function namingRuleField(label, key, rule, options = {}) {
+    const isCell = key === 'cellId';
+    const isDateTime = key === 'dateTime';
+    const modeOptions = isDateTime ? '<option value="compact" '+(rule.mode==='compact'?'selected':'')+'>YYYYMMDDHHMMSS</option><option value="split" '+(rule.mode==='split'?'selected':'')+'>YYYYMMDD_HHMMSS</option><option value="token" '+(rule.mode==='token'?'selected':'')+'>구분자 기준 위치 지정</option>'+(rule.mode==='legacy'?'<option value="legacy" selected>이전 분리 위치 규칙 (유지 중)</option>':'') : `<option value="auto" ${rule.mode === 'auto' ? 'selected' : ''}>조건 자동 찾기</option><option value="token" ${rule.mode === 'token' ? 'selected' : ''}>구분자 기준 위치 지정</option>${isDateTime ? `<option value="legacy" ${rule.mode === 'legacy' ? 'selected' : ''}>이전 날짜/시간 규칙 유지</option>` : ''}`;
+    return `<fieldset class="vq43-naming-rule"><legend>${escapeHtml(label)}</legend><label><span>추출 방식</span><select data-naming-field="${key}" data-naming-key="mode">${modeOptions}</select></label><label><span>구분자 기준 토큰 번호${isDateTime ? ' (분리형은 날짜 위치)' : ''}</span><input type="number" min="1" max="999" ${rule.mode === 'token' ? '' : 'disabled'} value="${escapeHtml(rule.tokenIndex)}" data-naming-field="${key}" data-naming-key="tokenIndex"></label>${isCell ? `<label><span>후보 전체 길이</span><input type="number" min="1" max="256" value="${escapeHtml(rule.candidateLength)}" data-naming-field="cellId" data-naming-key="candidateLength"></label><label><span>앞에서 추출할 길이</span><input type="number" min="1" max="256" value="${escapeHtml(rule.extractLength)}" data-naming-field="cellId" data-naming-key="extractLength"></label><label class="vq43-naming-check"><input type="checkbox" ${rule.requireLetter ? 'checked' : ''} data-naming-field="cellId" data-naming-key="requireLetter"><span>영문 포함 필수</span></label>` : `<div class="vq43-naming-hint">${options.hint || ''}</div>`}</fieldset>`;
+  }
+
+
+
+  function namingPreviewHtml() {
+    if (state.namingPreviewError) return `<div class="vq43-warning"><strong>규칙 미리보기 실패</strong><div>${escapeHtml(state.namingPreviewError)}</div></div>`;
+    const preview = state.namingPreview;
+    if (!preview) return '<p class="vq43-naming-empty">아래 입력란에 파일명을 줄마다 붙여 넣고 ‘미리보기’를 누르면 최대 200개를 검증합니다.</p>';
+    const rows = (preview.records || []).slice(0, 20).map((row) => `<tr><td title="${escapeHtml(row.fileName)}">${escapeHtml(row.fileName)}</td><td>${escapeHtml(row.cellId || '-')}</td><td>${escapeHtml((row.captureTimestamp || [row.captureDate, row.captureTime].filter(Boolean).join(' ')).replace('T', ' ') || '-')}</td><td><b class="vq43-naming-status ${escapeHtml(row.status)}">${escapeHtml(row.status)}</b>${(row.warnings || []).length ? `<small>${escapeHtml(row.warnings.join(' / '))}</small>` : ''}</td></tr>`).join('');
+    return `<div class="vq43-naming-summary"><span>성공 <b>${numberText(preview.successCount)}</b></span><span>부분 <b>${numberText(preview.partialCount)}</b></span><span>모호 <b>${numberText(preview.ambiguousCount)}</b></span><span>실패 <b>${numberText(preview.failedCount)}</b></span></div><div class="vq43-naming-table-wrap"><table class="vq43-naming-table"><thead><tr><th>파일명</th><th>Cell ID</th><th>날짜·시간</th><th>판정</th></tr></thead><tbody>${rows || '<tr><td colspan="4">검증할 파일명이 없습니다.</td></tr>'}</tbody></table></div>`;
+  }
+
+  function namingProfileCardHtml() {
+    const profile = state.namingProfile;
+    return `<section class="vq43-settings-card vq43-naming-card"><div class="vq43-settings-title"><span class="vq43-settings-icon cyan">${railIconSvg('settings')}</span><div><h3>0. 파일명 규칙</h3><p>공정별 이미지 이름에서 Cell ID와 촬영 날짜·시간을 추출합니다. YYYYMMDDHHMMSS 한 토큰 또는 기존 YYYYMMDD_HHMMSS 형식을 선택합니다. 날짜를 찾을 수 없으면 미인식으로 표시합니다. 토큰 번호는 사람이 읽는 1부터 시작합니다.</p></div></div><div class="vq43-naming-profile-head"><label><span>규칙 이름</span><input id="vq43-naming-name" value="${escapeHtml(profile.name)}" maxlength="80"></label><label><span>구분자</span><input id="vq43-naming-delimiter" value="${escapeHtml(profile.delimiter)}" maxlength="8"></label><label><span>규칙 버전</span><input id="vq43-naming-version" type="number" min="1" max="9999" value="${escapeHtml(profile.version)}"></label></div><div class="vq43-naming-rule-grid">${namingRuleField('Cell ID', 'cellId', profile.cellId)}${namingRuleField('날짜·시간', 'dateTime', profile.dateTime, { hint:'선택한 형식만 읽습니다. 위치 지정은 날짜·시간 한 토큰 또는 연속된 날짜와 시간 토큰을 사용합니다. 예: 20260807074705 → 2026-08-07 07:47:05' })}</div><details class="vq43-naming-legacy"><summary>이전 분리형 위치 규칙 (기존 설정 유지용)</summary><p>날짜·시간 추출 방식을 ‘이전 날짜/시간 규칙 유지’로 선택할 때 적용합니다.</p><div class="vq43-naming-rule-grid">${namingRuleField('날짜 (이전 규칙)', 'date', profile.date)}${namingRuleField('시간 (이전 규칙)', 'time', profile.time)}</div></details><div class="vq43-naming-example">예: <code>TAB_J1037G87P611903999_20260807074705_CRACK AN(TOP)_BLUTOL.jpg</code> → 날짜·시간 2026-08-07 07:47:05 · Cell ID는 설정한 추출 길이를 따릅니다.</div><label class="vq43-naming-samples"><span>검증할 파일명 (줄마다 하나)</span><textarea id="vq43-naming-samples" rows="4" placeholder="TAB_J1037G87P611903999_20260807074705_CRACK AN(TOP)_BLUTOL.jpg"></textarea></label><div class="vq43-naming-actions"><select id="vq43-naming-saved" aria-label="저장된 규칙">${savedNamingProfiles().map((item,index)=>'<option value="'+index+'">'+escapeHtml(item.name)+' · v'+item.version+'</option>').join('')}</select><button class="vq43-btn" data-vq-action="naming-profile-load">규칙 불러오기</button><button class="vq43-btn" data-vq-action="naming-profile-save">규칙 저장</button><button class="vq43-btn" data-vq-action="naming-profile-export">JSON 내보내기</button><button class="vq43-btn" data-vq-action="naming-profile-import">JSON 가져오기</button><input id="vq43-naming-import" type="file" accept="application/json,.json" hidden><button class="vq43-btn vq43-btn-blue" data-vq-action="naming-profile-preview">Agent로 미리보기</button></div><p class="vq43-naming-transfer-note">가져온 규칙은 현재 규칙으로 적용됩니다. 이름별 목록에 보관하려면 규칙 저장을 누르세요.</p>${namingPreviewHtml()}</section>`;
+  }
+
+
+
+  function readNamingProfileFromSettings() {
+    const current = state.namingProfile;
+    const read = (selector, fallback = '') => $(selector)?.value ?? fallback;
+    const field = (name) => {
+      const prior = current[name];
+      return {
+        mode:name === 'dateTime' ? $(`[data-naming-field="${name}"][data-naming-key="mode"]`)?.value : asRuleMode($(`[data-naming-field="${name}"][data-naming-key="mode"]`)?.value),
+        tokenIndex:read(`[data-naming-field="${name}"][data-naming-key="tokenIndex"]`, prior.tokenIndex),
+        candidateLength:name === 'cellId' ? read('[data-naming-field="cellId"][data-naming-key="candidateLength"]', prior.candidateLength) : undefined,
+        extractLength:name === 'cellId' ? read('[data-naming-field="cellId"][data-naming-key="extractLength"]', prior.extractLength) : undefined,
+        requireLetter:name === 'cellId' ? !!$('[data-naming-field="cellId"][data-naming-key="requireLetter"]')?.checked : undefined,
+        format:prior.format
+      };
+    };
+    return sanitizeNamingProfile({ id:current.id, name:read('#vq43-naming-name', current.name), delimiter:read('#vq43-naming-delimiter', current.delimiter), version:read('#vq43-naming-version', current.version), cellId:field('cellId'), dateTime:field('dateTime'), date:field('date'), time:field('time') });
+  }
+
+  function savedNamingProfiles() {
+    const items = safeJsonParse(safeStorageGet('visionqc-v4725-naming-profiles'), []);
+    return Array.isArray(items) && items.length ? items.map(sanitizeNamingProfile) : [state.namingProfile];
+  }
+
+  function loadNamingProfileFromSettings() {
+    const profile = savedNamingProfiles()[Number($('#vq43-naming-saved')?.value || 0)];
+    if (!profile) return showToast('저장된 규칙을 선택하세요.', true);
+    state.namingProfile = sanitizeNamingProfile(profile);
+    safeStorageSet(NAMING_PROFILE_KEY, JSON.stringify(state.namingProfile));
+    state.namingPreview = null; state.namingPreviewError = ''; state.dashboardDate = '';
+    rebuildModel(false); renderSettings(); bindPageControls();
+    showToast('파일명 규칙을 불러왔습니다: ' + state.namingProfile.name);
+  }
+
+  function saveNamingProfileFromSettings({ silent = false } = {}) {
+    const profiles = savedNamingProfiles();
+    state.namingProfile = readNamingProfileFromSettings();
+    safeStorageSet('visionqc-v4725-naming-profiles', JSON.stringify([
+      ...profiles.filter(profile => profile.name !== state.namingProfile.name), state.namingProfile
+    ]));
+    state.dashboardDate = '';
+    rebuildModel(false);
+    state.namingPreview = null;
+    state.namingPreviewError = '';
+    safeStorageSet(NAMING_PROFILE_KEY, JSON.stringify(state.namingProfile));
+    if (!silent) showToast('파일명 규칙을 이 브라우저에 저장했습니다.');
+    renderSettings(); bindPageControls();
+  }
+
+  function namingProfileExportPayload(profile) {
+    return {
+      format:NAMING_PROFILE_FILE_FORMAT,
+      schemaVersion:NAMING_PROFILE_FILE_SCHEMA_VERSION,
+      exportedAt:new Date().toISOString(),
+      profile:sanitizeNamingProfile(profile)
+    };
+  }
+
+  function assertNamingProfileImport(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('JSON 최상위 형식이 올바르지 않습니다.');
+    if (value.format !== NAMING_PROFILE_FILE_FORMAT) throw new Error('VisionQC 파일명 규칙 JSON이 아닙니다.');
+    if (value.schemaVersion !== NAMING_PROFILE_FILE_SCHEMA_VERSION) throw new Error(`지원하지 않는 규칙 파일 버전입니다: ${value.schemaVersion ?? '-'}`);
+    const profile = value.profile;
+    if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw new Error('규칙 데이터가 없습니다.');
+    if (typeof profile.name !== 'string' || !profile.name.trim() || profile.name.length > 80) throw new Error('규칙 이름은 1~80자로 입력하세요.');
+    if (typeof profile.delimiter !== 'string' || !profile.delimiter || profile.delimiter.length > 8) throw new Error('구분자는 1~8자로 입력하세요.');
+    const integerInRange = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+    if (!integerInRange(profile.version, 1, 9999)) throw new Error('규칙 버전은 1~9999의 정수여야 합니다.');
+    for (const key of ['cellId','dateTime','date','time']) {
+      if (!profile[key] || typeof profile[key] !== 'object' || Array.isArray(profile[key])) throw new Error(`${key} 규칙이 없습니다.`);
+    }
+    if (!['auto','token'].includes(profile.cellId.mode)) throw new Error('Cell ID 추출 방식이 올바르지 않습니다.');
+    if (!['compact','split','token','legacy'].includes(profile.dateTime.mode)) throw new Error('날짜·시간 추출 방식이 올바르지 않습니다.');
+    if (!['auto','token'].includes(profile.date.mode) || !['auto','token'].includes(profile.time.mode)) throw new Error('이전 날짜·시간 추출 방식이 올바르지 않습니다.');
+    for (const key of ['cellId','dateTime','date','time']) {
+      if (!integerInRange(profile[key].tokenIndex, 1, 999)) throw new Error(`${key} 토큰 번호는 1~999의 정수여야 합니다.`);
+    }
+    if (!integerInRange(profile.cellId.candidateLength, 1, 256) || !integerInRange(profile.cellId.extractLength, 1, 256)) throw new Error('Cell ID 길이는 1~256의 정수여야 합니다.');
+    if (profile.cellId.extractLength > profile.cellId.candidateLength) throw new Error('Cell ID 추출 길이는 후보 전체 길이보다 클 수 없습니다.');
+    if (typeof profile.cellId.requireLetter !== 'boolean') throw new Error('Cell ID 영문 포함 설정이 올바르지 않습니다.');
+    return sanitizeNamingProfile(profile);
+  }
+
+  function safeNamingProfileFileName(profile) {
+    const base = String(profile?.name || 'naming-profile').trim().replace(/[<>:"/\\|?*\u0000-\u001F]+/g, '_').replace(/[. ]+$/g, '').slice(0, 80) || 'naming-profile';
+    return `VisionQC_${base}_v${profile.version}.json`;
+  }
+
+  function exportNamingProfileFromSettings() {
+    const profile = readNamingProfileFromSettings();
+    const blob = new Blob([JSON.stringify(namingProfileExportPayload(profile), null, 2)], { type:'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = safeNamingProfileFileName(profile);
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    showToast('현재 파일명 규칙 JSON 다운로드를 시작했습니다.');
+  }
+
+  async function importNamingProfileFile(input) {
+    const file = input?.files?.[0];
+    if (!file) return;
+    try {
+      if (file.size > 256 * 1024) throw new Error('규칙 JSON 파일은 256 KB 이하여야 합니다.');
+      const profile = assertNamingProfileImport(JSON.parse((await file.text()).replace(/^\uFEFF/, '')));
+      state.namingProfile = profile;
+      safeStorageSet(NAMING_PROFILE_KEY, JSON.stringify(profile));
+      state.namingPreview = null; state.namingPreviewError = ''; state.dashboardDate = '';
+      rebuildModel(false); renderSettings(); bindPageControls();
+      showToast(`파일명 규칙을 가져왔습니다: ${profile.name}`);
+    } catch (error) {
+      showToast('파일명 규칙을 가져오지 못했습니다: ' + (error?.message || error), true);
+    } finally {
+      if (input?.isConnected) input.value = '';
+    }
+  }
+
+  async function previewNamingProfile() {
+    const profile = readNamingProfileFromSettings();
+    const raw = $('#vq43-naming-samples')?.value || '';
+    const fileNames = raw.split(/\r?\n/).map((value) => value.trim()).filter(Boolean).slice(0, 200);
+    state.namingProfile = profile;
+    state.dashboardDate = ''; rebuildModel(false);
+    safeStorageSet(NAMING_PROFILE_KEY, JSON.stringify(profile));
+    state.namingPreview = null;
+    state.namingPreviewError = '';
+    if (!fileNames.length) {
+      state.namingPreviewError = '미리보기할 파일명을 한 줄 이상 입력하세요.';
+      renderSettings(); bindPageControls();
+      return;
+    }
+    try {
+      const response = await agentFetch('/api/naming/preview', { method:'POST', timeout:30000, body:{ profile, fileNames } });
+      if (!response?.ok) throw new Error(response?.error || '규칙 검증에 실패했습니다.');
+      state.namingPreview = response;
+    } catch (error) {
+      state.namingPreviewError = `Local Agent 미리보기: ${error.message || error}`;
+    }
+    renderSettings(); bindPageControls();
+  }
+
+  function renderSettings() {
+    const model = state.model || { uniqueCellCount:0, misses:[], duplicates:[] };
+    const positions = positionNames();
+    const warningList = [...state.restoreWarnings, ...positions.flatMap((position) => (state.resultInputs[position]?.warnings || []).map((warning) => `${position}: ${warning}`)), ...state.ngWarnings];
+    const ngCounts = Object.fromEntries(positions.map((position) => [position, state.ngImages.filter((image) => image.position === position).length]));
+    const positionRows = positionDefs().map(def => `<div class="vq43-position-config-row"><input data-position-name-key="${escapeHtml(def.key)}" value="${escapeHtml(def.name)}" aria-label="Position 이름"><span class="vq43-position-sync-note">Simulation · Main · Analysis · NG 경로 공통</span><button class="vq43-icon-btn" data-vq-action="position-remove" data-position-key="${escapeHtml(def.key)}" title="Position 제거" ${positionDefs().length<=1?'disabled':''}>×</button></div>`).join('');
+    const ngRows = positions.map(position => {
+      const count = ngCounts[position] || 0;
+      const loading = state.loading === `ng:${position}`;
+      const folder = state.ngFolderNames[position] || (count ? `${state.ngRootName || '선택된 루트'} / ${position}` : '폴더 미입력');
+      return `<div class="vq43-ng-position-row" data-vq-position="${escapeHtml(position)}"><div class="vq43-position-label">${escapeHtml(position)}</div><div><div class="vq43-input-name">${escapeHtml(folder)}</div><div class="vq43-input-meta">실제 NG 이미지 ${numberText(count)}개</div></div><button class="vq43-btn vq43-btn-amber" data-vq-action="choose-ng-position" ${state.loading?'disabled':''}>${loading?'읽는 중...':count?'폴더 추가':'폴더 선택'}</button><button class="vq43-btn" data-vq-action="choose-ng-csv" ${state.loading?'disabled':''}>Cell ID CSV</button>${count||state.ngFolderNames[position]?'<button class="vq43-icon-btn" data-vq-action="remove-ng-position" title="해당 Position NG 경로 제거">×</button>':'<span></span>'}</div>`;
+    }).join('');
+    $('#vq43-page').innerHTML = `
+      <div class="vq43-content"><div class="vq43-topline"><div><div class="vq43-eyebrow" style="color:#22d3ee">Input & Configuration</div><h1 class="vq43-title">분석 Input 설정</h1><p class="vq43-subtitle">Position 목록은 Simulation · Main · Analysis · 실제 NG 경로에 공통 적용됩니다.</p></div><button class="vq43-btn vq43-btn-red" data-vq-action="clear-inputs">Input 전체 초기화</button></div>
+        ${namingProfileCardHtml()}
+        <section class="vq43-settings-card"><div class="vq43-settings-title"><span class="vq43-settings-icon cyan">${railIconSvg('settings')}</span><div><h3>1. Position 구성</h3><p>이름 변경/추가/삭제 시 모든 분석·시뮬레이션 화면에 동일하게 반영됩니다.</p></div></div><div class="vq43-position-config-list">${positionRows}</div><div class="vq43-position-add-row"><input id="vq43-new-position-name" placeholder="예: CA(MID), AN(SIDE), CUSTOM-01"><button class="vq43-btn vq43-btn-blue" data-vq-action="position-add">+ Position 추가</button></div></section>
+        <section class="vq43-settings-card"><div class="vq43-settings-title"><span class="vq43-settings-icon">▦</span><div><h3>1. Position별 시뮬레이션 결과 파일</h3><p>CSV 또는 XLSX · Cell ID, Total_result, Tool_result, Tool_score 열 자동 인식</p></div></div><div class="vq43-input-list">${positions.map(resultInputRow).join('')}</div></section>
+        <section class="vq43-settings-card"><div class="vq43-settings-title"><span class="vq43-settings-icon amber">▣</span><div><h3>2. 실제 최종 NG 이미지 경로</h3><p>각 Position별 폴더를 독립적으로 선택/교체할 수 있습니다. 전체 루트를 한 번에 읽는 기존 방식도 유지합니다.</p></div><button class="vq43-btn vq43-btn-amber" data-vq-action="choose-ng-folder" ${state.loading?'disabled':''}>${state.loading==='ng'?'◌ 전체 루트 읽는 중...':'▣ 전체 NG 루트 선택'}</button></div><div class="vq43-ng-position-list">${ngRows}</div></section>
+        <section class="vq43-settings-card"><div class="vq43-settings-title"><span class="vq43-settings-icon green">✓</span><div><h3>분석 준비 상태</h3><p>현재 입력 데이터의 집계 결과</p></div></div><div class="vq43-ready-grid"><div><span>결과 Position</span><b>${positions.filter((position)=>state.resultInputs[position]).length} / ${positions.length}</b></div><div><span>고유 Cell</span><b>${numberText(model.uniqueCellCount)}</b></div><div><span>실제 NG 고유값</span><b>${numberText(model.actualUniqueCount || 0)}</b></div><div><span>CSV 매칭</span><b class="vq43-blue">${numberText(model.matchedActualCount || 0)}</b></div><div><span>미매칭</span><b class="vq43-red">${numberText(model.unmatchedActualCount || 0)}</b></div><div><span>미검</span><b class="vq43-amber">${numberText(analysisMissCount(model))}</b></div></div>${model.actualUniqueCount ? matchDiagnostic(model) : ''}</section>
+        <section class="vq43-settings-card"><div class="vq43-settings-title"><span class="vq43-settings-icon green">▤</span><div><h3>SQLite 분석 이력</h3><p>CSV 분석 결과를 명시적으로 영구 저장합니다. 원본 이미지 파일은 복사하지 않고 FullPath·Cell ID·결과·Tool Score·파일명 규칙만 보관합니다.</p></div><button class="vq43-btn vq43-btn-green" data-vq-action="save-csv-history" ${state.historyImporting || !(state.remoteAnalysis?analysisRecordCount(state.model):Object.values(state.resultInputs || {}).some(input=>input?.rows?.length))?'disabled':''}>${state.historyImporting?'SQLite 저장 중...':'현재 CSV 이력 저장'}</button></div></section>
+        ${(warningList.length || (model.duplicateCount ?? model.duplicates.length)) ? `<section class="vq43-warning"><strong>⚠ 확인 필요</strong>${warningList.map((warning)=>`<div>• ${escapeHtml(warning)}</div>`).join('')}${(model.duplicateCount ?? model.duplicates.length)?`<div>• 중복 Cell ID + Position ${numberText((model.duplicateCount ?? model.duplicates.length))}건: 하나라도 NG이면 NG로 통합하고 Score 원본 행은 유지합니다.</div>`:''}</section>`:''}
+      </div>`;
+  }
+
+  function resultInputRow(position) {
+    const input = state.resultInputs[position], loading = state.loading === `result:${position}`;
+    const meta=input?.remote?`${numberText(input.rowCount)}행 · Agent 분석 · Tool ${state.model?.positionToolSummaries?.find(p=>p.position===position)?.tools.length||0}개`:`${numberText(input?.rows.length||0)}행 · ${formatBytes(input?.fileSize||0)} · Tool ${Object.keys(input?.rows[0]?.tools || {}).length}개`;
+    return `<div class="vq43-input-row" data-vq-position="${position}"><div class="vq43-position-label">${position}</div><div>${input?`<div class="vq43-input-name">${escapeHtml(input.fileName)}</div><div class="vq43-input-meta">${meta}</div>`:'<div class="vq43-input-name" style="color:#475569">결과 파일 미입력</div>'}</div><div style="display:flex;gap:6px"><button class="vq43-btn vq43-btn-blue" data-vq-action="choose-result" ${state.loading?'disabled':''}>${loading?'읽는 중...':input?'교체':'파일 선택'}</button><button class="vq43-btn" data-vq-action="choose-result-excel" ${state.loading?'disabled':''} title="Excel 브라우저 분석 (50MB 이하)">Excel</button></div>${input?'<button class="vq43-icon-btn" data-vq-action="remove-result" title="제거">×</button>':'<span></span>'}</div>`;
+  }
+
+  function resetChartModalView() {
+    state.chartModalZoom = 1;
+    state.chartModalPanX = 0;
+    state.chartModalPanY = 0;
+    state.chartModalDragging = false;
+    applyChartModalTransform();
+  }
+
+  function applyChartModalTransform() {
+    const canvas = $('#vq43-chart-modal-canvas');
+    const indicator = $('#vq43-chart-modal-zoom-value');
+    if (canvas) canvas.style.transform = `translate(${state.chartModalPanX}px, ${state.chartModalPanY}px) scale(${state.chartModalZoom})`;
+    if (indicator) indicator.textContent = `${Math.round(state.chartModalZoom * 100)}%`;
+  }
+
+  function openChartModal() {
+    if (!state.analysisPoints.length) return showToast('확대할 Score 데이터가 없습니다.', true);
+    resetChartModalView();
+    renderChartModal();
+  }
+
+  function renderChartModal() {
+    const modal = $('#vq43-chart-modal');
+    const points = state.analysisPoints;
+    if (!modal || !points.length) return;
+    modal.innerHTML = `<div class="vq43-chart-modal-card"><div class="vq43-chart-modal-head"><div><small>Expanded Score Chart</small><strong>${escapeHtml(state.analysisPosition === 'ALL' ? '전체 Position' : state.analysisPosition)} · ${escapeHtml(state.analysisTool)}</strong></div><div><span id="vq43-chart-modal-zoom-value">100%</span><button type="button" data-vq-action="chart-modal-reset">원위치</button><button type="button" class="vq43-close" data-vq-action="close-chart-modal">×</button></div></div><div id="vq43-chart-modal-viewport" class="vq43-chart-modal-viewport"><div id="vq43-chart-modal-canvas" class="vq43-chart-modal-canvas">${scatterSvg(points,{width:1800,height:720,large:true,interactive:true})}</div><div class="vq43-chart-modal-help">휠: 확대/축소 · 빈 공간 드래그: 이동 · 점 클릭: 실제 NG 이미지 보기</div><div id="vq43-chart-tooltip" class="vq43-chart-tooltip"></div></div></div>`;
+    modal.classList.add('open');
+    applyChartModalTransform();
+    bindChartModalControls();
+  }
+
+  function bindChartModalControls() {
+    const modal = $('#vq43-chart-modal');
+    const viewport = $('#vq43-chart-modal-viewport');
+    const canvas = $('#vq43-chart-modal-canvas');
+    const tooltip = $('#vq43-chart-tooltip');
+    if (!modal || !viewport || !canvas) return;
+    modal.querySelector('[data-vq-action="close-chart-modal"]')?.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); closeChartModal(); });
+    modal.querySelector('[data-vq-action="chart-modal-reset"]')?.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); resetChartModalView(); });
+    modal.querySelector('.vq43-chart-modal-card')?.addEventListener('click', (event) => event.stopPropagation());
+    modal.onclick = (event) => { if (event.target === modal) closeChartModal(); };
+    viewport.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      const rect = viewport.getBoundingClientRect();
+      const px = event.clientX - rect.left;
+      const py = event.clientY - rect.top;
+      const previous = state.chartModalZoom;
+      const next = Math.max(0.75, Math.min(5, previous * (event.deltaY < 0 ? 1.14 : 1 / 1.14)));
+      state.chartModalPanX = px - (px - state.chartModalPanX) * (next / previous);
+      state.chartModalPanY = py - (py - state.chartModalPanY) * (next / previous);
+      state.chartModalZoom = next;
+      applyChartModalTransform();
+    }, { passive:false });
+    viewport.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || event.target.closest?.('.vq43-scatter-point') || event.target.closest?.('button')) return;
+      state.chartModalDragging = true;
+      state.chartModalDragStartX = event.clientX - state.chartModalPanX;
+      state.chartModalDragStartY = event.clientY - state.chartModalPanY;
+      viewport.setPointerCapture?.(event.pointerId);
+      viewport.classList.add('dragging');
+    });
+    viewport.addEventListener('pointermove', (event) => {
+      if (!state.chartModalDragging) return;
+      state.chartModalPanX = event.clientX - state.chartModalDragStartX;
+      state.chartModalPanY = event.clientY - state.chartModalDragStartY;
+      applyChartModalTransform();
+    });
+    const endDrag = (event) => {
+      state.chartModalDragging = false;
+      viewport.classList.remove('dragging');
+      try { viewport.releasePointerCapture?.(event.pointerId); } catch (_) { /* already released */ }
+    };
+    viewport.addEventListener('pointerup', endDrag);
+    viewport.addEventListener('pointercancel', endDrag);
+    modal.querySelectorAll('.vq43-scatter-point').forEach((dot) => {
+      const show = (event) => {
+        const point = state.analysisPointMap.get(dot.dataset.vqPointKey || '');
+        if (!point || !tooltip) return;
+        tooltip.innerHTML = `<strong>${escapeHtml(point.cellId)}</strong><span>${escapeHtml(point.position)} · ${point.result} · Score ${point.score.toFixed(4)}</span>${point.hasCsvImage?'<em>클릭하면 CSV FullPath 원본 이미지 표시</em>':point.hasActualImage?'<em>클릭하면 실제 NG 이미지 표시</em>':'<em>CSV 경로·매칭 실제 NG 이미지 없음</em>'}`;
+        tooltip.style.left = `${event.clientX - viewport.getBoundingClientRect().left + 14}px`;
+        tooltip.style.top = `${event.clientY - viewport.getBoundingClientRect().top + 14}px`;
+        tooltip.classList.add('show');
+      };
+      dot.addEventListener('pointerenter', show);
+      dot.addEventListener('pointermove', show);
+      dot.addEventListener('pointerleave', () => tooltip?.classList.remove('show'));
+      dot.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); openScorePointImage(dot.dataset.vqPointKey || ''); });
+      dot.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openScorePointImage(dot.dataset.vqPointKey || ''); } });
+    });
+  }
+
+  function closeChartModal() {
+    const modal = $('#vq43-chart-modal');
+    modal?.classList.remove('open');
+    if (modal) modal.innerHTML = '';
+    resetChartModalView();
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 ** 2) return `${(bytes/1024).toFixed(1)} KB`;
+    return `${(bytes/1024**2).toFixed(1)} MB`;
+  }
+
+  function resetModalView() {
+    state.modalZoom = 1;
+    state.modalPanX = 0;
+    state.modalPanY = 0;
+    state.modalDragging = false;
+    applyModalTransform();
+  }
+
+  function applyModalTransform() {
+    const image = $('#vq43-modal-zoom-image');
+    const indicator = $('#vq43-modal-zoom-value');
+    if (image) image.style.transform = `translate(${state.modalPanX}px, ${state.modalPanY}px) scale(${state.modalZoom})`;
+    if (indicator) indicator.textContent = `${Math.round(state.modalZoom * 100)}%`;
+  }
+
+  function bindModalImageControls() {
+    const viewport = $('#vq43-modal-viewport');
+    const image = $('#vq43-modal-zoom-image');
+    if (!viewport || !image) return;
+    viewport.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      const previous = state.modalZoom;
+      const factor = event.deltaY < 0 ? 1.16 : 1 / 1.16;
+      state.modalZoom = Math.max(1, Math.min(8, previous * factor));
+      if (state.modalZoom === 1) { state.modalPanX = 0; state.modalPanY = 0; }
+      applyModalTransform();
+    }, { passive: false });
+    viewport.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || event.target.closest?.('button')) return;
+      state.modalDragging = true;
+      state.modalDragStartX = event.clientX - state.modalPanX;
+      state.modalDragStartY = event.clientY - state.modalPanY;
+      viewport.setPointerCapture?.(event.pointerId);
+      viewport.classList.add('dragging');
+    });
+    viewport.addEventListener('pointermove', (event) => {
+      if (!state.modalDragging) return;
+      state.modalPanX = event.clientX - state.modalDragStartX;
+      state.modalPanY = event.clientY - state.modalDragStartY;
+      applyModalTransform();
+    });
+    const endDrag = (event) => {
+      state.modalDragging = false;
+      viewport.classList.remove('dragging');
+      try { viewport.releasePointerCapture?.(event.pointerId); } catch (_) { /* already released */ }
+    };
+    viewport.addEventListener('pointerup', endDrag);
+    viewport.addEventListener('pointercancel', endDrag);
+    viewport.addEventListener('dblclick', resetModalView);
+  }
+
+  async function openMissModal(key) {
+    const model = state.page === 'main' ? state.dashboardModel : state.model;
+    const misses = (model?.misses || []).filter((item) => item.position === state.selectedMissPosition);
+    const miss = misses.find((item) => item.key === key);
+    if (!miss) return;
+    if(state.remoteAnalysis&&!miss.hydrated){
+      const request=state.agentViewerRequest=(state.agentViewerRequest||0)+1;
+      try{await hydrateAgentMiss(miss);}catch(error){showToast(error.message,true);return;}
+      if(request!==state.agentViewerRequest)return;
+    }
+    state.modalMissKey = key;
+    state.modalSequence = misses.map((item) => ({ ...item, images:item.images.some(image=>!image.csvOnly) ? item.images.filter(image=>!image.csvOnly) : csvImagesForRecord(item.record), overlayImages:overlayImagesForRecord(item.record), label:'Missed Actual NG' }));
+    state.modalSequenceIndex = state.modalSequence.findIndex((item) => item.key === key);
+    state.modalSequenceKind = '미검';
+    state.modalItem = state.modalSequence[state.modalSequenceIndex];
+    state.modalIndex = 0;
+    state.modalImageView = 'source';
+    state.modalOverlayPath = '';
+    resetModalView();
+    renderModal();
+  }
+
+  function viewerImagePathKey(image) {
+    return String(image?.fullPath || image?.relativePath || image?.name || '')
+      .trim().replace(/\//g, '\\').replace(/\\+/g, '\\').toLowerCase();
+  }
+
+  function viewerImageBaseName(image) {
+    return viewerImagePathKey(image).split('\\').pop() || '';
+  }
+
+  function mergeScoreViewerImages(csvImages, actualImages) {
+    const merged = [];
+    [...(csvImages || []), ...(actualImages || []).filter(image=>!image.csvOnly)].forEach((candidate) => {
+      const candidateView = candidate?.viewKind === 'crop' ? 'crop' : 'source';
+      const candidatePath = viewerImagePathKey(candidate);
+      const candidateName = viewerImageBaseName(candidate);
+      const index = merged.findIndex((existing) => {
+        const existingView = existing?.viewKind === 'crop' ? 'crop' : 'source';
+        if (existingView !== candidateView) return false;
+        const existingPath = viewerImagePathKey(existing);
+        const bothAbsolute = csvFullPathValue(existingPath) && csvFullPathValue(candidatePath);
+        return !!candidatePath && (existingPath === candidatePath || (!bothAbsolute && !!candidateName && viewerImageBaseName(existing) === candidateName));
+      });
+      if (index < 0) {
+        merged.push({ ...candidate, viewKind:candidateView });
+        return;
+      }
+      const existing = merged[index];
+      merged[index] = {
+        ...existing,
+        ...candidate,
+        viewKind:candidateView,
+        fullPath:existing.fullPath || candidate.fullPath || '',
+        relativePath:existing.relativePath || candidate.relativePath || candidate.fullPath || '',
+        historyLookupPath:existing.historyLookupPath || candidate.historyLookupPath || '',
+        name:existing.name || candidate.name || '',
+        key:candidate.key || existing.key,
+        file:candidate.file || existing.file,
+        fileHandle:candidate.fileHandle || existing.fileHandle,
+        rootHandleKey:candidate.rootHandleKey || existing.rootHandleKey,
+        actualNg:Boolean(existing.actualNg || candidate.actualNg)
+      };
+    });
+    return merged;
+  }
+
+  function scorePointMedia(point) {
+    const grouped = state.model?.recordMap.get(point?.recordKey);
+    if (!grouped) return null;
+    const source = grouped.sourceRows?.[point.sourceRowIndex];
+    if (!source) return null;
+    // A plotted observation must never borrow another image's score or overlay.
+    const record = { ...grouped, sourceRows:[source], tools:source.tools, totalResult:source.totalResult };
+    const csvImages = csvImagesForRecord(record);
+    const candidates = state.model?.actualMap.get(point.recordKey) || [];
+    const actualImages = candidates.filter(image => csvImages.some(csv => viewerImagePathKey(csv) === viewerImagePathKey(image)) ||
+      (grouped.sourceRows.length === 1 && candidates.length === 1 && (!csvImages.length || viewerImageBaseName(csvImages[0]) === viewerImageBaseName(image))));
+    return {
+      record,
+      csvImages,
+      actualImages,
+      images:mergeScoreViewerImages(csvImages, actualImages),
+      overlayImages:overlayImagesForRecord(record)
+    };
+  }
+
+  async function hydrateAgentScorePoint(point) {
+    const remote=state.remoteAnalysis;if(!remote||point.hydrated)return;
+    const page=(await analysisApi('detail',{analysisId:remote.analysisId,day:String(point.captureTimestamp||'').slice(0,10),cellId:point.cellId,position:point.position,afterId:Number(point.imageId)-1,pageSize:1})).page;
+    if(state.remoteAnalysis!==remote||!state.analysisPointMap.has(point.key))return;
+    const source=page?.records?.find(row=>Number(row.imageId)===Number(point.imageId));
+    if(!source)throw new Error('선택한 검사 원본을 찾지 못했습니다. 분석을 다시 조회하세요.');
+    source.tools=Object.fromEntries((source.tools||[]).map(tool=>[tool.tool,tool]));
+    state.model.recordMap.set(point.recordKey,{key:point.recordKey,cellId:point.cellId,position:point.position,tools:source.tools,sourceRows:[source],totalResult:source.totalResult});
+    state.model.actualMap.set(point.recordKey,state.ngImages.filter(image=>image.position===point.position&&image.cellId===point.cellId&&(image.csvOnly||dashboardDateForImage(image)===String(point.captureTimestamp||'').slice(0,10))));
+    point.hydrated=true;
+  }
+
+  async function openScorePointImage(pointKey, options = {}) {
+    const point = state.analysisPointMap.get(pointKey);
+    if (!point) return;
+    if(state.remoteAnalysis&&!point.hydrated){
+      const request=state.agentViewerRequest=(state.agentViewerRequest||0)+1;
+      try{await hydrateAgentScorePoint(point);}catch(error){showToast(error.message,true);return;}
+      if(request!==state.agentViewerRequest)return;
+    }
+    const media = scorePointMedia(point);
+    if (!media) return;
+    const { record, csvImages, images, overlayImages } = media;
+    if (!images.length && !overlayImages.length) return showToast('CSV FullPath, 실제 NG 이미지 또는 Heatmap Overlay가 없습니다.', true);
+    const preserveView = !!options.preserveView;
+    const previousView = state.modalImageView;
+    const previousOverlay = state.modalItem?.overlayImages?.find((item) => item.fullPath === state.modalOverlayPath);
+    const pointIndex = state.analysisPoints.findIndex((candidate) => candidate.key === point.key);
+    const modalKey = `score:${point.key}`;
+    state.modalMissKey = null;
+    state.modalItem = { key:modalKey, scorePointKey:point.key, scorePointIndex:pointIndex, cellId: point.cellId, position: point.position, record, images, overlayImages, label: csvImages.length ? '검사 원본 이미지' : 'Actual NG Image' };
+    state.modalIndex = 0;
+    state.modalImageView = preserveView && previousView === 'crop' && images.some((image) => image.viewKind === 'crop') ? 'crop' : 'source';
+    const matchingOverlay = preserveView && previousOverlay
+      ? overlayImages.find((overlay) => overlay.toolName === previousOverlay.toolName)
+      : null;
+    state.modalOverlayPath = matchingOverlay?.fullPath || (images.length ? '' : (overlayImages[0]?.fullPath || ''));
+    if (!preserveView) resetModalView();
+    renderModal();
+    if (!overlayImages.length) hydrateModalOverlaysFromHistory(record, modalKey);
+  }
+
+  function csvImagesForRecord(record) {
+    const sourcePaths = new Set();
+    const cropPaths = new Set();
+    const images = [];
+    (record?.sourceRows || []).forEach((row) => {
+      const storedSourcePath = String(row.originalFullPath || row.fullPath || '').trim();
+      const sourcePath = originalPathForViewer(storedSourcePath);
+      const cropPath = String(row.processedPath || '').trim();
+      if (sourcePath && !sourcePaths.has(sourcePath.toLowerCase())) {
+        sourcePaths.add(sourcePath.toLowerCase());
+        images.push({ fullPath:sourcePath, relativePath:sourcePath, historyLookupPath:storedSourcePath, name:sourcePath.split(/[\\/]/).pop() || sourcePath, kind:'원본', viewKind:'source' });
+      }
+      if (cropPath && cropPath.toLowerCase() !== sourcePath.toLowerCase() && !cropPaths.has(cropPath.toLowerCase())) {
+        cropPaths.add(cropPath.toLowerCase());
+        images.push({ fullPath:cropPath, relativePath:cropPath, name:cropPath.split(/[\\/]/).pop() || cropPath, kind:'Crop', viewKind:'crop' });
+      }
+    });
+    return images;
+  }
+
+  function configuredOriginalImageRootsForViewer() {
+    const form = ensureSimulationForm();
+    const roots = [];
+    const seen = new Set();
+    const addAll = (items) => normalizeImageRoots(items, '').forEach((path) => {
+      const normalized = String(path || '').trim().replace(/[\\/]+$/, '');
+      const key = normalized.toLowerCase();
+      if (!normalized || seen.has(key)) return;
+      seen.add(key);
+      roots.push(normalized);
+    });
+    addAll(form.integrated?.keywordInputRoots || form.integrated?.keywordInputRoot || '');
+    addAll(form.green?.keywordInputRoots || form.green?.keywordInputRoot || '');
+    Object.values(form.positions || {}).forEach((position) => {
+      addAll(imageRootsForPosition(position, 'blueImageRoot'));
+      addAll(imageRootsForPosition(position, 'greenImageRoot'));
+    });
+    return roots;
+  }
+
+  function inputRootTagForViewer(inputRoot, index) {
+    const normalized = String(inputRoot || '').trim().replace(/[\\/]+$/, '');
+    const name = (normalized.split(/[\\/]/).pop() || 'Root').replace(/[<>:"/\\|?*]/g, '_');
+    return `Source_${String(index + 1).padStart(2, '0')}_${name || 'Root'}`;
+  }
+
+  function originalPathForViewer(path) {
+    const storedPath = String(path || '').trim();
+    if (!storedPath || !/[\\/]_?VisionQC_(?:Integrated_Images|BlueCrop_Temp)[\\/]/i.test(storedPath)) return storedPath;
+    const parts = storedPath.replace(/\//g, '\\').split('\\').filter(Boolean);
+    const sourceIndex = parts.findIndex((part) => /^Source_\d{2}_/i.test(part));
+    if (sourceIndex < 0 || sourceIndex >= parts.length - 1) return storedPath;
+    const tag = parts[sourceIndex].toLowerCase();
+    const roots = configuredOriginalImageRootsForViewer();
+    const rootIndex = roots.findIndex((root, index) => inputRootTagForViewer(root, index).toLowerCase() === tag);
+    if (rootIndex < 0) return storedPath;
+    const root = roots[rootIndex];
+    return `${root}\\${parts.slice(sourceIndex + 1).join('\\')}`;
+  }
+
+  function modalImagesForView(miss, view = state.modalImageView) {
+    const images = Array.isArray(miss?.images) ? miss.images : [];
+    return images.filter((image) => view === 'crop' ? image?.viewKind === 'crop' : image?.viewKind !== 'crop');
+  }
+
+  function overlayImagesForRecord(record) {
+    const seen = new Set();
+    const tools = record?.tools || record?.Tools || {};
+    return Object.entries(tools).map(([name, tool]) => {
+      const fullPath = String(tool?.overlayPath ?? tool?.OverlayPath ?? '').trim();
+      const toolName = String(tool?.tool ?? tool?.Tool ?? name).trim() || 'Green Tool';
+      if (!fullPath || seen.has(fullPath.toLowerCase())) return null;
+      seen.add(fullPath.toLowerCase());
+      return { fullPath, relativePath:fullPath, name:`${toolName} Heatmap Overlay`, kind:'Heatmap Overlay', toolName };
+    }).filter(Boolean);
+  }
+  async function hydrateModalOverlaysFromHistory(record, modalKey) {
+    const image = csvImagesForRecord(record)[0];
+    const fullPath = image?.historyLookupPath || image?.fullPath || '';
+    if (!fullPath) return;
+    const source = record.sourceRows?.length === 1 ? record.sourceRows[0] : null;
+    const captureDate = source ? dashboardDateForRow(source) : '';
+    try {
+      const data = await agentFetch('/api/history/search', {
+        method:'POST', timeout:30000,
+        body:{ fullPath, position:record.position || '', workspaceKey:source?.workspaceKey || '', fromDate:captureDate, toDate:captureDate, sourceTypes:PERSISTED_HISTORY_SOURCE_TYPES, page:1, pageSize:10 }
+      });
+      if (!data?.ok || state.modalItem?.key !== modalKey) return;
+      const item = (data.items || []).find((candidate) => {
+        if (String(candidate.fullPath || '').toLowerCase() !== fullPath.toLowerCase()) return false;
+        // Same path can have results from several Workspaces/runs. Never attach a different observation's overlay.
+        return !source || Object.values(source.tools || {}).every(tool => {
+          if (!Number.isFinite(tool.score)) return true;
+          const saved = (candidate.tools || []).find(other => other.tool === tool.tool);
+          return saved && Number.isFinite(saved.score) && Math.abs(saved.score - tool.score) <= 0.000001 && normalizeResult(saved.result) === tool.result;
+        });
+      });
+      const overlays = (item?.tools || []).filter((tool) => tool.overlayPath).map((tool) => ({
+        fullPath:String(tool.overlayPath), relativePath:String(tool.overlayPath), name:`${tool.tool} Heatmap Overlay`, kind:'Heatmap Overlay', toolName:String(tool.tool || 'Green Tool')
+      }));
+      if (!overlays.length) return;
+      state.modalItem.overlayImages = overlays;
+      renderModal();
+    } catch (_) {
+      // CSV 단독 분석처럼 SQLite 연결이 없는 경우에도 기존 이미지 확인 기능은 그대로 유지한다.
+    }
+  }
+
+
+  function modalImageSwitcherHtml(sourceImages, cropImages, overlayImages, selectedOverlay) {
+    if (!sourceImages.length && !cropImages.length && !overlayImages.length) return '';
+    const original = '<button type="button" data-vq-action="modal-original-image" class="' + (!selectedOverlay && state.modalImageView === 'source' ? 'active' : '') + '" ' + (sourceImages.length ? '' : 'disabled') + '>원본</button>';
+    const crop = cropImages.length ? '<button type="button" data-vq-action="modal-crop-image" class="' + (!selectedOverlay && state.modalImageView === 'crop' ? 'active' : '') + '">Crop</button>' : '';
+    const overlays = overlayImages.map((overlay) => '<button type="button" data-vq-action="modal-overlay-image" data-vq-modal-overlay="' + escapeHtml(overlay.fullPath) + '" class="' + (selectedOverlay?.fullPath === overlay.fullPath ? 'active' : '') + '">' + escapeHtml(overlay.toolName || 'Tool') + ' Heatmap</button>').join('');
+    return '<div class="vq43-modal-image-switcher">' + original + crop + overlays + '</div>';
+  }
+
+  function renderModal() {
+    const modal = $('#vq43-modal');
+    const miss = state.modalItem;
+    if (!miss) return closeModal();
+    if (state.modalUrl?.startsWith('blob:')) URL.revokeObjectURL(state.modalUrl);
+    const overlayImages = Array.isArray(miss.overlayImages) ? miss.overlayImages : [];
+    const selectedOverlay = overlayImages.find((candidate) => candidate.fullPath === state.modalOverlayPath);
+    const sourceImages = modalImagesForView(miss, 'source');
+    const cropImages = modalImagesForView(miss, 'crop');
+    if (!selectedOverlay && state.modalImageView === 'crop' && !cropImages.length) state.modalImageView = 'source';
+    const displayImages = selectedOverlay ? [selectedOverlay] : modalImagesForView(miss);
+    state.modalIndex = Math.max(0, Math.min(Math.max(0, displayImages.length - 1), state.modalIndex));
+    const image = displayImages[selectedOverlay ? 0 : state.modalIndex];
+    if (!image) return showToast('표시할 이미지가 없습니다.', true);
+    const agentImage = !!image?.fullPath && !image?.file;
+    const handleImage = !!image?.fileHandle && !image?.file;
+    state.modalUrl = image?.file ? URL.createObjectURL(image.file) : '';
+    state.modalImageRequestKey = `${Date.now()}-${state.modalIndex}-${Math.random().toString(36).slice(2, 8)}`;
+    const modalImageRequestKey = state.modalImageRequestKey;
+    const scores = Object.values(miss.record?.tools || {}).map((tool) => `<span class="vq43-score-chip">${escapeHtml(tool.tool)}: <b style="color:${tool.result==='NG'?'#f87171':'#34d399'}">${tool.result}</b> <b>${scoreText(tool.representativeScore ?? tool.score)}</b></span>`).join('');
+    const switcher = modalImageSwitcherHtml(sourceImages, cropImages, overlayImages, selectedOverlay);
+    const heatmapCreate = '';
+    const navigationImages = selectedOverlay ? overlayImages : displayImages;
+    const navigationIndex = selectedOverlay ? Math.max(0, overlayImages.findIndex((candidate) => candidate.fullPath === selectedOverlay.fullPath)) : state.modalIndex;
+    const scorePointIndex = Number.isInteger(miss.scorePointIndex) ? miss.scorePointIndex : -1;
+    const scorePointCount = scorePointIndex >= 0 ? state.analysisPoints.length : 0;
+    const scoreNavigation = scorePointCount > 1 || (scorePointIndex>=0 && state.remoteAnalysis?.scores?.stats.total.count>1);
+    const sequenceCount = Array.isArray(state.modalSequence) ? state.modalSequence.length : 0;
+    const sequenceIndex = Number(state.modalSequenceIndex);
+    const sequenceNavigation = scorePointIndex < 0 && sequenceIndex>=0 && (sequenceCount>1 || !!state.remoteAnalysis?.missPage?.hasMore || !!state.remoteAnalysis?.missCursors?.length);
+    const mediaPrevious = navigationIndex > 0;
+    const mediaNext = navigationIndex < navigationImages.length - 1;
+    const countText = scorePointIndex >= 0
+      ? ('Score ' + ((state.remoteAnalysis?.scores?.offset||0) + scorePointIndex + 1) + ' / ' + (state.remoteAnalysis?.scores?.stats.total.count||scorePointCount))
+      : (sequenceNavigation ? `${state.modalSequenceKind} ${sequenceIndex + 1} / ${sequenceCount} · ` : '') + (selectedOverlay ? ('Heatmap ' + (navigationIndex + 1) + ' / ' + overlayImages.length) : ((state.modalIndex+1) + ' / ' + displayImages.length));
+    const showNavigation = scoreNavigation || sequenceNavigation || navigationImages.length > 1;
+    const previousDisabled = scoreNavigation ? scorePointIndex <= 0&&!state.remoteAnalysis?.scores?.offset : (!mediaPrevious && (!sequenceNavigation || sequenceIndex <= 0)&&!state.remoteAnalysis?.missCursors?.length&&!miss.detailCursors?.length);
+    const nextDisabled = scoreNavigation ? scorePointIndex >= scorePointCount - 1&&!state.remoteAnalysis?.scores?.page.hasMore : (!mediaNext && (!sequenceNavigation || sequenceIndex >= sequenceCount - 1)&&!state.remoteAnalysis?.missPage?.hasMore&&!miss.detailPage?.hasMore);
+    const canMoveActualNg = !selectedOverlay && !!image.actualNg && !!image.fileHandle && !!image.rootHandleKey;
+    const moveButton = canMoveActualNg ? '<button type="button" class="vq43-modal-delete" data-vq-action="modal-move-delet">이미지 제외</button>' : '';
+    modal.innerHTML = `<div class="vq43-modal-card"><div class="vq43-modal-head"><div><small>${escapeHtml(miss.label || 'Actual NG Image')}</small><strong>${escapeHtml(miss.cellId)} · ${miss.position}</strong></div><div class="vq43-modal-head-actions">${moveButton}<button class="vq43-close" data-vq-action="close-modal">×</button></div></div>${switcher}${heatmapCreate}<div class="vq43-modal-image" id="vq43-modal-viewport"><div class="vq43-modal-media-layer"><img id="vq43-modal-zoom-image" draggable="false" src="${state.modalUrl}" alt="${escapeHtml(image.file?.name || image.name || image.relativePath)}"></div><div class="vq43-modal-zoom-tools"><span id="vq43-modal-zoom-value">100%</span><button data-vq-action="modal-reset">원위치</button></div><div class="vq43-modal-help">마우스 휠: 확대/축소 · 드래그: 이동 · 더블클릭: 원위치</div>${showNavigation?`<button class="vq43-modal-nav prev" data-vq-action="modal-prev" ${previousDisabled?'disabled':''}>‹</button><button class="vq43-modal-nav next" data-vq-action="modal-next" ${nextDisabled?'disabled':''}>›</button>`:''}</div><div class="vq43-modal-foot"><div class="vq43-modal-path"><span>${escapeHtml(image.relativePath)}</span><b>${countText}</b></div><div class="vq43-modal-scores">${scores}</div></div></div>`;
+    modal.classList.add('open');
+    applyModalTransform();
+    bindModalImageControls();
+    if (agentImage) loadModalImageFromAgent(image, modalImageRequestKey);
+    else if (handleImage) loadModalImageFromHandle(image, modalImageRequestKey);
+
+    // 모달 버튼은 body 이벤트 위임을 사용하지 않고 직접 연결합니다.
+    // 이미지 드래그의 pointer capture와 무관하게 X/이전/다음/원위치가 동작합니다.
+    modal.querySelector('[data-vq-action="close-modal"]')?.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      closeModal();
+    });
+    modal.querySelector('[data-vq-action="modal-reset"]')?.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      resetModalView();
+    });
+    modal.querySelector('[data-vq-action="modal-move-delet"]')?.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      moveCurrentActualNgImage();
+    });
+    modal.querySelector('[data-vq-action="modal-prev"]')?.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      changeModalImage(-1);
+    });
+    modal.querySelector('[data-vq-action="modal-next"]')?.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      changeModalImage(1);
+    });
+    modal.querySelector('[data-vq-action="modal-original-image"]')?.addEventListener('click', (event) => {
+      event.preventDefault(); event.stopPropagation(); selectModalOriginalImage();
+    });
+    modal.querySelector('[data-vq-action="modal-crop-image"]')?.addEventListener('click', (event) => {
+      event.preventDefault(); event.stopPropagation(); selectModalCropImage();
+    });
+    modal.querySelectorAll('[data-vq-action="modal-overlay-image"]').forEach((button) => button.addEventListener('click', (event) => {
+      event.preventDefault(); event.stopPropagation(); selectModalOverlayImage(button.dataset.vqModalOverlay || '');
+    }));
+    modal.querySelector('.vq43-modal-card')?.addEventListener('click', (event) => event.stopPropagation());
+    modal.onclick = (event) => { if (event.target === modal) closeModal(); };
+  }
+
+  async function loadModalImageFromAgent(image, requestKey) {
+    const viewport = $('#vq43-modal-viewport');
+    if (!viewport) return;
+    const loading = document.createElement('div');
+    loading.id = 'vq43-modal-loading';
+    loading.className = 'vq43-modal-loading';
+    loading.textContent = 'Local Agent에서 이미지를 불러오는 중...';
+    viewport.appendChild(loading);
+    try {
+      const response = await agentFetch('/api/image/preview', { method:'POST', timeout:60000, body:{ imagePath:image.fullPath, maxDimension:2560 } });
+      if (state.modalImageRequestKey !== requestKey) return;
+      const target = $('#vq43-modal-zoom-image');
+      if (!target) return;
+      if (!response?.ok || !response?.dataUrl) throw new Error(response?.error || '이미지 미리보기 데이터가 없습니다.');
+      target.src = response.dataUrl || '';
+      target.alt = image.name || image.fullPath;
+      loading.remove();
+    } catch (error) {
+      if (state.modalImageRequestKey !== requestKey) return;
+      loading.classList.add('error');
+      loading.textContent = `이미지를 열지 못했습니다: ${error.message || error}`;
+    }
+  }
+
+  async function loadModalImageFromHandle(image, requestKey) {
+    const viewport = $('#vq43-modal-viewport');
+    if (!viewport) return;
+    const loading = document.createElement('div');
+    loading.id = 'vq43-modal-loading';
+    loading.className = 'vq43-modal-loading';
+    loading.textContent = '선택한 실제 NG 이미지를 불러오는 중...';
+    viewport.appendChild(loading);
+    try {
+      const file = await image.fileHandle.getFile();
+      if (state.modalImageRequestKey !== requestKey) return;
+      if (state.modalUrl?.startsWith('blob:')) URL.revokeObjectURL(state.modalUrl);
+      state.modalUrl = URL.createObjectURL(file);
+      const target = $('#vq43-modal-zoom-image');
+      if (!target) return;
+      target.src = state.modalUrl;
+      target.alt = file.name || image.relativePath;
+      loading.remove();
+    } catch (error) {
+      if (state.modalImageRequestKey !== requestKey) return;
+      loading.classList.add('error');
+      loading.textContent = `실제 NG 이미지를 열지 못했습니다: ${error.message || error}`;
+    }
+  }
+
+  let modalBoundaryTimer;
+  function showModalBoundary(delta) {
+    const viewport = $('#vq43-modal-viewport');
+    if (!viewport) return;
+    viewport.querySelector('.vq43-boundary')?.remove();
+    const message = document.createElement('div'); message.className = 'vq43-boundary';
+    message.textContent = delta < 0 ? '첫 이미지입니다.' : '마지막 이미지입니다.';
+    message.setAttribute('role','status');
+    message.style.cssText = 'position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:30;padding:14px 24px;border-radius:12px;background:#0b172eee;color:#fff;font-size:20px;pointer-events:none;white-space:nowrap';
+    viewport.appendChild(message); clearTimeout(modalBoundaryTimer);
+    modalBoundaryTimer=setTimeout(()=>message.remove(),1400);
+  }
+
+  function changeModalImage(delta) {
+    if (state.modalMovePending) return;
+    const miss = state.modalItem;
+    if (!miss) return;
+    if (Number.isInteger(miss.scorePointIndex)) {
+      changeScorePointImage(delta);
+      return;
+    }
+    let movedWithinItem = false;
+    if (state.modalOverlayPath) {
+      const overlays = Array.isArray(miss.overlayImages) ? miss.overlayImages : [];
+      const current = overlays.findIndex((image) => image.fullPath === state.modalOverlayPath);
+      const next = Math.max(0, Math.min(overlays.length - 1, current + delta));
+      if (next !== current && overlays[next]?.fullPath) { state.modalOverlayPath = overlays[next].fullPath; movedWithinItem = true; }
+    } else {
+      const images = modalImagesForView(miss);
+      const next = Math.max(0, Math.min(images.length - 1, state.modalIndex + delta));
+      if (next !== state.modalIndex) { state.modalIndex = next; movedWithinItem = true; }
+    }
+    if (!movedWithinItem) { if (changeModalSequenceItem(delta)) return; showModalBoundary(delta); return; }
+    renderModal();
+  }
+
+  function changeModalSequenceItem(delta) {
+    const sequence = Array.isArray(state.modalSequence) ? state.modalSequence : [];
+    const current = Number(state.modalSequenceIndex);
+    const next = current + (delta < 0 ? -1 : 1);
+    if(state.remoteAnalysis&&state.modalSequenceKind==='미검'){
+      if(state.remoteAnalysis.missLoading)return true;
+      const item=(state.dashboardModel||state.model).misses.find(m=>m.key===state.modalMissKey);
+      const cursors=item?.detailCursors||[];
+      if(item&&!item.images.some(image=>!image.csvOnly)&&((delta>0&&item.detailPage?.hasMore)||(delta<0&&cursors.length))){
+        state.remoteAnalysis.missLoading=true;
+        const cursor=delta>0?item.detailPage.nextImageId:cursors.at(-1);
+        const nextCursors=delta>0?[...cursors,item.detailCursor]:cursors.slice(0,-1);
+        hydrateAgentMiss(item,cursor).then(async()=>{item.detailCursors=nextCursors;await openMissModal(item.key);if(delta<0){state.modalIndex=Math.max(0,modalImagesForView(state.modalItem).length-1);renderModal();}})
+          .catch(error=>showToast(error.message,true)).finally(()=>{if(state.remoteAnalysis)state.remoteAnalysis.missLoading=false;});return true;
+      }
+      if(next>=0&&next<sequence.length){openMissModal(sequence[next].key);return true;}
+      changeAgentMissPage(delta).then(changed=>{
+        if(!changed){showModalBoundary(delta);return;}
+        const rows=(state.dashboardModel||state.model).misses;
+        const item=delta<0?rows.at(-1):rows[0];if(item)openMissModal(item.key);
+      });return true;
+    }
+    if (!delta || current < 0 || next < 0 || next >= sequence.length) return false;
+    state.modalSequenceIndex = next;
+    state.modalItem = sequence[next];
+    state.modalMissKey = state.modalSequenceKind === '미검' ? state.modalItem.key : null;
+    state.modalIndex = 0;
+    state.modalImageView = 'source';
+    const sourceImages = modalImagesForView(state.modalItem, 'source');
+    state.modalOverlayPath = sourceImages.length ? '' : (state.modalItem.overlayImages?.[0]?.fullPath || '');
+    resetModalView();
+    renderModal();
+    return true;
+  }
+
+  function changeScorePointImage(delta) {
+    const currentIndex = Number(state.modalItem?.scorePointIndex);
+    if (!Number.isInteger(currentIndex) || !delta) return;
+    const direction = delta < 0 ? -1 : 1;
+    for (let index = currentIndex + direction; index >= 0 && index < state.analysisPoints.length; index += direction) {
+      const point = state.analysisPoints[index];
+      const media = scorePointMedia(point);
+      if (!state.remoteAnalysis && (!media || (!media.images.length && !media.overlayImages.length))) continue;
+      openScorePointImage(point.key, { preserveView:true });
+      return;
+    }
+    if(state.remoteAnalysis){
+      const remote=state.remoteAnalysis,view=remote.scores;
+      if((delta>0&&view?.page.hasMore)||(delta<0&&view?.offset>0)){
+        changeAgentScorePage(delta).then(()=>{const point=delta<0?state.analysisPoints.at(-1):state.analysisPoints[0];if(point)openScorePointImage(point.key,{preserveView:true});});return;
+      }
+    }
+    showModalBoundary(delta);
+  }
+
+  function selectModalOriginalImage() {
+    if (!modalImagesForView(state.modalItem, 'source').length) return;
+    state.modalOverlayPath = '';
+    state.modalImageView = 'source';
+    state.modalIndex = 0;
+    renderModal();
+  }
+
+  function selectModalCropImage() {
+    if (!modalImagesForView(state.modalItem, 'crop').length) return;
+    state.modalOverlayPath = '';
+    state.modalImageView = 'crop';
+    state.modalIndex = 0;
+    renderModal();
+  }
+
+  function selectModalOverlayImage(path) {
+    if (!path || !state.modalItem?.overlayImages?.some((image) => image.fullPath === path)) return;
+    state.modalOverlayPath = path;
+    renderModal();
+  }
+
+  function currentModalImage() {
+    const miss = state.modalItem;
+    if (!miss || state.modalOverlayPath) return null;
+    const images = modalImagesForView(miss);
+    return images[state.modalIndex] || null;
+  }
+
+  async function ensureWritableHandle(handle) {
+    if (!handle?.queryPermission) return true;
+    let permission = await handle.queryPermission({ mode:'readwrite' });
+    if (permission !== 'granted' && handle.requestPermission) permission = await handle.requestPermission({ mode:'readwrite' });
+    return permission === 'granted';
+  }
+
+  async function uniqueFileName(directory, fileName) {
+    const dot = fileName.lastIndexOf('.');
+    const base = dot > 0 ? fileName.slice(0, dot) : fileName;
+    const extension = dot > 0 ? fileName.slice(dot) : '';
+    let candidate = fileName;
+    for (let index = 1; index < 10000; index += 1) {
+      try {
+        await directory.getFileHandle(candidate, { create:false });
+        candidate = base + '_' + index + extension;
+      } catch (error) {
+        if (error?.name === 'NotFoundError') return candidate;
+        throw error;
+      }
+    }
+    throw new Error('DELET 폴더에서 사용할 파일 이름을 만들지 못했습니다.');
+  }
+
+  async function moveCurrentActualNgImage() {
+    if (state.modalMovePending) return;
+    const selectedImage = currentModalImage();
+    const image = state.ngImages.find(item=>item.key===selectedImage?.key) || selectedImage;
+    if (!image?.actualNg || !image.fileHandle || !image.rootHandleKey) return;
+    if (!window.confirm('이 이미지를 실제 NG 목록에서 제외하시겠습니까?\n원본은 삭제하지 않고 선택한 실제 NG 폴더의 DELET 폴더로 이동합니다.')) return;
+    const priorItem = state.modalItem;
+    const priorIndex = state.modalSequenceIndex;
+    const priorImageIndex = state.modalIndex;
+    const nextKeys = state.modalSequence.slice(priorIndex + 1).map(item=>item.key);
+    const scoreIndex = priorItem?.scorePointIndex;
+    state.modalMovePending = true;
+    try {
+      const root = await loadHandleByKey(image.rootHandleKey);
+      if (!root) throw new Error('저장된 실제 NG 폴더를 찾지 못했습니다. 폴더를 다시 선택해 주세요.');
+      if (!(await ensureWritableHandle(root))) throw new Error('실제 NG 폴더 쓰기 권한이 필요합니다.');
+      const relativeParts = String(image.relativePath || '').split(/[\\/]+/).filter(Boolean);
+      if (relativeParts[0]?.toLowerCase() === String(root.name || '').toLowerCase()) relativeParts.shift();
+      const sourceName = relativeParts.pop() || image.fileHandle.name;
+      let sourceParent = root;
+      for (const part of relativeParts) sourceParent = await sourceParent.getDirectoryHandle(part, { create:false });
+      let targetParent = await root.getDirectoryHandle('DELET', { create:true });
+      for (const part of relativeParts) targetParent = await targetParent.getDirectoryHandle(part, { create:true });
+      const targetName = await uniqueFileName(targetParent, sourceName);
+      const sourceFile = await image.fileHandle.getFile();
+      const targetHandle = await targetParent.getFileHandle(targetName, { create:true });
+      const writable = await targetHandle.createWritable();
+      try { await writable.write(sourceFile); await writable.close(); }
+      catch (error) { try { await writable.abort(); } catch (_) { } throw error; }
+      try { await sourceParent.removeEntry(sourceName); }
+      catch (error) {
+        try { await targetParent.removeEntry(targetName); } catch (_) { }
+        throw new Error('DELET 복사 후 원본 이동을 완료하지 못했습니다: ' + (error.message || error));
+      }
+      const removedKey = image.key;
+      state.ngImages = state.ngImages.filter(item => item.key !== removedKey);
+      if(state.remoteAnalysis)await refreshAgentDashboard({actual:true,thresholds:false});
+      else rebuildModel();
+      if (state.modalItem !== priorItem) { /* 사용자가 닫거나 다른 이미지를 연 경우 그대로 유지 */ }
+      else if (state.modalSequenceKind === '미검') {
+        const model = state.page === 'main' ? state.dashboardModel : state.model;
+        const misses = (model?.misses || []).filter(item=>item.position===priorItem.position);
+        const current = misses.find(item=>item.key===priorItem.key);
+        const next = current || nextKeys.map(key=>misses.find(item=>item.key===key)).find(Boolean) || misses[Math.min(priorIndex,misses.length-1)];
+        if (next) { state.selectedMissPosition=next.position; await openMissModal(next.key); if (current) { state.modalIndex=Math.max(0,Math.min(priorImageIndex,modalImagesForView(state.modalItem).length-1));renderModal(); } }
+        else closeModal();
+      } else if (Number.isInteger(scoreIndex)) {
+        const point = state.analysisPoints[Math.min(scoreIndex + 1,state.analysisPoints.length-1)];
+        if (point) openScorePointImage(point.key); else closeModal();
+      } else {
+        state.modalItem.images = (state.modalItem.images || []).filter(item=>item.key!==removedKey);
+        const remaining = modalImagesForView(state.modalItem);
+        if (remaining.length) { state.modalIndex=Math.min(state.modalIndex,remaining.length-1);renderModal(); }
+        else if (!changeModalSequenceItem(1)) closeModal();
+      }
+      try { await saveAnalysisSnapshot(); } catch(error) { showToast('제외는 완료했지만 복원 정보 저장에 실패했습니다: '+error.message,true); }
+      showToast('이미지를 실제 NG 폴더의 DELET 폴더로 이동했습니다.');
+    } catch (error) {
+      console.error(error);
+      showToast('이미지를 이동하지 못했습니다: ' + (error.message || error), true);
+    } finally { state.modalMovePending = false; }
+  }
+
+  function closeModal() {
+    const modal = $('#vq43-modal');
+    modal?.classList.remove('open');
+    if (modal) modal.innerHTML = '';
+    if (state.modalUrl?.startsWith('blob:')) URL.revokeObjectURL(state.modalUrl);
+    state.modalUrl = '';
+    state.modalImageRequestKey = '';
+    state.modalMissKey = null;
+    state.modalItem = null;
+    state.modalSequence = [];
+    state.modalSequenceIndex = -1;
+    state.modalSequenceKind = '';
+    state.modalIndex = 0;
+    state.modalImageView = 'source';
+    state.modalOverlayPath = '';
+    state.modalZoom = 1;
+    state.modalPanX = 0;
+    state.modalPanY = 0;
+    state.modalDragging = false;
+  }
+
+
+  function installDebugApi() {
+    if (!new URLSearchParams(location.search).has('vqDebug') && !window.__VQ_DEBUG_REQUESTED__) return;
+    window.__VISIONQC_DEBUG__ = {
+      classificationCellSheets, buildClassificationWorkbook, formatHistoryTimestamp, offerSimulationHistorySave,
+      setPage,
+      async syncAgentLiveTest(processed,final=false,mode='green'){
+        state.simulationAgent={...state.simulationAgent,status:'connected',version:EXPECTED_AGENT_VERSION,analysisApiVersion:1};
+        state.simulationLiveRunId='test-run';state.simulationLiveActive=!final;state.agentLiveNextAt=0;
+        await syncAgentSimulation({mode,simulationRunId:'test-run',processed,resultCsv:'C:\\output\\results_001.csv'},final);
+        return {synced:state.simulationSyncedRunId,rawRows:state.simulationLiveRows,rows:Object.values(state.resultInputs).reduce((count,input)=>count+input.rows.length,0)};
+      },
+      async seedAgentAnalysis(id='test-analysis') {
+        state.simulationAgent={...state.simulationAgent,status:'connected',version:EXPECTED_AGENT_VERSION,analysisApiVersion:1};
+        state.remoteAnalysis={analysisId:id,runId:'test-run',inputs:{},filePaths:[]};
+        state.resultInputs={'AN(TOP)':{position:'AN(TOP)',remote:true,rows:[],warnings:[],rowCount:4000000,fileName:'results.csv'}};
+        state.dashboardDate='';state.selectedMissPosition='AN(TOP)';state.analysisTool='Crack';state.analysisPosition='ALL';state.analysisScope='TOOL_NG';
+        await refreshAgentDashboard({actual:false,thresholds:false});setPage('main');
+      },
+      agentAnalysisSnapshot(){return {remote:!!state.remoteAnalysis,rows:Object.values(state.resultInputs).reduce((n,input)=>n+input.rows.length,0),records:state.model?.records.length,total:state.model?.recordCount,misses:state.dashboardModel?.misses.length,points:state.analysisPoints.length,dateWindow:state.remoteAnalysis?.dateWindow,scoreOffset:state.remoteAnalysis?.scores?.offset};},
+      seedDeclinedDashboard() { this.seedDashboard(); Object.values(state.resultInputs).forEach(input=>input.simulationRunId="debug-declined"); state.simulationProgress={running:false,simulationRunId:"debug-declined",historyDecision:"declined"}; renderDashboard(); bindPageControls(); },
+
+      reconcileLiveRowsRegression() {
+        state.simulationLiveRunId = 'debug-run';
+        state.simulationSyncedRunId = '';
+        state.resultInputs = {};
+        state.simulationLiveRows = 0;
+        const record = (position, index) => ({ FileName:`${position}-${index}.jpg`, CellId:`CELL-${position}-${index}`, Position:position, TotalResult:'NG', Tools:{ Crack:{ Tool:'Crack', Result:'NG', Score:.8 } } });
+        const positions = positionNames().slice(0, 4);
+        applySimulationAnalysisBatch({ records:[record(positions[0],1),record(positions[1],1)] });
+        const partial = state.simulationLiveRows;
+        const complete = positions.flatMap(position => [1,2,3].map(index => record(position,index)));
+        const accepted = replaceSimulationAnalysisRecords(complete, 'debug-run');
+        return { partial, accepted, dashboardTotal:state.dashboardModel.records.length, positionCounts:Object.values(state.resultInputs).map(input => input.rows.length), syncedRunId:state.simulationSyncedRunId };
+      },
+      liveDbIncrementalRegression() {
+        const positions = positionNames().slice(0, 2);
+        const record = (position, index) => ({ FileName:`${position}-${index}.jpg`, CellId:`LIVE-${position}-${index}`, Position:position, TotalResult:'NG', Tools:{ Crack:{ Tool:'Crack', Result:'NG', Score:.8 } } });
+        state.resultInputs = {};
+        state.simulationLiveRows = 0;
+        state.simulationLiveRunId = 'debug-live-run';
+        state.simulationDbLiveEnabled = true;
+        applySimulationAnalysisBatch({ records:[record(positions[0],1),record(positions[1],1)], processed:2 });
+        const afterIgnoredSse = state.simulationLiveRows;
+        appendSimulationAnalysisRecords([record(positions[0],1),record(positions[1],1)]);
+        appendSimulationAnalysisRecords([record(positions[0],2),record(positions[1],2)]);
+        state.simulationDbLiveEnabled = false;
+        return { afterIgnoredSse, liveRows:state.simulationLiveRows, dashboardTotal:state.dashboardModel.records.length, positionCounts:Object.values(state.resultInputs).map(input => input.rows.length) };
+      },
+      incrementalAggregationRegression() {
+        const positions = positionNames().slice(0, 2);
+        const raw = (position, id, total, crackResult, crackScore, weldResult = 'OK', weldScore = .2) => ({
+          FileName:`${position}-${id}.jpg`, CaptureTimestamp:id === 'CELL-2' ? '2026-09-14T08:00:00' : '2026-09-13T08:00:00', CellId:id, Position:position, TotalResult:total,
+          Tools:{
+            Crack:{Tool:'Crack',Result:crackResult,Score:crackScore},
+            Welding:{Tool:'Welding',Result:weldResult,Score:weldScore}
+          }
+        });
+        const records = [
+          raw(positions[0], 'CELL-1', 'NG', 'NG', .72),
+          raw(positions[1], 'CELL-1', 'OK', 'OK', .91),
+          raw(positions[0], 'CELL-2', 'NG', 'NG', .62, 'NG', .86),
+          raw(positions[0], 'CELL-1', 'NG', 'NG', .81)
+        ];
+        state.ngImages = [
+          {position:positions[0],cellId:'CELL-1',relativePath:'NG/a.jpg'},
+          {position:positions[0],cellId:'CELL-2',relativePath:'NG/b.jpg'},
+          {position:positions[1],cellId:'MISSING',relativePath:'NG/c.jpg'}
+        ];
+        state.resultInputs = Object.fromEntries(positions.map((position) => [position,{position,fileName:'LIVE Simulation',rows:[],warnings:[]} ]));
+        state.dashboardDate = '';
+        state.simulationLiveActive = true;
+        state.simulationLiveRows = 0;
+        state.simulationLiveAccumulator = createLiveAnalysisAccumulator(state.ngImages);
+        applyAnalysisModel(liveAnalysisModel(state.simulationLiveAccumulator));
+        appendSimulationAnalysisRecords(records.slice(0, 2));
+        appendSimulationAnalysisRecords(records.slice(2));
+        const rows = Object.values(state.resultInputs).flatMap((input) => input.rows || []);
+        const expected = buildAnalysisModel(rows, state.ngImages);
+        const snapshot = (model) => ({
+          records:model.records.map((record) => ({key:record.key,totalResult:record.totalResult,duplicateCount:record.duplicateCount,tools:Object.fromEntries(Object.entries(record.tools).map(([tool,value]) => [tool,{result:value.result,representativeScore:value.representativeScore}]))})).sort((a, b) => a.key.localeCompare(b.key)),
+          uniqueCellCount:model.uniqueCellCount, ngCellCount:model.ngCellCount, ngCellRate:model.ngCellRate,
+          misses:model.misses.map((item) => item.key), detectedActual:[...model.detectedActual].sort(), tools:model.tools,
+          positionSummaries:model.positionSummaries,
+          positionToolSummaries:model.positionToolSummaries,
+          actualUniqueCount:model.actualUniqueCount, matchedActualCount:model.matchedActualCount,
+          unmatchedActualCount:model.unmatchedActualCount, duplicates:model.duplicates.map((record) => record.key).sort()
+        });
+        const incremental = snapshot(state.model), complete = snapshot(expected);
+        return {
+          equal:JSON.stringify(incremental) === JSON.stringify(complete),
+          appendedRows:state.simulationLiveAccumulator.appendedRows,
+          dashboard:currentAnalysisDashboardData(),
+          incremental,
+          complete
+        };
+      },
+      incrementalPerformanceRegression(count = 200000, batchSize = 25) {
+        const positions = positionNames().slice(0, 4);
+        state.ngImages = [];
+        state.resultInputs = Object.fromEntries(positions.map((position) => [position,{position,fileName:'LIVE Simulation',rows:[],warnings:[]} ]));
+        state.dashboardDate = '';
+        state.simulationLiveActive = true;
+        state.simulationLiveRows = 0;
+        state.simulationLiveAccumulator = createLiveAnalysisAccumulator(state.ngImages);
+        applyAnalysisModel(liveAnalysisModel(state.simulationLiveAccumulator));
+        const started = performance.now();
+        for (let offset = 0; offset < count; offset += batchSize) {
+          const records = [];
+          for (let index = offset; index < Math.min(count, offset + batchSize); index += 1) {
+            const position = positions[index % positions.length];
+            records.push({
+              FileName:`${index}.jpg`, CaptureTimestamp:'2026-09-14T08:00:00', CellId:`CELL-${index}`, Position:position, TotalResult:index % 5 ? 'OK' : 'NG',
+              Tools:{
+                Crack:{Tool:'Crack',Result:index % 11 ? 'OK' : 'NG',Score:.71},
+                FoilDamage:{Tool:'FoilDamage',Result:'OK',Score:.82},
+                Trimming:{Tool:'Trimming',Result:index % 17 ? 'OK' : 'NG',Score:.63},
+                Welding:{Tool:'Welding',Result:'OK',Score:.91}
+              }
+            });
+          }
+          appendSimulationAnalysisRecords(records);
+        }
+        return { count, batchSize, elapsedMs:performance.now() - started, liveRows:state.simulationLiveRows, dashboardTotal:state.dashboardModel.records.length };
+      },
+      openIntegrityPoint(index) {
+        state.analysisTool='Crack'; state.analysisScope='TOOL_NG'; state.analysisPosition='ALL'; setPage('analysis');
+        openScorePointImage(state.analysisPoints[index].key);
+        return {path:state.modalItem.images[0]?.fullPath, score:state.modalItem.record.tools.Crack.score, images:state.modalItem.images.length};
+      },
+      exportAllResults:downloadAllResultsCsv,
+      scanIntegrityFolder:scanNgDirectoryForPosition,
+      integrityRows() { return state.model.records.flatMap(record=>record.sourceRows); },
+      analysisRestoreReady() { return snapshotReady; },
+      saveAnalysisSnapshot,
+      importNgCellCsv,
+      chooseNgPositionFolder,
+      analysisInputSnapshot() { return { images:state.ngImages.map(image=>({key:image.key,cellId:image.cellId,rootHandleKey:image.rootHandleKey})), summaries:state.model.positionSummaries, misses:state.model.misses.map(item=>item.key) }; },
+      openFirstMiss() { state.selectedMissPosition=state.model.misses[0]?.position;setPage('main');openMissModal(state.model.misses[0]?.key); },
+      seedRows(rows) {
+        state.resultInputs = Object.fromEntries(positionNames().map(position => [position,{rows:rows.filter(r=>r.position===position),fileName:'debug.csv',warnings:[]} ]));
+        state.ngImages=[]; state.dashboardDate=''; state.initialized=true; rebuildModel(false); setPage('main');
+      },
+      async seedCsv(text) { const parsed=await parsePositionFile(new File([text],'test.csv',{type:'text/csv'}),'AN(TOP)'); this.seedRows(parsed.rows); return parsed.warnings; },
+      dateSnapshot() { return { selected:state.dashboardDate, total:state.dashboardModel.records.length, ng:state.dashboardModel.ngCellCount, days:currentAnalysisDashboardData().daily, keys:state.dashboardModel.records.map(r=>r.key) }; },
+      missedScoreSnapshot(tool) {
+        return { misses:state.model.misses.map(miss=>miss.key), points:scorePoints(tool, 'ACTUAL_NG_TOOL_OK', 'ALL') };
+      },
+      seedAnalysis() {
+        const tools = (crackResult, crackScore) => ({ Crack:{tool:'Crack',result:crackResult,score:crackScore}, Edge:{tool:'Edge',result:'NG',score:0.72}, FoilDamage:{tool:'FoilDamage',result:'OK',score:0.84}, Trimming:{tool:'Trimming',result:'NG',score:0.68}, Welding:{tool:'Welding',result:'OK',score:0.91} });
+        const rows = [
+          { sourceFileName:'debug.csv', sourceRowNumber:2, cellId:'P163GG22M2100001', position:'CA(TOP)', totalResult:'NG', tools:{ Crack:{tool:'Crack',result:'NG',score:0.79}, FoilDamage:{tool:'FoilDamage',result:'OK',score:0.88}, Welding:{tool:'Welding',result:'OK',score:0.91}, Trimming:{tool:'Trimming',result:'NG',score:0.67} } },
+          { sourceFileName:'debug.csv', sourceRowNumber:3, cellId:'P163GG22M2100002', position:'CA(TOP)', totalResult:'OK', tools:{ Crack:{tool:'Crack',result:'OK',score:0.88}, FoilDamage:{tool:'FoilDamage',result:'OK',score:0.94}, Welding:{tool:'Welding',result:'OK',score:0.93}, Trimming:{tool:'Trimming',result:'OK',score:0.90} } },
+          { sourceFileName:'debug.csv', sourceRowNumber:4, cellId:'P163GG22M2100003', position:'AN(TOP)', totalResult:'NG', tools:tools('NG',0.63) },
+          { sourceFileName:'debug.csv', sourceRowNumber:5, cellId:'P163GG22M2100004', position:'AN(TOP)', totalResult:'OK', tools:tools('OK',0.86) }
+        ];
+        state.resultInputs = { 'CA(TOP)':{rows:rows.filter(r=>r.position==='CA(TOP)'),fileName:'debug.csv',fileSize:100,warnings:[]}, 'AN(TOP)':{rows:rows.filter(r=>r.position==='AN(TOP)'),fileName:'debug.csv',fileSize:100,warnings:[]} };
+        const svg = (text) => new File([`<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500"><rect width="100%" height="100%" fill="#111827"/><text x="50%" y="50%" fill="white" font-size="42" text-anchor="middle">${text}</text></svg>`], `${text}.svg`, {type:'image/svg+xml'});
+        state.ngImages = [
+          {position:'CA(TOP)',cellId:'P163GG22M2100001',file:svg('actual-ng-detected'),relativePath:'NG/CA(TOP)/actual-ng-detected.svg'},
+          {position:'CA(TOP)',cellId:'P163GG22M2100002',file:svg('actual-ng-tool-ok'),relativePath:'NG/CA(TOP)/actual-ng-tool-ok.svg'},
+          {position:'AN(TOP)',cellId:'P163GG22M2100003',file:svg('actual-ng-five-tools'),relativePath:'NG/AN(TOP)/actual-ng-five-tools.svg'}
+        ];
+        state.initialized = true;
+        rebuildModel();
+        state.analysisPosition = 'ALL'; state.analysisTool = 'Crack'; state.analysisScope = 'TOOL_NG'; setPage('analysis');
+      },
+      seedDashboard() {
+        this.seedAnalysis();
+        setPage('main');
+      },
+      seedReport() {
+        const resultInputs = {};
+        const ngImages = [];
+        positionNames().forEach((position, positionIndex) => {
+          const rows = [];
+          for (let index = 1; index <= 100; index += 1) {
+            const cellId = `${['P','J','B','P'][positionIndex]}${String(positionIndex + 1).padStart(2,'0')}${String(index).padStart(13,'0')}`.slice(0,16);
+            const tools = position === 'AN(TOP)' ? ['Crack','Edge','FoilDamage','Trimming','Welding'] : position.includes('BOT') ? ['Crack','FoilDamage','Welding'] : ['Crack','FoilDamage','Trimming','Welding'];
+            const toolData = {};
+            tools.forEach((tool, toolIndex) => { toolData[tool] = { tool, result:'OK', score:0.72 + ((index + toolIndex) % 25) / 100 }; });
+            rows.push({ sourceFileName:`20260203_debug_${position}.csv`, captureTimestamp:'2026-02-'+String(3+(index%3)).padStart(2,'0')+'T08:00:00', sourceRowNumber:index+1, cellId, position, totalResult:'OK', tools:toolData });
+            const svg = new File([`<svg xmlns="http://www.w3.org/2000/svg" width="400" height="240"><rect width="100%" height="100%" fill="#111827"/><text x="50%" y="50%" fill="white" text-anchor="middle">${position} ${cellId}</text></svg>`], `${cellId}.svg`, {type:'image/svg+xml'});
+            ngImages.push({position,cellId,file:svg,relativePath:`NG/${position}/${cellId}.svg`});
+          }
+          resultInputs[position] = { rows, fileName:`debug_${position}.csv`, fileSize:100, warnings:[] };
+        });
+        state.resultInputs = resultInputs;
+        state.ngImages = ngImages;
+        state.initialized = true;
+        rebuildModel();
+        setPage('main');
+      },
+      openModal() {
+        const key = 'CA(TOP)|P163GG22M2100001';
+        const blob = new Blob(['debug image'], { type: 'image/png' });
+        const miss = { key, cellId: 'P163GG22M2100001', position: 'CA(TOP)', images: [{ file: blob, relativePath: 'debug/CA(TOP)/sample.png' }], record: { tools: { Crack: { tool: 'Crack', result: 'OK', representativeScore: 0.75 } } } };
+        if (!state.model) state.model = { tools: ['Crack'], records: [], misses: [], detectedActual: new Set() };
+        state.model.misses = [miss]; openMissModal(key);
+      },
+      openMissSequenceRegression() {
+        const svg = (label) => new File([`<svg xmlns="http://www.w3.org/2000/svg" width="400" height="240"><text x="20" y="120">${label}</text></svg>`], `${label}.svg`, {type:'image/svg+xml'});
+        const misses = ['MISS-CELL-001','MISS-CELL-002','MISS-CELL-003'].map((cellId, index) => ({
+          key:`CA(TOP)|${cellId}`, cellId, position:'CA(TOP)',
+          images:[{ file:svg(cellId), relativePath:`debug/${cellId}.svg`, viewKind:'source' }],
+          record:{ tools:{ Crack:{ tool:'Crack', result:index === 1 ? 'NG' : 'OK', representativeScore:.70 + index / 10 } } }
+        }));
+        state.page = 'main';
+        state.selectedMissPosition = 'CA(TOP)';
+        state.dashboardModel = { misses };
+        openMissModal(misses[0].key);
+      },
+      openHistorySequenceRegression() {
+        state.historyData = { items:[
+          { imageId:101, cellId:'HISTORY-CELL-001', position:'AN(TOP)', fullPath:'C:\\debug\\history-1.png', processedPath:'', tools:[] },
+          { imageId:102, cellId:'HISTORY-CELL-002', position:'AN(TOP)', fullPath:'C:\\debug\\history-2.png', processedPath:'', tools:[] },
+          { imageId:103, cellId:'HISTORY-CELL-003', position:'AN(TOP)', fullPath:'C:\\debug\\history-3.png', processedPath:'', tools:[] }
+        ] };
+        openHistoryImage(101);
+      },
+      modalSequenceSnapshot() {
+        return {
+          cellId:state.modalItem?.cellId || '', kind:state.modalSequenceKind,
+          index:state.modalSequenceIndex, count:state.modalSequence.length,
+          previousDisabled:!!$('#vq43-modal [data-vq-action="modal-prev"]')?.disabled,
+          nextDisabled:!!$('#vq43-modal [data-vq-action="modal-next"]')?.disabled
+        };
+      },
+      simulationRequestSnapshot() { return buildSimulationRequest(); },
+      openViewerRegression() {
+        const svg = (label, color) => new File([`<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="600"><rect width="100%" height="100%" fill="${color}"/><text x="50%" y="50%" fill="white" font-size="52" text-anchor="middle">${label}</text></svg>`], `${label}.svg`, {type:'image/svg+xml'});
+        const record = { tools:{ Crack:{tool:'Crack',result:'NG',representativeScore:.74} } };
+        state.modalMissKey = null;
+        state.modalItem = {
+          key:'debug-viewer', cellId:'P163GG23M2100004', position:'AN(TOP)', label:'Viewer Regression', record,
+          images:[
+            { file:svg('Original 1','#14213d'), relativePath:'debug/original-1.svg', name:'original-1.svg', viewKind:'source' },
+            { file:svg('Original 2','#1d3557'), relativePath:'debug/original-2.svg', name:'original-2.svg', viewKind:'source' },
+            { file:svg('Crop','#264653'), relativePath:'debug/crop.svg', name:'crop.svg', viewKind:'crop' }
+          ],
+          overlayImages:[{ file:svg('Crack Heatmap','#7f1d1d'), fullPath:'debug/crack-heatmap.svg', relativePath:'debug/crack-heatmap.svg', name:'Crack Heatmap', toolName:'Crack' },{ file:svg('Welding Heatmap','#78350f'), fullPath:'debug/welding-heatmap.svg', relativePath:'debug/welding-heatmap.svg', name:'Welding Heatmap', toolName:'Welding' }]
+        };
+        state.modalIndex = 0; state.modalImageView = 'source'; state.modalOverlayPath = ''; resetModalView(); renderModal();
+      },
+      openScoreViewerRegression() {
+        const svg = (label, color) => new File([`<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="2600"><rect width="100%" height="100%" fill="${color}"/><text x="50%" y="50%" fill="white" font-size="72" text-anchor="middle">${label}</text></svg>`], `${label}.svg`, {type:'image/svg+xml'});
+        const specs = [
+          { cellId:'P163GG23M2100003', score:.83, color:'#264653' },
+          { cellId:'P163GG23M2100001', score:.61, color:'#14213d' },
+          { cellId:'P163GG23M2100002', score:.72, color:'#1d3557' }
+        ];
+        const rows = specs.map((spec, index) => {
+          const name = `score-${index + 1}.svg`;
+          return {
+            sourceFileName:'score-viewer.csv',
+            sourceRowNumber:index + 2,
+            fullPath:`H:\\Grab\\${name}`,
+            cellId:spec.cellId,
+            position:'AN(TOP)',
+            totalResult:'NG',
+            tools:{ Crack:{tool:'Crack',result:'NG',score:spec.score,overlayPath:`H:\\Heatmap\\${name}`} }
+          };
+        });
+        state.resultInputs = { 'AN(TOP)':{ rows, fileName:'score-viewer.csv', fileSize:100, warnings:[] } };
+        state.ngImages = specs.map((spec, index) => {
+          const name = `score-${index + 1}.svg`;
+          return {
+            key:`debug-ng-${index + 1}`,
+            position:'AN(TOP)',
+            cellId:spec.cellId,
+            file:svg(`Score ${index + 1}`, spec.color),
+            fileHandle:{ name },
+            rootHandleKey:'debug-score-root',
+            actualNg:true,
+            relativePath:`NG/AN(TOP)/${name}`,
+            name
+          };
+        });
+        state.initialized = true;
+        rebuildModel();
+        state.analysisPosition = 'AN(TOP)';
+        state.analysisTool = 'Crack';
+        state.analysisScope = 'TOOL_NG';
+        setPage('analysis');
+        const first = state.analysisPoints[0];
+        if (first) openScorePointImage(first.key);
+        return { points:state.analysisPoints.length, images:state.modalItem?.images?.length || 0 };
+      },
+      seedRuntimeToolSync() {
+        state.simulationForm = simulationDefaults();
+        const form = ensureSimulationForm();
+        form.green.tools = [{ toolName:'Separator', threshold:.5, judgement:'Scrap', selected:false }];
+        const first = form.positions[simulationPositionDefs()[0].key];
+        first.greenStreamName = 'Default';
+        first.greenWorkspaceInfo = { ok:true, streams:[{ name:'Default', tools:[
+          { name:'Separator', path:'Separator', type:'Green' },
+          { name:'Edge', path:'Edge', type:'Green' },
+          { name:'Nested', path:'Group/Nested', type:'Green' },
+          { name:'Locate', path:'Locate', type:'Blue' }
+        ] }] };
+        const added = syncDetectedGreenTools(form);
+        return { added, configured:form.green.tools.map(tool => tool.toolName), requested:buildSimulationRequest().green.tools.map(tool => tool.toolName) };
+      },
+      queueLiveUiRefresh() {
+        queueLiveUiRender();
+        return true;
+      },
+      openSimulation() {
+        state.simulationMode = 'integrated';
+        ensureSimulationForm();
+        setPage('simulation');
+      },
+      seedHistoryFilters() {
+        state.historyLoaded = true;
+        state.historyAttempted = true;
+        state.historyFilters.workspaceType = '';
+        state.historyFilters.workspaceKey = '';
+        state.historyData = { totalCount:0, ngCount:0, uniqueCellCount:0, daily:[], items:[], databasePath:'debug.db', filterOptions:{ positions:['AN(TOP)'], tools:['Crack'], workspaceTypes:['green','integrated'], workspaces:[
+          { value:'green-a', label:'green · Green A', workspaceType:'green' },
+          { value:'integrated-a', label:'integrated · Integrated A', workspaceType:'integrated' },
+          { value:'integrated-b', label:'integrated · Integrated B', workspaceType:'integrated' }
+        ] } };
+        setPage('history');
+      },
+      seedRuntimeToolColors() {
+        state.simulationMode = 'integrated';
+        state.simulationRuntimeToken = 'debug-runtime-token';
+        state.simulationAgent = { ...state.simulationAgent, status:'connected', runtimePreloaded:true };
+        const form = ensureSimulationForm();
+        const firstKey = simulationPositionDefs()[0]?.key;
+        const first = form.positions?.[firstKey];
+        if (first) {
+          first.greenWorkspacePath = first.greenWorkspacePath || 'H:\\Runtime\\Green.vrws';
+          first.greenWorkspaceInfo = { ok:true, workspaceName:'Green.vrws', streams:[{ name:'Default', tools:[{type:'GreenStandard',name:'Crack'},{type:'RedTool',name:'Blob'}] }] };
+          first.blueWorkspacePath = first.blueWorkspacePath || 'H:\\Runtime\\Blue.vrws';
+          first.blueWorkspaceInfo = { ok:true, workspaceName:'Blue.vrws', streams:[{ name:'Default', tools:[{type:'Blue',name:'Locate'}] }] };
+        }
+        setPage('simulation');
+        return $$('.vq43-workspace-tool').map((node) => node.className);
+      },
+      openSimulationPreview() {
+        state.simulationMode = 'integrated';
+        ensureSimulationForm();
+        if (state.page !== 'simulation') setPage('simulation');
+        const modal = $('#vq43-sim-preview-modal');
+        if (!modal) return false;
+        const sample = (label) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900"><rect width="100%" height="100%" fill="#111827"/><text x="50%" y="50%" text-anchor="middle" dominant-baseline="middle" font-family="sans-serif" font-size="72" fill="#dbeafe">${label}</text></svg>`)}`;
+        modal.innerHTML = `<div class="vq43-sim-preview-dialog"><div class="vq43-sim-preview-head"><strong>FHD Browser Regression Preview</strong><button data-vq-action="simulation-preview-close">×</button></div><div class="vq43-sim-preview-grid"><figure><img src="${sample('Original')}"><figcaption>Original + Fallback Crop</figcaption></figure><figure><img src="${sample('Crop')}"><figcaption>Fallback Crop + ROI</figcaption></figure><figure><img src="${sample('ROI')}"><figcaption>ROI</figcaption></figure></div></div>`;
+        modal.classList.add('open');
+        bindPageControls();
+        return true;
+      },
+      async runSimulationUiRegression() {
+        state.simulationMode = 'integrated';
+        ensureSimulationForm();
+        setPage('simulation');
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const scroller = $('.vq43-sim-options-scroll');
+        const main = $('.vq43-sim-maincol');
+        const note = $('.vq43-sim-option-note') || $('.vq43-sim-options h3');
+        if (!scroller || !main || !note) return { ok:false, error:'Simulation regression target missing' };
+        const desired = Math.min(480, Math.max(0, scroller.scrollHeight - scroller.clientHeight));
+        scroller.scrollTop = desired;
+        state.simulationOptionsScrollTop = scroller.scrollTop;
+        const beforeClick = scroller.scrollTop;
+        main.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, pointerId:1 }));
+        main.dispatchEvent(new PointerEvent('pointerup', { bubbles:true, pointerId:1 }));
+        main.dispatchEvent(new MouseEvent('click', { bubbles:true }));
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const afterClick = scroller.scrollTop;
+        const simulationDomPreserved = scroller.isConnected && $('.vq43-sim-options-scroll') === scroller;
+
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        const range = document.createRange();
+        const textNode = Array.from(note.childNodes).find((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim()) || note.firstChild;
+        if (textNode) {
+          range.setStart(textNode, 0);
+          range.setEnd(textNode, Math.min(8, textNode.textContent.length));
+          selection.addRange(range);
+        }
+        const selectedBeforeMouseup = selection.toString();
+        note.dispatchEvent(new PointerEvent('pointerup', { bubbles:true, pointerId:2 }));
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        const selectedAfterMouseup = selection.toString();
+        const fallback = $('.vq43-fallback-list');
+        this.openSimulationPreview();
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const preview = $('.vq43-sim-preview-dialog');
+        const result = {
+          scrollBefore:beforeClick,
+          scrollAfter:afterClick,
+          scrollPreserved:Math.abs(afterClick - beforeClick) <= 1,
+          simulationDomPreserved,
+          selectionBefore:selectedBeforeMouseup,
+          selectionAfter:selectedAfterMouseup,
+          selectionPreserved:!!selectedBeforeMouseup && selectedAfterMouseup === selectedBeforeMouseup,
+          optionsNoHorizontal:scroller.scrollWidth <= scroller.clientWidth + 1,
+          fallbackNoHorizontal:!fallback || fallback.scrollWidth <= fallback.clientWidth + 1,
+          previewNoHorizontal:!preview || preview.scrollWidth <= preview.clientWidth + 1
+        };
+        result.ok = result.scrollPreserved && result.simulationDomPreserved && result.selectionPreserved && result.optionsNoHorizontal && result.fallbackNoHorizontal && result.previewNoHorizontal;
+        return result;
+      },
+      formatLogTime(value) { return formatSimulationLogTime(value); },
+      seedRunningProgress() {
+        state.simulationProgress = { ...state.simulationProgress, running:true, processed:37, total:100, ok:29, ng:8, current:'P163GG23M2100037', message:'Simulation 실행 중' };
+        updateSimulationStatusDom();
+        return { ...state.simulationProgress };
+      },
+      stopRunningProgress() {
+        state.simulationProgress = { ...state.simulationProgress, running:false, message:'Ready' };
+        updateSimulationStatusDom();
+      },
+      testDisconnectWorkspaceClear() {
+        state.simulationMode = 'integrated';
+        const form = ensureSimulationForm();
+        const key = Object.keys(form.positions || {})[0];
+        const position = form.positions?.[key];
+        if (!position) return { changed:false, error:'Position missing' };
+        const greenPath = position.greenWorkspacePath || 'H:\\Runtime\\Green.vrws';
+        const bluePath = position.blueWorkspacePath || 'H:\\Runtime\\Blue.vrws';
+        position.greenWorkspacePath = greenPath;
+        position.blueWorkspacePath = bluePath;
+        position.greenWorkspaceInfo = { ok:true, path:greenPath, workspaceName:'Green.vrws', streams:[{name:'Default',tools:[]}] };
+        position.blueWorkspaceInfo = { ok:true, path:bluePath, workspaceName:'Blue.vrws', streams:[{name:'Default',tools:[]}] };
+        state.simulationRuntimeToken = 'debug-token';
+        state.simulationRuntimeSignature = 'debug-signature';
+        const changed = clearSimulationLoadedWorkspaces({ render:true });
+        const current = ensureSimulationForm().positions?.[key];
+        return {
+          changed,
+          greenInfoCleared:current?.greenWorkspaceInfo == null,
+          blueInfoCleared:current?.blueWorkspaceInfo == null,
+          pathsPreserved:current?.greenWorkspacePath === greenPath && current?.blueWorkspacePath === bluePath,
+          loadedCards:$$('.vq43-workspace-kind-card.ok').length
+        };
+      },
+      snapshot() { return { page: state.page, menuOpen: state.menuOpen, modalOpen: $('#vq43-modal')?.classList.contains('open'), chartModalOpen: $('#vq43-chart-modal')?.classList.contains('open'), openDropdowns: $$('.vq43-dropdown.open').length, analysisScope: state.analysisScope, analysisPointCount: state.analysisPoints.length }; },
+      getThreshold(position, tool) { return getThreshold(position, tool); },
+      seedReportMetadata() {
+        this.seedReport();
+        Object.values(state.resultInputs).forEach(input=>{
+          input.fileName='LIVE Simulation'; input.simulationRunId='report-run'; input.resultCsv='C:\\Output\\Inspection_20260918.csv';
+          input.rows.forEach(row=>row.workspaceName='Quality_Workspace.vrws');
+        });
+        state.ngImages.forEach(image=>image.captureTimestamp=state.resultInputs[image.position].rows.find(row=>row.cellId===image.cellId).captureTimestamp);
+        state.simulationProgress={simulationRunId:'different-run',resultCsv:'C:\\Output\\Wrong.csv'};
+        state.thresholds[thresholdKey(positionNames()[0],'Crack')]=0.65;
+        rebuildModel();
+      },
+      seedApprovedReport() {
+        this.seedReportMetadata();
+        state.ngImages=state.ngImages.filter((image,index)=>[1,2,101,301].includes(index));
+        Object.values(state.resultInputs).forEach((input,pi)=>input.rows.forEach((row,i)=>{row.workspaceName=row.position.replace(/[()]/g,'_')+'_Model.vrws';if(i%(pi+3)===0){row.totalResult='NG';row.tools.Crack.result='NG';}}));
+        rebuildModel();
+      },
+      buildReportHtml() { return buildSummaryReportHtml(state.model, new Date('2026-07-31T08:37:00')); }
+    };
+  }
+
+  async function init() {
+    applyTheme();
+    createExtensionDom();
+    installInteractionGuards();
+
+    installLegacyAiSuggestRuntimeBridge();
+    patchReactHeader();
+    const observer = new MutationObserver(() => patchReactHeader());
+    const root = $('#root');
+    if (root) observer.observe(root, { childList: true, subtree: true });
+
+    // 저장 데이터 복원이 끝날 때까지 화면을 막지 않습니다.
+    // Chrome 프로필마다 IndexedDB/폴더 핸들 상태가 달라도 즉시 기본 화면으로 진입합니다.
+    state.initialized = true;
+    rebuildModel();
+    setPage(state.page);
+    installDebugApi();
+    startSimulationAgentMonitor();
+
+    restoreInputs().catch((error) => {
+      console.error('Background restore failed:', error);
+      state.restoreWarnings.push(error?.message || '저장된 Input 복원 실패');
+      rebuildModel();
+      if (state.page !== 'classification') renderCurrentPage();
+    });
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

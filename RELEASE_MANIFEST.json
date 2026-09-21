@@ -1,0 +1,19 @@
+{
+  "releaseTag": "visionqc-v4.8.1-agent-v1.4.1",
+  "webVersion": "4.8.1",
+  "agentVersion": "1.4.1",
+  "minimumAgentVersion": "1.4.1",
+  "compatibility": {
+    "web": "4.8.1",
+    "agent": "1.4.1"
+  },
+  "artifacts": {
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.1.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.1.zip",
+    "sha256": {
+      "agentInstaller": "8E0D8E5905CE9C20B3CFA4437D6BBF1BCCB795AB77461EE2F8915546509B2D6D",
+      "offlinePackage": "01BFD42C6958C03F7AA8E659B01CDA8884CD265D14F6498D11BD0CCDBC4B9469"
+    }
+  },
+  "notes": "대용량 Agent SQLite 분석, CSV 다중 입력·행 수/날짜 분할, Date/Time 분리, 분석 복원, Class Presets JSON 백업"
+}
