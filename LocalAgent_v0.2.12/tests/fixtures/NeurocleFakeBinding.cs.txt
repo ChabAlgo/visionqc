@@ -1,0 +1,28 @@
+// Synthetic SDK contract fixture. Never used with production models or shipped.
+using System;
+using System.IO;
+namespace nrt {
+ public enum Status {STATUS_SUCCESS=0} public enum DevType {DEVICE_CPU=1,DEVICE_CUDA_GPU=2} public enum ModelType {CLASSIFICATION=1}
+ public static class nrt {public static string get_last_error_msg(){return "fixture";} public static void cleanup(){}}
+ public static class Model {public const int MODELIO_DEFAULT=0;}
+ public sealed class Predictor:IDisposable {
+  public Predictor(string path,int flags,int device,int batch,bool fp16,bool threshold,DevType type,int contexts){if(Environment.GetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT")=="1")Environment.Exit(255);}
+  public Predictor(int device,string path,bool threshold,int contexts):this(path,0,device,1,false,threshold,DevType.DEVICE_CUDA_GPU,contexts){}
+  public Status get_status(){return Status.STATUS_SUCCESS;}public ModelType get_model_type(){return ModelType.CLASSIFICATION;}
+  public int get_num_classes(){return 2;}public string get_class_name(int index){return index==0?"normal":"defect";}
+  public string get_model_name(){return "SYNTHETIC TEST MODEL";}public string get_model_version(){return "fixture";}
+  public Result predict(Input input){if(Environment.GetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW")=="1")System.Threading.Thread.Sleep(3000);return new Result(input.Path);}
+  public void Dispose(){}
+ }
+ public sealed class Input:IDisposable {internal string Path;public Status extend(string path,int channels){Path=path;return Status.STATUS_SUCCESS;}public void Dispose(){}}
+ public sealed class Result:IDisposable {
+  public Classes classes;public Probs probs;public Blobs blobs=new Blobs();
+  public Result(string path){bool defect=Path.GetFileNameWithoutExtension(path).Contains("_ng");classes=new Classes(defect);probs=new Probs(defect);}
+  public Status get_status(){return Status.STATUS_SUCCESS;}public void Dispose(){}
+ }
+ public sealed class Class:IDisposable {public int idx;public void Dispose(){}}
+ public sealed class Classes:IDisposable {public void Dispose(){}bool _ng;public Classes(bool ng){_ng=ng;}public ulong get_count(){return 1;}public Class get(int i){return new Class{idx=_ng?1:0};}}
+ public sealed class Probs:IDisposable {public void Dispose(){}bool _ng;public Probs(bool ng){_ng=ng;}public float get(int b,int c){return c==1?(_ng?.9f:.1f):(_ng?.1f:.9f);}}
+ public sealed class Blob:IDisposable {public int batch_idx,class_idx;public float prob;public void Dispose(){}}
+ public sealed class Blobs:IDisposable {public void Dispose(){}public ulong get_count(){return 0;}public Blob get(int i){throw new Exception("fixture has no blobs");}}
+}

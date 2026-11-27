@@ -442,7 +442,7 @@ namespace VisionQC.LocalAgent
         internal static string[] PickFiles(string initialPath, string fileType, bool allowMultiple)
         {
             string kind = (fileType ?? "workspace").Trim().ToLowerInvariant();
-            string caption = kind == "image" ? "이미지 선택" : kind == "result" ? "시뮬레이션 결과 파일 선택" : kind == "csv" ? "CSV 선택" : "Workspace 선택";
+            string caption = kind == "neurocle-model" ? "뉴로클 모델 파일 선택" : kind == "image" ? "이미지 선택" : kind == "result" ? "시뮬레이션 결과 파일 선택" : kind == "csv" ? "CSV 선택" : "Workspace 선택";
             return RunOwnedDialog(caption, ownerHandle =>
             {
                 IFileOpenDialog dialog = null;
@@ -463,7 +463,12 @@ namespace VisionQC.LocalAgent
                                       FileOpenOptions.FOS_DONTADDTORECENT);
 
                     ComDlgFilterSpec[] filters;
-                    if (kind == "result")
+                    if (kind == "neurocle-model")
+                    {
+                        dialog.SetTitle("VisionQC 뉴로클 모델 파일 선택");
+                        filters = new[] { new ComDlgFilterSpec { pszName="Neuro-R 모델 / Predictor",pszSpec="*.net;*.nrpd" } };
+                    }
+                    else if (kind == "result")
                     {
                         dialog.SetTitle("VisionQC 시뮬레이션 결과 파일 선택");
                         filters = new[] { new ComDlgFilterSpec { pszName="시뮬레이션 결과 (CSV / XLSX)",pszSpec="*.csv;*.xlsx" } };
@@ -515,7 +520,7 @@ namespace VisionQC.LocalAgent
                         catch { }
                     }
 
-                    string dialogTitle = kind == "image" ? "VisionQC 이미지 선택" : kind == "result" ? "VisionQC 시뮬레이션 결과 파일 선택" : kind == "csv" ? "VisionQC Cell ID CSV 선택" : "VisionQC Runtime Workspace 선택";
+                    string dialogTitle = kind == "neurocle-model" ? "VisionQC 뉴로클 모델 파일 선택" : kind == "image" ? "VisionQC 이미지 선택" : kind == "result" ? "VisionQC 시뮬레이션 결과 파일 선택" : kind == "csv" ? "VisionQC Cell ID CSV 선택" : "VisionQC Runtime Workspace 선택";
                     SetActiveDialog(dialog, dialogTitle);
                     if (IsCancelRequested(dialog)) return new string[0];
                     SetForegroundWindow(ownerHandle);

@@ -29,6 +29,7 @@ namespace VisionQC.LocalAgent
         private readonly SqliteRunStore _historyStore;
         private readonly HistoryService _history;
         private readonly AnalysisService _analysis;
+        private readonly NeurocleService _neurocle;
         private readonly LogMaintenance _logMaintenance;
         private int _maintenanceWorkRequests;
         private TcpListener _listener;
@@ -42,6 +43,7 @@ namespace VisionQC.LocalAgent
             _historyStore = new SqliteRunStore(ResolveHistoryDatabasePath());
             _history = new HistoryService(_historyStore, _json);
             _analysis = new AnalysisService(Path.Combine(Path.GetDirectoryName(_historyStore.DatabasePath), "analysis-cache"));
+            _neurocle = new NeurocleService(Path.GetDirectoryName(_historyStore.DatabasePath));
             _logMaintenance = new LogMaintenance(Program.AgentHomeDirectory, () => Volatile.Read(ref _maintenanceWorkRequests) > 0);
         }
 
@@ -77,14 +79,17 @@ namespace VisionQC.LocalAgent
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VisionQC", "LocalAgent", "data", "visionqc-history.sqlite");
         }
 
+        private object NeurocleRequest(string body,bool simulate)
+        {lock(_sync)return _neurocle.Begin(body,simulate);}
+
         private object Maintenance(string action, string body)
         {
             if (_logMaintenance == null) return new { ok=false,error="작업 프로세스에서는 정리할 수 없습니다." };
-            if (action == "status") return _logMaintenance.Status(_analysis.IsBusy);
+            if (action == "status") return _logMaintenance.Status((_analysis.IsBusy || _neurocle.IsBusy));
             if (!Monitor.TryEnter(_sync)) { if(action=="automatic") _logMaintenance.DeferAutomatic(); return new {ok=false,busy=true,error="검사 또는 Runtime 로드 중입니다. 완료 후 정리하세요."}; }
             try
             {
-                if (_analysis.IsBusy) { if(action=="automatic") _logMaintenance.DeferAutomatic(); return new {ok=false,busy=true,error="검사 또는 분석 중입니다. 완료 후 정리하세요."}; }
+                if ((_analysis.IsBusy || _neurocle.IsBusy)) { if(action=="automatic") _logMaintenance.DeferAutomatic(); return new {ok=false,busy=true,error="검사 또는 분석 중입니다. 완료 후 정리하세요."}; }
                 if (action == "automatic") { _logMaintenance.Automatic(); return new {ok=true}; }
                 if (action == "settings") return _logMaintenance.Configure(body);
                 if (action == "preview") return _logMaintenance.Preview();
@@ -119,7 +124,7 @@ namespace VisionQC.LocalAgent
                 stream = client.GetStream();
                 HttpRequest request = await ReadRequest(stream).ConfigureAwait(false);
                 if (request == null) { client.Close(); return; }
-                maintenanceWork = request.Path.StartsWith("/api/runtime/") || request.Path.StartsWith("/api/workspace/") || request.Path.StartsWith("/api/classification/") || request.Path == "/api/simulation/start" || (request.Path.StartsWith("/api/analysis/") && request.Path != "/api/analysis/status");
+                maintenanceWork = request.Path.StartsWith("/api/neurocle/") || request.Path.StartsWith("/api/runtime/") || request.Path.StartsWith("/api/workspace/") || request.Path.StartsWith("/api/classification/") || request.Path == "/api/simulation/start" || (request.Path.StartsWith("/api/analysis/") && request.Path != "/api/analysis/status");
                 if (maintenanceWork) Interlocked.Increment(ref _maintenanceWorkRequests);
                 origin = request.Headers.ContainsKey("origin") ? request.Headers["origin"] : "";
                 if (request.Method == "OPTIONS")
@@ -166,6 +171,13 @@ namespace VisionQC.LocalAgent
                     case "/api/pick/cancel": result = _picker.Cancel(DeserializeDictionary(request.Body)); break;
                     case "/api/naming/preview": result = PreviewNamingProfile(request.Body); break;
                     case "/api/image/preview": result = PreviewImage(request.Body); break;
+                    case "/api/neurocle/status": result = _neurocle.Status(); break;
+                    case "/api/neurocle/load": result = NeurocleRequest(request.Body,false); break;
+                    case "/api/neurocle/start": result = NeurocleRequest(request.Body,true); break;
+                    case "/api/neurocle/stop": result = _neurocle.Stop(); break;
+                    case "/api/neurocle/unload": result = _neurocle.Unload(); break;
+                    case "/api/neurocle/analysis": result = _neurocle.Bind(_analysis,request.Body); break;
+                    case "/api/neurocle/save-history": result = _neurocle.SaveHistory(_historyStore,request.Body); break;
                     case "/api/analysis/import/start": result = _analysis.StartImport(request.Body); break;
                     case "/api/analysis/remove-position": result = _analysis.RemovePosition(request.Body); break;
                     case "/api/analysis/status": result = _analysis.Status(request.Body); break;
@@ -237,6 +249,7 @@ namespace VisionQC.LocalAgent
                 vpdlAvailable = false,
                 instanceId = _instanceId,
                 agentVersion = Program.AgentVersion,
+                neurocle = _neurocle.Status(),
                 analysisApiVersion = 2,
                 engineVersion = "VisionQC Core · VPDL 미설치 모드",
                 installedVpdlVersion = "-",
@@ -286,6 +299,7 @@ namespace VisionQC.LocalAgent
 
         private object SelectVpdlWorker(string body)
         {
+            if(_neurocle.IsBusy)return new {ok=false,busy=true,error="뉴로클 작업 완료 후 VPDL 버전을 전환하세요."};
             Dictionary<string, object> request = DeserializeDictionary(body);
             string requested = GetString(request, "apiVersion", GetString(request, "version", ""));
             VpdlRuntimeCatalog.Installation target = VpdlRuntimeCatalog.FindByVersion(requested);
@@ -527,6 +541,7 @@ namespace VisionQC.LocalAgent
 
         public void Dispose()
         {
+            try { _neurocle.Dispose(); } catch { }
             try { _picker.Dispose(); } catch { }
             try { _analysis.Dispose();
             _history.Dispose(); } catch { }

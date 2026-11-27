@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.22-agent-v1.4.22",
-  "webVersion": "4.8.22",
-  "agentVersion": "1.4.22",
-  "minimumAgentVersion": "1.4.22",
+  "releaseTag": "visionqc-v4.8.23-agent-v1.4.23",
+  "webVersion": "4.8.23",
+  "agentVersion": "1.4.23",
+  "minimumAgentVersion": "1.4.23",
   "compatibility": {
-    "web": "4.8.22",
-    "agent": "1.4.22"
+    "web": "4.8.23",
+    "agent": "1.4.23"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.22.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.22.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.23.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.23.zip",
     "sha256": {
-      "agentInstaller": "3A045FE68E6CAE650BFC21E17F5E33C9BD39D99C8750362FF7B9B06902E9E744",
-      "offlinePackage": "E6ED32B4E88F99F9C10D450DECCEBCD44559E789DF28083E6037F11E3DA1E5CC"
+      "agentInstaller": "98ED4E08A3DB99D0E7B3DE216233F041AD82C05F55F6FCDC4614718783B5E924",
+      "offlinePackage": "927195DFA0DAD2BE8BA5D7A1F53133C0246FC72D518097DCB054DF826B1D2195"
     }
   },
-  "notes": "검사 진행 통신 분리·저장 명령 재사용·반복 집계 생략·Score 조회 복구·진행 로그 레이아웃 계산 축소"
+  "notes": "뉴로클 전용 시뮬레이션·Neuro-R SDK 독립 실행·명시적 판정 기준·공통 CSV/DB/대시보드 연결"
 }
