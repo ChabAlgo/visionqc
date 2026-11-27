@@ -158,3 +158,5 @@ Repository root에 이 ZIP의 내용물을 그대로 놓고 GitHub Pages를 `mai
 - `npm run test:browser` — Chromium FHD 실제 interaction 검사
 
 권장 Local Agent: **v0.2.12**
+
+뉴로클 설정 및 검증 범위: [NEUROCLE_INTEGRATION_KR.md](NEUROCLE_INTEGRATION_KR.md) · [4.8.23 변경 내역](RELEASE_NOTES_v4.8.23_KR.md)

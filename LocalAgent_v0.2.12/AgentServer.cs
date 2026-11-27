@@ -87,6 +87,7 @@ namespace VisionQC.LocalAgent
         private readonly SqliteRunStore _historyStore;
         private readonly HistoryService _history;
         private readonly AnalysisService _analysis;
+        private readonly NeurocleService _neurocle;
         private readonly LogMaintenance _logMaintenance;
         private int _maintenanceWorkRequests;
         private SqliteRunStore.RunStoreSession _simulationHistorySession;
@@ -111,6 +112,7 @@ namespace VisionQC.LocalAgent
             _simulationStore = new SqliteRunStore(Path.Combine(Path.GetDirectoryName(_historyStore.DatabasePath), "analysis-sources", "pending-" + Guid.NewGuid().ToString("N") + ".sqlite"));
             _history = new HistoryService(_historyStore, _json);
             _analysis = new AnalysisService(Path.Combine(Path.GetDirectoryName(_historyStore.DatabasePath), "analysis-cache"));
+            _neurocle = new NeurocleService(Path.GetDirectoryName(_historyStore.DatabasePath));
             _logMaintenance = Environment.GetEnvironmentVariable("VISIONQC_AGENT_CHILD") == "1" ? null : new LogMaintenance(Program.AgentHomeDirectory, () => Volatile.Read(ref _maintenanceWorkRequests) > 0);
             if (_parentProcessId > 0) Task.Run(MonitorParentProcess);
         }
@@ -170,14 +172,31 @@ namespace VisionQC.LocalAgent
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VisionQC", "LocalAgent", "data", "visionqc-history.sqlite");
         }
 
+        private object NeurocleRequest(string body,bool simulate)
+        {
+            if(!Monitor.TryEnter(_vpdlSync))return new {ok=false,busy=true,error="VPDL Runtime 작업이 진행 중입니다."};
+            try
+            {
+                if(_vpdlReservedForSimulation)return new {ok=false,busy=true,error="VPDL 검사가 진행 중입니다."};
+                if(!simulate && !_neurocle.IsBusy)
+                {
+                    string validation=_neurocle.ValidateLoad(body);
+                    if(validation!=null)return new {ok=false,error=validation};
+                    DisposeInspectionControlLocked();DisposePreloadedRuntimeLocked();
+                }
+                return _neurocle.Begin(body,simulate);
+            }
+            finally {Monitor.Exit(_vpdlSync);}
+        }
+
         private object Maintenance(string action, string body)
         {
             if (_logMaintenance == null) return new { ok=false,error="작업 프로세스에서는 정리할 수 없습니다." };
-            if (action == "status") return _logMaintenance.Status(_vpdlReservedForSimulation || _analysis.IsBusy);
+            if (action == "status") return _logMaintenance.Status(_vpdlReservedForSimulation || (_analysis.IsBusy || _neurocle.IsBusy));
             if (!Monitor.TryEnter(_vpdlSync)) { if(action=="automatic") _logMaintenance.DeferAutomatic(); return new {ok=false,busy=true,error="검사 또는 Runtime 로드 중입니다. 완료 후 정리하세요."}; }
             try
             {
-                if (_vpdlReservedForSimulation || _analysis.IsBusy) { if(action=="automatic") _logMaintenance.DeferAutomatic(); return new {ok=false,busy=true,error="검사 또는 분석 중입니다. 완료 후 정리하세요."}; }
+                if (_vpdlReservedForSimulation || (_analysis.IsBusy || _neurocle.IsBusy)) { if(action=="automatic") _logMaintenance.DeferAutomatic(); return new {ok=false,busy=true,error="검사 또는 분석 중입니다. 완료 후 정리하세요."}; }
                 if (action == "automatic") { _logMaintenance.Automatic(); return new {ok=true}; }
                 if (action == "settings") return _logMaintenance.Configure(body);
                 if (action == "preview") return _logMaintenance.Preview();
@@ -213,7 +232,7 @@ namespace VisionQC.LocalAgent
                 var request = await ReadRequest(stream).ConfigureAwait(false);
                 if (request == null) { client.Close(); return; }
 
-                maintenanceWork = request.Path.StartsWith("/api/runtime/") || request.Path.StartsWith("/api/workspace/") || request.Path.StartsWith("/api/classification/") || request.Path == "/api/simulation/start" || (request.Path.StartsWith("/api/analysis/") && request.Path != "/api/analysis/status");
+                maintenanceWork = request.Path.StartsWith("/api/neurocle/") || request.Path.StartsWith("/api/runtime/") || request.Path.StartsWith("/api/workspace/") || request.Path.StartsWith("/api/classification/") || request.Path == "/api/simulation/start" || (request.Path.StartsWith("/api/analysis/") && request.Path != "/api/analysis/status");
                 if (maintenanceWork) Interlocked.Increment(ref _maintenanceWorkRequests);
                 origin = request.Headers.ContainsKey("origin") ? request.Headers["origin"] : "";
                 if (request.Method == "OPTIONS")
@@ -291,6 +310,13 @@ namespace VisionQC.LocalAgent
                     case "/api/image/preview":
                         result = PreviewImage(request.Body);
                         break;
+                    case "/api/neurocle/status": result = _neurocle.Status(); break;
+                    case "/api/neurocle/load": result = NeurocleRequest(request.Body,false); break;
+                    case "/api/neurocle/start": result = NeurocleRequest(request.Body,true); break;
+                    case "/api/neurocle/stop": result = _neurocle.Stop(); break;
+                    case "/api/neurocle/unload": result = _neurocle.Unload(); break;
+                    case "/api/neurocle/analysis": result = _neurocle.Bind(_analysis,request.Body); break;
+                    case "/api/neurocle/save-history": result = _neurocle.SaveHistory(_historyStore,request.Body); break;
                     case "/api/analysis/import/start": result = _analysis.StartImport(request.Body); break;
                     case "/api/analysis/remove-position": result = _analysis.RemovePosition(request.Body); break;
                     case "/api/analysis/status": result = _analysis.Status(request.Body); break;
@@ -455,7 +481,7 @@ namespace VisionQC.LocalAgent
             PositionWorkerClient positionWorker = null;
             string signature = BuildRuntimePreloadSignature(req);
             lock (_vpdlSync) {
-                if (_vpdlReservedForSimulation)
+                if (_vpdlReservedForSimulation || _neurocle.IsBusy)
                     return new { ok = false, busy = true, error = "다른 VPDL 작업이 실행 중입니다. 완료 후 AI Suggest를 실행하세요." };
                 if (!HasCompatiblePreloadedRuntime(req, signature))
                     return new { ok = false, error = "현재 설정과 일치하는 사전 로드 Runtime이 없습니다. Simulation에서 Runtime File Load를 먼저 실행하세요." };
@@ -482,7 +508,7 @@ namespace VisionQC.LocalAgent
             }
             lock (_vpdlSync)
             {
-                if (_vpdlReservedForSimulation)
+                if (_vpdlReservedForSimulation || _neurocle.IsBusy)
                     return new { ok = false, busy = true, error = "다른 VPDL 작업이 실행 중입니다. 단일 검사는 작업 완료 후 다시 시도하세요." };
                 if (!HasCompatiblePreloadedRuntime(req, signature))
                     return new { ok = false, error = "현재 설정에 맞는 Runtime 사전 로드가 없습니다. Green 모드의 Runtime File Load를 먼저 실행하세요." };
@@ -601,6 +627,7 @@ namespace VisionQC.LocalAgent
                 vpdlAvailable = true,
                 instanceId = _instanceId,
                 agentVersion = Program.AgentVersion,
+                neurocle = _neurocle.Status(),
                 analysisApiVersion = 2,
                 engineVersion = "DL_Simulation v1.13 + VisionQC Workspace Inspect",
                 installedVpdlVersion = _vpdlVersion,
@@ -647,6 +674,7 @@ namespace VisionQC.LocalAgent
 
         private object SelectVpdlWorker(string body)
         {
+            if(_neurocle.IsBusy)return new {ok=false,busy=true,error="뉴로클 작업 완료 후 VPDL 버전을 전환하세요."};
             var request = DeserializeDictionary(body);
             string requested = FirstNonEmpty(GetString(request, "apiVersion", ""), GetString(request, "version", ""));
             var target = VpdlRuntimeCatalog.FindByVersion(requested);
@@ -693,6 +721,7 @@ namespace VisionQC.LocalAgent
         {
             lock (_vpdlSync)
             {
+                if (_neurocle.IsBusy)return new {ok=false,busy=true,error="뉴로클 작업이 진행 중입니다. 완료 후 VPDL Runtime을 확인하세요."};
                 if (_vpdlReservedForSimulation)
                 {
                     _licenseStatus = "Runtime Active";
@@ -729,10 +758,11 @@ namespace VisionQC.LocalAgent
 
             lock (_vpdlSync)
             {
-                if (_vpdlReservedForSimulation)
+                if (_vpdlReservedForSimulation || _neurocle.IsBusy)
                     return new RuntimePreloadResponse { ok = false, error = "Simulation이 실행 중입니다. 완료 또는 중지 후 Runtime File Load를 실행하세요." };
 
                 lock (_sync) { _simulationStartedUtc = DateTime.MinValue; _simulationEndedUtc = DateTime.MinValue; }
+                _neurocle.Unload();
                 DisposeInspectionControlLocked();
                 DisposePreloadedRuntimeLocked();
 
@@ -1261,7 +1291,7 @@ namespace VisionQC.LocalAgent
                     AppendAgentLog("INFO", "Workspace 구조 캐시 사용: " + Path.GetFileName(path));
                     return cached.Result;
                 }
-                if (_vpdlReservedForSimulation)
+                if (_vpdlReservedForSimulation || _neurocle.IsBusy)
                     return new WorkspaceInspectionResponse
                     {
                         ok = false,
@@ -1586,7 +1616,7 @@ namespace VisionQC.LocalAgent
             Dictionary<string, string> positionGpuAssignments = null;
             lock (_vpdlSync)
             {
-                if (_vpdlReservedForSimulation)
+                if (_vpdlReservedForSimulation || _neurocle.IsBusy)
                     return new { ok = false, error = "다른 VPDL 작업이 실행 중입니다. 잠시 후 다시 시도하세요." };
                 string signature = BuildRuntimePreloadSignature(req);
                 if (!HasCompatiblePreloadedRuntime(req, signature))
@@ -3107,6 +3137,7 @@ namespace VisionQC.LocalAgent
 
         public void Dispose()
         {
+            try { _neurocle.Dispose(); } catch { }
             try { _picker.Dispose(); } catch { }
             try { CompleteSimulationHistory("interrupted", "Agent 종료"); } catch { }
             try { _analysis.Dispose();
@@ -3126,6 +3157,7 @@ namespace VisionQC.LocalAgent
             }
             lock (_vpdlSync)
             {
+                _neurocle.Unload();
                 DisposeInspectionControlLocked();
                 DisposePreloadedRuntimeLocked();
                 _workspaceInspectionCache.Clear();
