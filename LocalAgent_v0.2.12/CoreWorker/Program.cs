@@ -9,7 +9,7 @@ namespace VisionQC.LocalAgent
 {
     internal static class Program
     {
-        internal const string AgentVersion = "1.4.24";
+        internal const string AgentVersion = "1.4.25";
         private static int _requestedExitCode;
 
         internal static string AgentHomeDirectory

@@ -9,7 +9,7 @@ const positions=Number(positionText),port=17936,base=`http://127.0.0.1:${port}`;
 const root=mkdtempSync(join(resolve('../Temp'),'v4822-runtime-')),input=join(root,'input');mkdirSync(input);mkdirSync(join(root,'output'));
 const originals=readdirSync(images).filter(name=>/\.(jpg|png|bmp)$/i.test(name)).sort().slice(0,3);assert.equal(originals.length,3);
 for(const name of originals)copyFileSync(join(images,name),join(input,name));
-const config={mode:'green',agentAnalysis:true,webVersion:'4.8.24',outputRoot:join(root,'output'),parallelPositions:positions>1,autoDistributeGpu:true,maxParallelPositions:4,csvMaxRows:2,csvSplitByDate:true,
+const config={mode:'green',agentAnalysis:true,webVersion:'4.8.25',outputRoot:join(root,'output'),parallelPositions:positions>1,autoDistributeGpu:true,maxParallelPositions:4,csvMaxRows:2,csvSplitByDate:true,
  green:{useGpu:true,gpuDevices:'0',keepSubfolders:true,jpegQuality:95,heatmapImageSave:false,printEvery:10,tools:[{toolName:'Crack',threshold:.5,judgement:'Crack'}],judgements:[{name:'Crack',priority:1}]},
  positions:Array.from({length:positions},(_,i)=>({key:'TEST_'+i,displayName:'TEST'+i,enabled:true,greenWorkspacePath:resolve(workspace),greenImageRoot:input,greenImageRoots:[input]}))};
 try{await fetch(base+'/api/status',{signal:AbortSignal.timeout(500)});throw Error('Isolated runtime test port occupied');}catch(error){if(error.message.includes('occupied'))throw error;}
