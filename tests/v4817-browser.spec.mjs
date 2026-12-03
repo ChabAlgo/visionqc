@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,verifyUiControls} from './ui-regression-fixture.mjs';
 import {readFileSync} from 'node:fs';
 const manifest=JSON.parse(readFileSync(new URL('../RELEASE_MANIFEST.json',import.meta.url)));
 const id='0123456789abcdef0123456789abcdef';
@@ -58,6 +58,7 @@ test('Tool image button precedes copy, pages exact paths and supports keyboard b
  await page.keyboard.press('ArrowRight');await expect(page.locator('#vq43-modal-viewport')).toContainText('마지막');
  expect(await page.evaluate(()=>window.__VISIONQC_DEBUG__.agentAnalysisSnapshot().records)).toBe(0);
  await page.locator('[data-vq-action="close-modal"]').click();await expect(page.locator('#vq43-modal')).not.toHaveClass(/open/);
+ verifyUiControls('data-vq-action=dashboard-day', 'data-vq-action=view-tool-images', 'data-vq-action=close-modal');
 });
 test('browser-imported Tool viewer uses selected date, final threshold and exact original paths',async({page})=>{
  await setup(page,false);
@@ -82,8 +83,13 @@ test('maintenance defaults to 30 days; preview is read-only and clean uses revie
  expect(requests.filter(r=>r.path.endsWith('/clean'))).toHaveLength(0);
  await page.locator('[data-vq-action="maintenance-clean"]').click();await expect(page.locator('.vq4817-maintenance-summary')).toContainText('2개 정리');
  expect(requests.find(r=>r.path.endsWith('/clean')).body).toEqual({planId:'fixture-plan'});
- await page.locator('#vq4817-log-days').fill('14');await page.locator('[data-vq-action="maintenance-save"]').click();await expect(page.locator('.vq4817-maintenance-summary')).toContainText('저장했습니다');
- expect(requests.find(r=>r.path.endsWith('/settings')).body).toMatchObject({retentionDays:14,automatic:true});await expect(page.locator('[data-vq-action="maintenance-clean"]')).toBeDisabled();
+ await page.locator('#vq4817-log-days').fill('14');
+ await page.locator('#vq4817-log-mb').fill('512');
+ await page.locator('#vq4817-auto-clean').uncheck();
+ await page.locator('[data-vq-action="maintenance-save"]').click();await expect(page.locator('.vq4817-maintenance-summary')).toContainText('저장했습니다');
+ expect(requests.find(r=>r.path.endsWith('/settings')).body).toMatchObject({retentionDays:14,automatic:false,maxMegabytes:512});await expect(page.locator('[data-vq-action="maintenance-clean"]')).toBeDisabled();
  await page.locator('#vq4817-log-days').fill('0');await page.locator('[data-vq-action="maintenance-save"]').click();await expect(page.locator('#vq43-toast')).toContainText('1~3650');
  expect(requests.filter(r=>r.path.endsWith('/settings'))).toHaveLength(1);
+ verifyUiControls('#vq4817-log-days', '#vq4817-log-mb', '#vq4817-auto-clean',
+   'data-vq-action=maintenance-preview', 'data-vq-action=maintenance-clean', 'data-vq-action=maintenance-save');
 });

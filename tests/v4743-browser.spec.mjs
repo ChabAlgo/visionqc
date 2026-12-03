@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,verifyUiControls} from './ui-regression-fixture.mjs';
 import {readFile} from 'node:fs/promises';
 async function setup(page){
  await page.route('http://127.0.0.1:*/api/**',r=>r.fulfill({contentType:'application/json',body:'{"ok":false}'}));
@@ -11,6 +11,18 @@ async function labels(page){return page.evaluate(()=>new Promise(resolve=>{
  window.addEventListener('visionqc:label-cells-data',e=>resolve(e.detail.items.map(i=>i.labels)),{once:true});
  window.dispatchEvent(new CustomEvent('visionqc:export-label-cells'));
 }));}
+test('Class Settings exposes help for the class name, shortcut and icon-only close',async({page})=>{
+ await setup(page);
+ await page.getByRole('button',{name:'Class Settings',exact:true}).click();
+ const modal=page.locator('.vq-class-settings');
+ const row=modal.locator('.vq-class-row').first();
+ await expect(row.locator('input').nth(0)).toHaveAttribute('title',/클래스 이름/);
+ await expect(row.locator('input').nth(1)).toHaveAttribute('title',/단축키/);
+ const close=modal.locator('button').filter({has:page.locator('svg.lucide-x')}).first();
+ await expect(close).toHaveAttribute('title',/클래스 설정을 닫/);
+ await close.click();
+ await expect(modal).toHaveCount(0);
+});
 test('clear shortcut is configurable, rejects collisions and persists',async({page})=>{
  await setup(page);
  await page.getByRole('button',{name:'Class Settings',exact:true}).click();
@@ -34,6 +46,22 @@ test('default Backspace clears all labels only on current image',async({page})=>
  expect((await labels(page))[0]).toEqual(['OK','CRACK','ETC']);
  await page.keyboard.press('Backspace');expect(await labels(page)).toEqual([[],['OK']]);
  await expect(page.locator('main img[alt="a.svg"]').first()).toBeVisible();
+});
+
+test('each classification button assigns the selected class to the intended image', async ({ page }) => {
+ await setup(page);
+ const imageRow = name => page.locator('button').filter({ has: page.locator('img[loading="lazy"][alt="' + name + '"]') });
+ const choices = [['OK', 'O', 'OK'], ['CRACK', '1', 'CRACK'], ['ETC', '2', 'ETC'],
+   ['FOIL', '3', 'FOIL_DAMAGE'], ['WELD', '4', 'MAIN_WELDING'], ['TAB', '5', 'NO_TAB'],
+   ['SPAT', '6', 'SPATTER'], ['TRIM', '7', 'TRIMMING']];
+ await imageRow('b.svg').click();
+ await page.getByRole('button', { name: 'OK (O)', exact: true }).click();
+ for (const [label, shortcut, id] of choices) {
+   await imageRow('a.svg').click();
+   await page.getByRole('button', { name: label + ' (' + shortcut + ')', exact: true }).click();
+   expect(await labels(page)).toEqual([[id], ['OK']]);
+ }
+ verifyUiControls(...choices.map(([label, shortcut]) => 'BUTTON:submit:' + label + ' (' + shortcut + ')'));
 });
 
 test('class preset JSON backs up slots and draft, restores after browser storage loss, and rejects invalid input atomically',async({page})=>{

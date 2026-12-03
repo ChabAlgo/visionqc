@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './ui-regression-fixture.mjs';
 
 test('date chart centers fixed slots, pages after ten, and only joins adjacent dots', async ({page}) => {
   await page.goto('/index.html?vqDebug=1&browserRegression=1');

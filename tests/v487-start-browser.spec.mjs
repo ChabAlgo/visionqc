@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect} from './ui-regression-fixture.mjs';
 
 test('Simulation start accepts an acknowledgement later than ten seconds without a second start',async({page})=>{
  let starts=0;

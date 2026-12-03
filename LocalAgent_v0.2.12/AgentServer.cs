@@ -232,9 +232,16 @@ namespace VisionQC.LocalAgent
                 var request = await ReadRequest(stream).ConfigureAwait(false);
                 if (request == null) { client.Close(); return; }
 
+                origin = request.Headers.ContainsKey("origin") ? request.Headers["origin"] : "";
+                if (request.Path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) && !IsAllowedOrigin(origin))
+                {
+                    await WriteResponse(stream, 403, "application/json", "{\"ok\":false,\"error\":\"Origin is not allowed.\"}", origin).ConfigureAwait(false);
+                    client.Close();
+                    return;
+                }
+
                 maintenanceWork = request.Path.StartsWith("/api/neurocle/") || request.Path.StartsWith("/api/runtime/") || request.Path.StartsWith("/api/workspace/") || request.Path.StartsWith("/api/classification/") || request.Path == "/api/simulation/start" || (request.Path.StartsWith("/api/analysis/") && request.Path != "/api/analysis/status");
                 if (maintenanceWork) Interlocked.Increment(ref _maintenanceWorkRequests);
-                origin = request.Headers.ContainsKey("origin") ? request.Headers["origin"] : "";
                 if (request.Method == "OPTIONS")
                 {
                     await WriteResponse(stream, 204, "text/plain", "", origin).ConfigureAwait(false);
@@ -2986,15 +2993,20 @@ namespace VisionQC.LocalAgent
                 int colon = lines[i].IndexOf(':');
                 if (colon > 0) req.Headers[lines[i].Substring(0, colon).Trim().ToLowerInvariant()] = lines[i].Substring(colon + 1).Trim();
             }
+            if (req.Path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) &&
+                req.Headers.TryGetValue("origin", out var requestOrigin) && !IsAllowedOrigin(requestOrigin)) return req;
+            const int maxBodyLength = 128 * 1024 * 1024; // Includes the supported 80 MiB image after base64 encoding.
             int contentLength = 0;
-            if (req.Headers.ContainsKey("content-length")) int.TryParse(req.Headers["content-length"], out contentLength);
+            if (req.Headers.TryGetValue("content-length", out var length) &&
+                (!int.TryParse(length, out contentLength) || contentLength < 0 || contentLength > maxBodyLength)) return null;
             int bodyStart = headerEnd + 4;
             var body = new MemoryStream();
-            if (all.Length > bodyStart) body.Write(all, bodyStart, all.Length - bodyStart);
+            int buffered = Math.Min(contentLength, all.Length - bodyStart);
+            if (buffered > 0) body.Write(all, bodyStart, buffered);
             while (body.Length < contentLength)
             {
                 int read = await stream.ReadAsync(buffer, 0, Math.Min(buffer.Length, contentLength - (int)body.Length)).ConfigureAwait(false);
-                if (read <= 0) break;
+                if (read <= 0) return null;
                 body.Write(buffer, 0, read);
             }
             req.Body = Encoding.UTF8.GetString(body.ToArray());

@@ -10,7 +10,7 @@ $fixture=Join-Path $taskRoot 'NeurocleServiceTests.exe'
 & $compiler /nologo /target:exe /platform:x64 /r:System.Web.Extensions.dll ("/out:"+$fixture) (Join-Path $PSScriptRoot 'fixtures/NeurocleServiceTests.cs')
 if($LASTEXITCODE -ne 0){throw 'Fixture build failed'}
 if(!$WorkerPath){$WorkerPath=Join-Path $PSScriptRoot '../Launcher/bin/x64/Release/Workers/Core/VisionQC.CoreWorker.exe'}
-$taskArguments=@((Join-Path $taskRoot 'fixtures'),$WorkerPath,(Join-Path $PSScriptRoot 'fixtures/NeurocleFakeBinding.cs.txt'))
+$taskArguments=@((Join-Path $taskRoot 'fixtures'),$WorkerPath,(Join-Path $PSScriptRoot 'fixtures/NeurocleFakeBinding.cs.txt'),(Join-Path $PSScriptRoot 'fixtures/NeurocleFakeFlowchartBinding.cs.txt'))
 if($SdkRoot){$taskArguments+=$SdkRoot}
 & $fixture @taskArguments
 if($LASTEXITCODE -ne 0){throw 'Neurocle service tests failed'}

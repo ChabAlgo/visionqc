@@ -32,6 +32,13 @@ internal static class NeurocleServiceTests
     new {key="tca",name="TCA",imageRoots=new[]{images,Path.Combine(images,"sub")},models=new[]{new {id="tca/a",name="Crack, A",path=model,okClasses=new[]{0},scoreScale=1,policyConfirmed=true},new {id="tca/b",name="Edge",path=model,okClasses=new[]{0},scoreScale=1,policyConfirmed=true}}},
     new {key="bca",name="BCA",imageRoots=new[]{images},models=new[]{new {id="bca/a",name="Crack, A",path=model,okClasses=new[]{0},scoreScale=1,policyConfirmed=true},new {id="bca/b",name="Edge",path=model,okClasses=new[]{0},scoreScale=1,policyConfirmed=true}}}}};
    string body=Json.Serialize(config);
+   string flowchart=Path.ChangeExtension(model,".nrfc");
+   File.WriteAllText(flowchart,"SYNTHETIC FORMAT FIXTURE");
+   var unsupported=Map(Call("Begin",body.Replace(Json.Serialize(model),Json.Serialize(flowchart)),false));
+   Assert(!(bool)unsupported["ok"]&&unsupported["error"].ToString().Contains(".nrfc Flowchart"),"Flowchart requires its own integration");
+   string bindingPath=Path.Combine(sdk,"csharp","nrt.cs");
+   // A binding can advertise a partial API. It must not prevent standalone Predictor use.
+   File.AppendAllText(bindingPath,"\nnamespace nrt { public class FlowchartV2 { public void get_result_by_model_idx() {} } }\n");
    Assert(!(bool)Map(Call("Begin",body,true))["ok"],"run requires matching loaded models");
    Assert((bool)Map(Call("Begin",body,false))["ok"],"load accepted");var loaded=Wait();Assert((bool)loaded["ready"],"synthetic model load: "+loaded["error"]);
    Assert(!(bool)Map(Call("Begin",body.Replace("\"policyConfirmed\":true","\"policyConfirmed\":false"),true))["ok"],"policy must be confirmed");
@@ -74,9 +81,16 @@ internal static class NeurocleServiceTests
    Assert((bool)Map(Call("Begin",body,false))["ok"],"crash load accepted");var failed=Wait();Assert((string)failed["stage"]=="failed"&&failed["error"].ToString().Contains("255"),"native exit surfaces exit code");
    Assert(!(bool)failed["ready"]&&!(bool)failed["busy"],"Agent survives native exit and can retry");
    Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT",null);Assert((bool)Map(Call("Begin",body,false))["ok"],"retry after crash");Assert((bool)Wait()["ready"],"retry recovers");
-   if(args.Length>3)
+   Assert((bool)Map(Call("Begin",body.Replace(Json.Serialize(model),Json.Serialize(flowchart)),false))["ok"],"partial SDK load request accepted");
+   var incompatible=Wait();
+   Assert((string)incompatible["stage"]=="failed"&&incompatible["error"].ToString().Contains("FlowchartV2"),"partial SDK reports Flowchart incompatibility");
+   Assert((bool)Map(Call("Begin",body,false))["ok"]&&(bool)Wait()["ready"],"standalone model works after incompatible Flowchart");
+   File.Copy(args[2],bindingPath,true);
+   File.AppendAllText(bindingPath,File.ReadAllText(args[3]));
+   VerifyFlowchart(root,sdk,output,flowchart);
+   if(args.Length>4)
    {
-    var actual=new {runtimeDirectory=args[3],device="cpu",deviceIndex=0,channels=3,thresholdFlag=true,positions=new[]{new {key="sample",name="SAMPLE",models=new[]{new {id="sample",name="SDK sample",path=Path.Combine(args[3],"NRT_Example_4","example_data","cls_ex_model.net")}}}}};
+    var actual=new {runtimeDirectory=args[4],device="cpu",deviceIndex=0,channels=3,thresholdFlag=true,positions=new[]{new {key="sample",name="SAMPLE",models=new[]{new {id="sample",name="SDK sample",path=Path.Combine(args[4],"NRT_Example_4","example_data","cls_ex_model.net")}}}}};
     Assert((bool)Map(Call("Begin",Json.Serialize(actual),false))["ok"],"real SDK load request accepted");var native=Wait();
     File.WriteAllText(Path.Combine(root,"real-sdk-status.json"),Json.Serialize(native),new UTF8Encoding(false));
     Console.WriteLine("REAL SDK: "+native["stage"]+" | "+native["error"]);
@@ -84,5 +98,59 @@ internal static class NeurocleServiceTests
    File.WriteAllText(Path.Combine(root,"assertions.json"),Json.Serialize(new {passed=true,synthetic=true,runId=run,outputs=outputs}),new UTF8Encoding(false));Console.WriteLine("PASS: Neurocle synthetic native-process integration scenarios");
   }
   finally{((IDisposable)Service).Dispose();Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT",null);}
+ }
+
+ static string FlowchartConfig(string sdk,string output,string model,string images)
+ {
+  return Json.Serialize(new {runtimeDirectory=sdk,device="cpu",outputRoot=output,positions=new[]{
+   new {key="tca",name="TCA",imageRoots=new[]{images},models=new[]{new {id="flowchart",name="Sequential",path=model,policyConfirmed=true}}}}});
+ }
+
+ static void VerifyFlowchart(string root,string sdk,string output,string model)
+ {
+  string images=Path.Combine(root,"flowchart-images");
+  Directory.CreateDirectory(images);
+  foreach(string name in new[]{"fixture_all_ok.png","fixture_first_ng.png","fixture_second_ng.png"})
+   File.WriteAllText(Path.Combine(images,name),"SYNTHETIC FLOWCHART IMAGE");
+  string config=FlowchartConfig(sdk,output,model,images);
+  var started=Map(Call("Begin",config,false));
+  Assert((bool)started["ok"],"valid sequential Flowchart load request: "+Json.Serialize(started));
+  var loaded=Wait();
+  Assert((bool)loaded["ready"],"valid sequential Flowchart loads: "+loaded["error"]);
+  Assert((bool)Map(Call("Begin",config,true))["ok"],"valid sequential Flowchart runs");
+  var complete=Wait();
+  Assert((string)complete["stage"]=="completed","valid sequential Flowchart completes: "+complete["error"]);
+  string csv=((System.Collections.ArrayList)complete["outputFiles"]).Cast<string>().Single();
+  var expected=new[]{Tuple.Create("_all_ok","OK",.35,2),Tuple.Create("_first_ng","First",.93,1),Tuple.Create("_second_ng","Second",.93,2)};
+  foreach(var item in expected)
+  {
+   string row=File.ReadLines(csv).Single(line=>line.Contains(item.Item1));
+   int rawStart=row.IndexOf(",\"[",StringComparison.Ordinal)+2;
+   string raw=row.Substring(rawStart,row.Length-rawStart-1).Replace("\"\"","\"");
+   var tool=Json.Deserialize<List<Dictionary<string,object>>>(raw).Single();
+   Assert(tool["predictedLabel"].ToString()==item.Item2,"expected Flowchart branch "+item.Item2);
+   Assert(tool["result"].ToString()==(item.Item2=="OK"?"OK":"NG"),"expected combined verdict");
+   Assert(Math.Abs(Convert.ToDouble(tool["score"])-item.Item3)<.000001,"expected Flowchart score");
+   Assert(((System.Collections.ArrayList)tool["flowchartStages"]).Count==item.Item4,"only executed steps are recorded");
+  }
+  foreach(string invalid in new[]{"empty","incomplete","first_ng_after_ng","out_of_order","score_invalid"})
+  {
+   string invalidImages=Path.Combine(root,"flowchart-"+invalid);
+   Directory.CreateDirectory(invalidImages);
+   File.WriteAllText(Path.Combine(invalidImages,"fixture_"+invalid+".png"),"SYNTHETIC FLOWCHART IMAGE");
+   string invalidConfig=FlowchartConfig(sdk,output,model,invalidImages);
+   Assert((bool)Map(Call("Begin",invalidConfig,false))["ok"]&&(bool)Wait()["ready"],"reload for "+invalid);
+   Assert((bool)Map(Call("Begin",invalidConfig,true))["ok"],"start fixture "+invalid);
+   var failed=Wait();
+   Assert((string)failed["stage"]=="failed"&&Convert.ToInt64(failed["processed"])==0,"reject invalid Flowchart result "+invalid);
+  }
+  foreach(string invalid in new[]{"duplicates","no_ok"})
+  {
+   string invalidModel=Path.Combine(root,invalid+".nrfc");
+   File.WriteAllText(invalidModel,"SYNTHETIC FLOWCHART MODEL");
+   Assert((bool)Map(Call("Begin",FlowchartConfig(sdk,output,invalidModel,images),false))["ok"],"load "+invalid);
+   Assert((string)Wait()["stage"]=="failed","reject invalid Flowchart metadata "+invalid);
+  }
+  Console.WriteLine("PASS: Flowchart sequential OK/NG, score, skipped and invalid stages, and disallowed metadata");
  }
 }

@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.23-agent-v1.4.23",
-  "webVersion": "4.8.23",
-  "agentVersion": "1.4.23",
-  "minimumAgentVersion": "1.4.23",
+  "releaseTag": "visionqc-v4.8.24-agent-v1.4.24",
+  "webVersion": "4.8.24",
+  "agentVersion": "1.4.24",
+  "minimumAgentVersion": "1.4.24",
   "compatibility": {
-    "web": "4.8.23",
-    "agent": "1.4.23"
+    "web": "4.8.24",
+    "agent": "1.4.24"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.23.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.23.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.24.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.24.zip",
     "sha256": {
-      "agentInstaller": "98ED4E08A3DB99D0E7B3DE216233F041AD82C05F55F6FCDC4614718783B5E924",
-      "offlinePackage": "927195DFA0DAD2BE8BA5D7A1F53133C0246FC72D518097DCB054DF826B1D2195"
+      "agentInstaller": "49955375B0B7D1BD0F781A5004D69AF6735D0E2BA321C6835F04064802B0B41E",
+      "offlinePackage": "96CD59A5EE42C6AA67D75A566A779EDC84E7BDB68579B4B854E421515B8EE7D5"
     }
   },
-  "notes": "뉴로클 전용 시뮬레이션·Neuro-R SDK 독립 실행·명시적 판정 기준·공통 CSV/DB/대시보드 연결"
+  "notes": "Agent 허용 Origin·요청 본문 제한·뉴로클 순차 Flowchart·Judgement 우선순위·Blue Stream Tool 갱신·UI 전수 검증"
 }

@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, verifyUiControls } from './ui-regression-fixture.mjs';
 
 async function open(page) {
   await page.goto('/index.html?vqDebug=1&browserRegression=1', { waitUntil:'domcontentloaded' });
@@ -63,6 +63,22 @@ test('classification preserves a right-side focus above 100 percent during norma
   await expect.poll(async () => (await normalizedFocus(page)).x, { timeout:5000 }).toBeGreaterThan(.72);
   await expect.poll(async () => Math.abs((await normalizedFocus(page)).x - before.x), { timeout:5000 }).toBeLessThan(.06);
   await expect.poll(async () => Math.abs((await normalizedFocus(page)).y - before.y), { timeout:5000 }).toBeLessThan(.06);
+});
+
+test('classification arrow and thumbnail tooltips lead to the expected image', async ({ page }) => {
+  await open(page);
+  await page.locator('input[type="file"][accept="image/*"]').setInputFiles([svgFile(1), svgFile(2)]);
+  const next = page.locator('button').filter({ has: page.locator('svg.lucide-chevron-right') }).first();
+  await expect(next).toHaveAttribute('title', '다음 이미지');
+  await expect(page.locator('main img[alt="classification-01.svg"]').first()).toBeVisible();
+  await next.click();
+  await expect(page.locator('main img[alt="classification-02.svg"]').first()).toBeVisible();
+  const imageRow = name => page.locator('button').filter({ has: page.locator('img[loading="lazy"][alt="' + name + '"]') });
+  await imageRow('classification-01.svg').click();
+  await expect(page.locator('main img[alt="classification-01.svg"]').first()).toBeVisible();
+  await imageRow('classification-02.svg').click();
+  await expect(page.locator('main img[alt="classification-02.svg"]').first()).toBeVisible();
+  verifyUiControls('classification:select-image');
 });
 
 test('dashboard chart, Position cards, misses and Threshold inputs fit the requested geometry', async ({ page }) => {

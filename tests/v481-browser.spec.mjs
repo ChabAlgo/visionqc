@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,verifyUiControls} from './ui-regression-fixture.mjs';
 import {readFileSync} from 'node:fs';
 
 test('Progress log burst preserves lines and bounds forced scroll layout reads to one frame',async({page})=>{
@@ -13,6 +13,7 @@ test('Score request failure can retry without replacing the analysis or losing i
  await page.evaluate(()=>window.__VISIONQC_DEBUG__.setPage('analysis'));
  await expect(page.locator('#vq43-agent-score-status')).toContainText('Synthetic temporary busy');
  await page.locator('[data-agent-score-retry]').click();
+ verifyUiControls('data-agent-score-retry');
  await expect.poll(async()=> (await page.evaluate(()=>window.__VISIONQC_DEBUG__.agentAnalysisSnapshot())).points).toBe(300);
  expect(requests.filter(r=>r.path==='/api/analysis/import/start')).toHaveLength(0);
 });
@@ -37,6 +38,7 @@ test('Score page response for an old Position cannot block loading the newly sel
  release();
  await expect.poll(async()=> (await page.evaluate(()=>window.__VISIONQC_DEBUG__.agentAnalysisSnapshot())).scoreOffset).toBe(0);
  await expect(page.locator('.vq43-analysis-page .vq43-history-navigation')).toContainText('1–300');
+ verifyUiControls('data-vq-dropdown-toggle=position','data-value');
 });
 
 const id='0123456789abcdef0123456789abcdef';
@@ -75,6 +77,7 @@ test('Browser dashboard copies exact inspection paths per Tool, threshold, misse
  await page.locator('[data-vq-action="copy-miss-images"]').click();await expect.poll(()=>exports.length).toBe(2);expect(exports[1].imagePaths).toEqual([{path:source[4],position:'AN(TOP)'}]);
  await page.locator('[data-vq-action="copy-all-images"]').click();await expect.poll(()=>exports.length).toBe(3);expect(exports[2].imagePaths.map(e=>e.path)).toEqual(source);
  expect(JSON.stringify(exports)).not.toContain('preview.png');expect(JSON.stringify(exports)).not.toContain('processed.png');
+ verifyUiControls('data-position','data-vq-action=miss-tab');
  // Even an existing alternative path must not replace an empty canonical inspection path.
  await page.evaluate(async()=>{await window.__VISIONQC_DEBUG__.seedCsv('ImagePath,Cell ID,Total_result,Crack_result,Crack_score,FullPath\nC:\\Mixed\\preview.png,P163GG22M2100003,NG,NG,.9,');});
  await page.locator('[data-vq-action="copy-all-images"]').click();await expect(page.locator('#vq43-toast')).toContainText('절대 경로');expect(exports).toHaveLength(3);
@@ -135,6 +138,7 @@ test('Multiple CSV picker submits every selected file and exposes dashboard grap
  await expect(page.locator('[data-vq-action="download-chart-csv"]')).toBeVisible();
  await expect(page.locator('.vq43-history-point')).toHaveCount(10);
  expect(await page.evaluate(()=>window.__VISIONQC_DEBUG__.agentAnalysisSnapshot())).toMatchObject({records:0,rows:0,total:4000000});
+ verifyUiControls('data-vq-action=choose-result');
 });
 
 test('Scoped Agent CSV requests preserve date, Tool and Position filters; history exports all matches',async({page})=>{
@@ -165,6 +169,7 @@ test('Scoped Agent CSV requests preserve date, Tool and Position filters; histor
  await expect.poll(()=>requests.filter(r=>r.path==='/api/history/search').at(-1)?.body.positions).toEqual(['AN(TOP)']);
  await page.locator('[data-vq-action="history-day"]').click();
  await expect.poll(()=>requests.filter(r=>r.path==='/api/history/search').at(-1)?.body.fromDate).toBe(days[2].date);
+ verifyUiControls('data-chart-scope','data-vq-action=history-day');
  await expect(page.locator('[data-vq-action="history-refresh"]')).toBeEnabled();
  await page.locator('[data-history-field="fromDate"]').fill('2026-02-01');
  await page.locator('[data-vq-action="download-chart-csv"]').click();
@@ -186,6 +191,7 @@ test('Agent dashboard keeps four million rows out of browser and pages misses wi
  await expect(page.getByRole('button',{name:cell(101),exact:true})).toBeVisible();
  snapshot=await page.evaluate(()=>window.__VISIONQC_DEBUG__.agentAnalysisSnapshot());
  expect(snapshot.total).toBe(4000000);expect(snapshot.rows).toBe(0);
+ verifyUiControls('data-vq-action=agent-miss-next','data-vq-action=agent-miss-prev');
 });
 
 test('Agent date navigation clamps left boundary and fills last ten dates',async({page})=>{
@@ -196,6 +202,7 @@ test('Agent date navigation clamps left boundary and fills last ten dates',async
  await previous.click({force:true});await expect.poll(async()=> (await page.evaluate(()=>window.__VISIONQC_DEBUG__.agentAnalysisSnapshot())).dateWindow.start).toBe(0);
  await page.locator('[data-vq-action="history-chart-latest"]').click();
  await expect.poll(async()=> (await page.evaluate(()=>window.__VISIONQC_DEBUG__.agentAnalysisSnapshot())).dateWindow.start).toBe(13);
+ verifyUiControls('data-vq-action=history-chart-prev','data-vq-action=history-chart-latest');
  expect((await page.evaluate(()=>window.__VISIONQC_DEBUG__.agentAnalysisSnapshot())).dateWindow.rows).toHaveLength(10);
 });
 
@@ -239,6 +246,7 @@ test('Agent report fetches every date while dashboard stays at ten',async({page}
  const requests=await setup(page);
  const popup=page.waitForEvent('popup');await page.locator('[data-vq-action="export-summary-report"]').click();const report=await popup;
  await expect(report.locator('.chart circle')).toHaveCount(23);await expect(report.locator('.chart')).toHaveCount(2);
+ verifyUiControls('data-vq-action=export-summary-report');
  expect(requests.some(r=>r.path.endsWith('/dates')&&r.body.allDates===true)).toBe(true);
  expect((await page.evaluate(()=>window.__VISIONQC_DEBUG__.agentAnalysisSnapshot())).dateWindow.rows).toHaveLength(10);
  await report.close();
@@ -297,6 +305,7 @@ test('staged Position import cancellation keeps prior input and sends only the s
  const progress=page.locator('#vq43-analysis-import-progress');await expect(progress).toContainText('250행');await progress.getByRole('button',{name:'취소'}).click();await expect(progress).toHaveCount(0);
  await expect(row).toContainText('results.csv');await expect(row).not.toContainText('new_001.csv');await expect(page.locator('#vq43-toast')).toContainText('cancelled');
  expect(imports[0]).toMatchObject({analysisId:id,position:'AN(TOP)',filePaths:files,fileAssignments:files.map(path=>({path,position:'AN(TOP)'}))});
+ verifyUiControls('BUTTON:submit:취소');
 });
 
 test('a failed summary request after import commit retains new filenames and recovers the dashboard',async({page})=>{
@@ -361,6 +370,7 @@ test('lost Position removal acknowledgement reconciles its receipt without repea
  await page.route('http://127.0.0.1:*/api/analysis/status',route=>route.fulfill({json:request?{...done(null),importRequestId:request.importRequestId,importCommitted:true,imported:0}:done(null)}));
  await page.route('http://127.0.0.1:*/api/analysis/dashboard',route=>route.fulfill({json:done(request?{...model,recordCount:0,rawRowCount:0,tools:[],positionSummaries:[],positionToolSummaries:[]}:model)}));
  const row=page.locator('.vq43-input-row[data-vq-position="AN(TOP)"]');await row.locator('[data-vq-action="remove-result"]').click();await expect(row).toContainText('미입력');expect(posts).toBe(1);expect(request.importRequestId).toMatch(/^[a-f0-9]{32}$/);
+ verifyUiControls('data-vq-action=remove-result');
 });
 
 test('Without Agent, one picker imports multiple CSV and XLSX into selected Position and preserves other rows',async({page})=>{
@@ -414,8 +424,17 @@ test('Agent score layout preserves original two-column controls in both themes',
  await expect(page.locator('.vq43-history-navigation')).toContainText('301–600 / 601');
  await page.locator('[data-agent-score-page="-1"]').click();
  await expect(page.locator('.vq43-history-navigation')).toContainText('1–300 / 601');
+ verifyUiControls('data-agent-score-page','data-vq-action=theme-toggle');
  await page.locator('[data-vq-action="open-chart-modal"]').click();
  await expect(page.locator('#vq43-chart-modal')).toHaveClass(/open/);
+ await page.locator('#vq43-chart-modal-viewport').hover();
+ await page.mouse.wheel(0,-120);
+ await expect(page.locator('#vq43-chart-modal-zoom-value')).toHaveText('114%');
+ await page.locator('[data-vq-action="chart-modal-reset"]').click();
+ await expect(page.locator('#vq43-chart-modal-zoom-value')).toHaveText('100%');
+ await page.locator('[data-vq-action="close-chart-modal"]').click();
+ await expect(page.locator('#vq43-chart-modal')).not.toHaveClass(/open/);
+ verifyUiControls('data-vq-action=open-chart-modal','data-vq-action=chart-modal-reset','data-vq-action=close-chart-modal');
 });
 
 test('Agent score graph uses exact full count and bounded equal-score pages',async({page})=>{
@@ -510,9 +529,14 @@ for(const outcome of ['save','cancel','error'])test(`Agent score single-image ${
  await expect.poll(()=>requests.filter(r=>r.path==='/api/pick/start').length).toBe(1);
  expect(requests.find(r=>r.path==='/api/pick/start').body).toMatchObject({kind:'save-image',suggestedName:'1.png'});
  if(outcome==='cancel'){await expect(page.locator('[data-vq-action="copy-single-image"]')).toBeEnabled();expect(requests.filter(r=>r.path==='/api/image/copy-single')).toHaveLength(0);}
- else{await expect.poll(()=>requests.filter(r=>r.path==='/api/image/copy-single').length).toBe(1);expect(requests.find(r=>r.path==='/api/image/copy-single').body).toMatchObject({sourcePath:'C:\\Images\\1.png',targetPath:'C:\\Exports\\1.png'});}
+ else{
+  await expect.poll(()=>requests.filter(r=>r.path==='/api/image/copy-single').length).toBe(1);
+  expect(requests.find(r=>r.path==='/api/image/copy-single').body).toMatchObject({sourcePath:'C:\\Images\\1.png',targetPath:'C:\\Exports\\1.png'});
+  await expect(page.locator('#vq43-toast')).toContainText(outcome==='error'?'fixture missing source':'이미지 한 장 저장 완료');
+ }
  expect(requests.filter(r=>r.path==='/api/history/export/start'||r.path==='/api/analysis/export')).toHaveLength(0);
  await expect(page.locator('#vq43-modal')).toHaveClass(/open/);
+ verifyUiControls('data-vq-action=copy-single-image');
 });
 
 test('all analysis bulk image buttons consistently choose a folder and pass the intended group',async({page})=>{
@@ -525,6 +549,7 @@ test('all analysis bulk image buttons consistently choose a folder and pass the 
   await expect.poll(()=>requests.filter(r=>r.path==='/api/analysis/export').length).toBe(before+1);
   expect(requests.filter(r=>r.path==='/api/analysis/export').at(-1).body).toMatchObject({copyImages:true,imageGroup:group});
   expect(requests.filter(r=>r.path==='/api/pick/start').at(-1).body.kind).toBe('folder');
+  verifyUiControls('data-vq-action='+action);
  }
  await page.route('http://127.0.0.1:*/api/history/**',async route=>{
   const path=new URL(route.request().url()).pathname,body=route.request().postDataJSON();requests.push({path,body});

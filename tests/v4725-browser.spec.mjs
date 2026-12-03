@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,selectWithKeyboard,verifyUiControls} from './ui-regression-fixture.mjs';
 test('strict date graph filters all main aggregates before Cell-Position deduplication and restores all',async({page})=>{
  await page.goto('/index.html?vqDebug=1&browserRegression=1',{waitUntil:'domcontentloaded'});
  await page.waitForFunction(()=>window.__VISIONQC_DEBUG__);
@@ -29,19 +29,20 @@ test('timestamp format controls token activation and named rules save/load acros
  await page.goto('/index.html?vqDebug=1&browserRegression=1',{waitUntil:'domcontentloaded'});
  const mode=page.locator('[data-naming-field="dateTime"][data-naming-key="mode"]'), token=page.locator('[data-naming-field="dateTime"][data-naming-key="tokenIndex"]');
  await expect(mode).toHaveValue('compact'); await expect(token).toBeDisabled();
- await mode.selectOption('split'); await expect(token).toBeDisabled();
- await mode.selectOption('token');await expect(token).toBeEnabled();await token.fill('4');
+ await selectWithKeyboard(mode,'split'); await expect(token).toBeDisabled();
+ await selectWithKeyboard(mode,'token');await expect(token).toBeEnabled();await token.fill('4');
  await page.locator('#vq43-naming-name').fill('token rule');
  await page.locator('[data-vq-action="naming-profile-save"]').click();
- await mode.selectOption('split');
+ await selectWithKeyboard(mode,'split');
  await page.locator('#vq43-naming-name').fill('split rule');
  await page.locator('[data-vq-action="naming-profile-save"]').click();
  await page.reload();
- await page.locator('#vq43-naming-saved').selectOption({label:'token rule · v1'});
+ await selectWithKeyboard(page.locator('#vq43-naming-saved'),await page.locator('#vq43-naming-saved option',{hasText:'token rule · v1'}).getAttribute('value'));
  await page.locator('[data-vq-action="naming-profile-load"]').click();
  await expect(mode).toHaveValue('token');await expect(token).toHaveValue('4');await expect(token).toBeEnabled();
- await page.locator('#vq43-naming-saved').selectOption({label:'split rule · v1'});
+ await selectWithKeyboard(page.locator('#vq43-naming-saved'),await page.locator('#vq43-naming-saved option',{hasText:'split rule · v1'}).getAttribute('value'));
  await page.locator('[data-vq-action="naming-profile-load"]').click();await expect(mode).toHaveValue('split');await expect(token).toBeDisabled();
+ verifyUiControls('#vq43-naming-saved','#vq43-naming-name','data-naming-field','data-vq-action=naming-profile-load','data-vq-action=naming-profile-save');
 });
 
 test('CSV graph uses filename capture date instead of simulation execution date',async({page})=>{
@@ -71,6 +72,7 @@ test('AI SUGGEST button calls local runtime without API key and keeps labels on 
  fail=true; await button.click();await expect.poll(()=>calls).toBe(2);
  await expect(page.locator('#vq43-toast')).toContainText('실패');
  expect(external).toEqual([]);
+ verifyUiControls('BUTTON:submit:AI Suggest');
 });
 
 test('history DB delete requires confirmation and refreshes the empty database',async({page})=>{
@@ -85,6 +87,7 @@ test('history DB delete requires confirmation and refreshes the empty database',
  page.once('dialog',dialog=>dialog.dismiss());await button.click();expect(deleteCalls).toBe(0);
  page.once('dialog',dialog=>dialog.accept());await button.click();await expect.poll(()=>deleteCalls).toBe(1);
  await expect(page.locator('#vq43-toast')).toContainText('10건을 삭제');
+ verifyUiControls('data-vq-action=history-delete-all');
 });
 
 test('daily NG chart expands a five percent peak to a zero-to-eight-percent axis',async({page})=>{
