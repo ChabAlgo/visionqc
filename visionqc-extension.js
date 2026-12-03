@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.8.24';
+  const VERSION = '4.8.25';
   const DEFAULT_POSITION_DEFS = [
     { key:'CA_TOP', name:'CA(TOP)' },
     { key:'AN_TOP', name:'AN(TOP)' },
@@ -27,9 +27,9 @@
   const NG_POSITION_PREFIX = 'ng-position:';
   const IMG_RE = /\.(png|jpe?g|bmp|gif|webp|tif?f)$/i;
   const LOCAL_AGENT_URL = 'http://127.0.0.1:17891';
-  const EXPECTED_AGENT_VERSION = '1.4.24';
-  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.24.exe';
-  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.24.zip';
+  const EXPECTED_AGENT_VERSION = '1.4.25';
+  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.25.exe';
+  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.25.zip';
   // SQLite에는 사용자가 명시적으로 남기려는 두 종류의 결과만 표시한다.
   // 이전 버전의 단발 검사(single-inspection) 이력은 보존하되 화면 집계에서는 제외한다.
   const PERSISTED_HISTORY_SOURCE_TYPES = ['simulation', 'csv-import', 'csv-file-stream'];
@@ -4644,10 +4644,17 @@
         form.green.judgements[index][field] = input.type === 'number' ? Number(input.value) : input.value;
         persistSimulationForm();
       };
-      // Priority is the judgement order sent to the Agent. A committed value moves the row,
-      // instead of being silently replaced by its previous position.
-      const commitPriority = () => { if (!state.simulationProgress?.running) setSimulationJudgementPriority(index, input.value); };
-      input.oninput = sync; input.onchange = field === 'priority' ? commitPriority : sync; input.onclick = (e) => e.stopPropagation(); input.onkeydown = (e) => e.stopPropagation();
+      if (field === 'priority') {
+        // Keep draft values out of the saved order until the user commits the edit.
+        input.oninput = null;
+        input.onchange = () => {
+          if (!state.simulationProgress?.running) setSimulationJudgementPriority(index, input.value);
+        };
+      } else {
+        input.oninput = sync;
+        input.onchange = sync;
+      }
+      input.onclick = (e) => e.stopPropagation(); input.onkeydown = (e) => e.stopPropagation();
     });
     $$('[data-sim-fallback-index]', shell).forEach((input) => {
       const index = Number(input.dataset.simFallbackIndex);
@@ -5441,10 +5448,10 @@
     const item = form.green.judgements[index];
     const isError = (judgement) => String(judgement?.name).toUpperCase() === 'ERROR';
     const ordered = form.green.judgements.filter((judgement) => !isError(judgement));
-    const target = Math.round(Number(requested));
-    if (item && !isError(item) && Number.isFinite(target)) {
+    const target = Number(requested);
+    if (item && !isError(item) && Number.isInteger(target) && target >= 1 && target <= ordered.length) {
       ordered.splice(ordered.indexOf(item), 1);
-      ordered.splice(Math.min(ordered.length, Math.max(0, target - 1)), 0, item);
+      ordered.splice(target - 1, 0, item);
       form.green.judgements = [...ordered, ...form.green.judgements.filter(isError)];
       renumberSimulationJudgements(form); persistSimulationForm();
     }

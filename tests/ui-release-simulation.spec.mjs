@@ -227,8 +227,18 @@ test('Green tool and judgement rows edit, reorder, remove and reset in the reque
   await expect.poll(async () => (await judgements()).map(item => item.name)).toEqual(['Crack', 'Damage', 'Review', 'Scrap', 'ERROR']);
   await page.locator(`[data-vq-action="simulation-judgement-down"][data-index="${added - 1}"]`).click();
   await expect.poll(async () => (await judgements()).map(item => item.name)).toEqual(['Crack', 'Damage', 'Scrap', 'Review', 'ERROR']);
-  // Priority 1 moves Review to the first judgement; the Agent request is renumbered in that order.
   const priority = page.locator(`[data-sim-judgement-index="${added}"][data-sim-judgement-field="priority"]`);
+  const persistedJudgements = () => page.evaluate(() =>
+    JSON.parse(localStorage.getItem('visionqc-v4425-simulation-config')).green.judgements);
+  const original = await persistedJudgements();
+  for (const invalid of ['', '0', '2.5', '5']) {
+    await priority.fill(invalid);
+    await priority.press('Tab');
+    await expect.poll(judgements).toEqual(original);
+    await expect(priority).toHaveValue('4');
+    expect(await persistedJudgements()).toEqual(original);
+  }
+  // A valid edit moves Review and renumbers the Agent request.
   await priority.fill('1');
   await priority.press('Enter');
   await expect.poll(async () => await judgements()).toEqual([{ priority: 1, name: 'Review' }, { priority: 2, name: 'Crack' },

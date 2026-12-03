@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.24-agent-v1.4.24",
-  "webVersion": "4.8.24",
-  "agentVersion": "1.4.24",
-  "minimumAgentVersion": "1.4.24",
+  "releaseTag": "visionqc-v4.8.25-agent-v1.4.25",
+  "webVersion": "4.8.25",
+  "agentVersion": "1.4.25",
+  "minimumAgentVersion": "1.4.25",
   "compatibility": {
-    "web": "4.8.24",
-    "agent": "1.4.24"
+    "web": "4.8.25",
+    "agent": "1.4.25"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.24.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.24.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.25.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.25.zip",
     "sha256": {
-      "agentInstaller": "49955375B0B7D1BD0F781A5004D69AF6735D0E2BA321C6835F04064802B0B41E",
-      "offlinePackage": "96CD59A5EE42C6AA67D75A566A779EDC84E7BDB68579B4B854E421515B8EE7D5"
+      "agentInstaller": "BACB4E738DE25B914D4D01FC34A6DF29758FA7A2C127369A8062F369DAAC9462",
+      "offlinePackage": "7B92F13D07BD6E458FF2A9A59F0BBD8878A2985DD37534117BCDCD01A26E8D5F"
     }
   },
-  "notes": "Agent 허용 Origin·요청 본문 제한·뉴로클 순차 Flowchart·Judgement 우선순위·Blue Stream Tool 갱신·UI 전수 검증"
+  "notes": "Green Judgement 우선순위에서 빈 값과 범위 밖 입력으로 판정 순서가 바뀌는 문제 수정"
 }
