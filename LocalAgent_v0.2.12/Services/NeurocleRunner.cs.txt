@@ -33,6 +33,9 @@ internal static class NeurocleRunner
     {
         var json = new JavaScriptSerializer { MaxJsonLength=8*1024*1024 };
         var predictors = new Dictionary<string,nrt.Predictor>(StringComparer.Ordinal);
+#if VISIONQC_FLOWCHART_V2
+        var flowcharts = new Dictionary<string,ClassificationFlowchart>(StringComparer.Ordinal);
+#endif
         try
         {
             string line;
@@ -44,9 +47,24 @@ internal static class NeurocleRunner
                     if(request.command=="load")
                     {
                         foreach(var value in predictors.Values)value.Dispose(); predictors.Clear();
+#if VISIONQC_FLOWCHART_V2
+                        foreach(var value in flowcharts.Values)value.Dispose(); flowcharts.Clear();
+#endif
                         var metadata=new List<object>();
                         foreach(var model in request.models)
                         {
+                            if(string.Equals(Path.GetExtension(model.path),".nrfc",StringComparison.OrdinalIgnoreCase))
+                            {
+#if VISIONQC_FLOWCHART_V2
+                                var flowchart=new ClassificationFlowchart(model.path,request);
+                                flowcharts.Add(model.id,flowchart);
+                                metadata.Add(new {id=model.id,name=Path.GetFileNameWithoutExtension(model.path),version=flowchart.Version,
+                                    classes=new object[0],flowchartStages=flowchart.Stages});
+                                continue;
+#else
+                                throw new NotSupportedException(".nrfc Flowchart에는 FlowchartV2를 제공하는 Neuro-R SDK가 필요합니다.");
+#endif
+                            }
                             nrt.Predictor predictor;
                             if(Path.GetExtension(model.path).Equals(".nrpd",StringComparison.OrdinalIgnoreCase))
                             {
@@ -71,6 +89,14 @@ internal static class NeurocleRunner
                         var output=new List<object>();
                         foreach(var model in request.models)
                         {
+#if VISIONQC_FLOWCHART_V2
+                            ClassificationFlowchart flowchart;
+                            if(flowcharts.TryGetValue(model.id,out flowchart))
+                            {
+                                output.Add(flowchart.Predict(model.id,request.path,request.channels));
+                                continue;
+                            }
+#endif
                             nrt.Predictor predictor;
                             if(!predictors.TryGetValue(model.id,out predictor))throw new InvalidOperationException("모델을 다시 로드하세요.");
                             if(model.scoreScale<=0 || double.IsInfinity(model.scoreScale) || double.IsNaN(model.scoreScale))throw new InvalidDataException("Score 배율이 유효하지 않습니다.");
@@ -123,9 +149,111 @@ internal static class NeurocleRunner
                 catch(Exception ex) {Write(json,new {ok=false,error=ex.Message});}
             }
         }
-        finally { foreach(var predictor in predictors.Values)predictor.Dispose(); nrt.nrt.cleanup(); }
+        finally
+        {
+#if VISIONQC_FLOWCHART_V2
+            foreach(var flowchart in flowcharts.Values)flowchart.Dispose();
+#endif
+            foreach(var predictor in predictors.Values)predictor.Dispose();
+            nrt.nrt.cleanup();
+        }
         return 0;
     }
+#if VISIONQC_FLOWCHART_V2
+    private sealed class ClassificationFlowchart : IDisposable
+    {
+        private readonly nrt.FlowchartV2 _flowchart;
+        internal readonly List<Stage> Stages = new List<Stage>();
+        internal string Version { get; private set; }
+
+        internal sealed class Stage
+        {
+            public int modelIndex { get; set; }
+            public int okIndex { get; set; }
+            public int defectIndex { get; set; }
+            public string defectLabel { get; set; }
+        }
+
+        internal ClassificationFlowchart(string path, Request request)
+        {
+            var device = request.device=="gpu" ? nrt.DevType.DEVICE_CUDA_GPU : nrt.DevType.DEVICE_CPU;
+            _flowchart = new nrt.FlowchartV2(path,nrt.ModelV2.MODELIO_DEFAULT,request.deviceIndex,1,request.fp16,request.thresholdFlag,device);
+            try
+            {
+                Check(_flowchart.get_status());
+                int count = _flowchart.get_model_count();
+                if(count<1 || count>64)throw new InvalidDataException("Flowchart는 분류 모델 1~64개가 필요합니다.");
+                var defects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for(int index=0;index<count;index++)
+                using(var predictor=_flowchart.get_model(index))
+                {
+                    if(predictor.get_model_type()!=nrt.ModelType.CLASSIFICATION || predictor.get_num_classes()!=2)
+                        throw new InvalidDataException("Flowchart는 OK와 한 종류의 불량을 가진 순차 이진 분류 검사만 지원합니다.");
+                    var labels = new[] { (predictor.get_class_name(0)??"").Trim(), (predictor.get_class_name(1)??"").Trim() };
+                    int ok = Array.FindIndex(labels,label=>string.Equals(label,"OK",StringComparison.OrdinalIgnoreCase));
+                    if(ok<0 || labels[1-ok].Length==0 || string.Equals(labels[1-ok],"OK",StringComparison.OrdinalIgnoreCase) || !defects.Add(labels[1-ok]))
+                        throw new InvalidDataException("Flowchart의 각 검사에는 OK 클래스 한 개와 서로 다른 불량 이름이 필요합니다.");
+                    Stages.Add(new Stage {modelIndex=index,okIndex=ok,defectIndex=1-ok,defectLabel=labels[1-ok]});
+                    if(index==0)Version=predictor.get_model_version();
+                }
+            }
+            catch
+            {
+                _flowchart.Dispose();
+                throw;
+            }
+        }
+
+        internal object Predict(string id, string path, int channels)
+        {
+            using(var input=new nrt.InputV2())
+            {
+                Check(input.extend(path,channels));
+                using(var result=_flowchart.predict(input))
+                {
+                    Check(result.get_status());
+                    return ReadPrediction(id,result);
+                }
+            }
+        }
+
+        private object ReadPrediction(string id,nrt.FlowchartResult result)
+        {
+            var observed=new List<object>();
+            Stage rejected=null;
+            int lastClass=-1;
+            double score=0;
+            foreach(var stage in Stages)
+            using(var groups=result.get_result_by_model_idx(stage.modelIndex))
+            foreach(var group in groups)
+            using(group)
+            using(var classes=group.classes)
+            {
+                if(classes.get_count()==0)continue;
+                if(classes.get_count()!=1 || rejected!=null || observed.Count!=stage.modelIndex)
+                    throw new InvalidDataException("Flowchart 결과가 순차 이진 분류 흐름과 일치하지 않습니다.");
+                Check(group.get_status());
+                using(var selected=classes.get(0))lastClass=selected.idx;
+                if(lastClass!=stage.okIndex && lastClass!=stage.defectIndex)
+                    throw new InvalidDataException("Flowchart에 확정되지 않은 클래스가 있습니다.");
+                double defectProbability;
+                using(var probabilities=group.probs)defectProbability=probabilities.get(0,stage.defectIndex);
+                if(double.IsNaN(defectProbability)||double.IsInfinity(defectProbability)||defectProbability<0||defectProbability>1)
+                    throw new InvalidDataException("Flowchart 불량 확률이 0~1 범위를 벗어났습니다.");
+                if(lastClass==stage.defectIndex)rejected=stage;
+                score=rejected!=null?defectProbability:Math.Max(score,defectProbability);
+                observed.Add(new {stage.modelIndex,predictedClass=lastClass,
+                    predictedLabel=rejected!=null?stage.defectLabel:"OK",defectProbability});
+            }
+            if(observed.Count==0 || (rejected==null && observed.Count!=Stages.Count))
+                throw new InvalidDataException("Flowchart가 모든 정상 단계를 완료하지 않았거나 확정된 불량을 반환하지 않았습니다.");
+            return new {id,result=rejected!=null?"NG":"OK",score,rawScore=score,predictedClass=lastClass,
+                predictedLabel=rejected!=null?rejected.defectLabel:"OK",flowchartStages=observed};
+        }
+
+        public void Dispose(){_flowchart.Dispose();}
+    }
+#endif
     private static void Check(nrt.Status status) {if(status!=nrt.Status.STATUS_SUCCESS)throw new InvalidOperationException("Neuro-R "+status+": "+nrt.nrt.get_last_error_msg());}
     private static void Write(JavaScriptSerializer json,object value) {Console.WriteLine(Prefix+json.Serialize(value));Console.Out.Flush();}
     public sealed class Request

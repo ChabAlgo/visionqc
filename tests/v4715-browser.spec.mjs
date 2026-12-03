@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './ui-regression-fixture.mjs';
 
 test('production Green and Integrated hide diagnostic experiments after mode changes', async ({page})=>{
   await open(page);

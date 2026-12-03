@@ -30,6 +30,19 @@ try {
   }
   assert.equal(status?.vpdlAvailable, false);
   assert.equal(status.agentVersion, JSON.parse(readFileSync(join(repo,'RELEASE_MANIFEST.json'),'utf8')).agentVersion);
+  for (const origin of ['https://chabalgo.github.io', base, 'http://localhost:17891']) {
+    const allowedStatus = await fetch(base + '/api/status', { headers: { Origin: origin } });
+    assert.equal(allowedStatus.status, 200);
+    assert.equal(allowedStatus.headers.get('access-control-allow-origin'), origin);
+    assert.equal((await allowedStatus.json()).agentVersion, status.agentVersion);
+    const preflight = await fetch(base + '/api/status', {
+      method: 'OPTIONS',
+      headers: { Origin: origin, 'Access-Control-Request-Method': 'GET' },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
+  }
+  console.log(JSON.stringify({ originlessStatus: true, hostedAndLocalStatusAndPreflight: true }));
   const page = await (await fetch(base+'/')).text(); assert.match(page, /VisionQC/);
   const profile={delimiter:'_',cellId:{mode:'auto',candidateLength:18,extractLength:16,requireLetter:true},dateTime:{mode:'auto'}};
   const name='TAB_J1037G87P611903999_20260807074705_CRACK AN(TOP)_BLUTOL.jpg';

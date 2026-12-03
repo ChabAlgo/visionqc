@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, selectWithKeyboard, test, verifyUiControls } from './ui-regression-fixture.mjs';
 
 async function openSimulation(page) {
   await page.goto('/index.html?vqDebug=1&browserRegression=1', { waitUntil: 'domcontentloaded' });
@@ -7,6 +7,128 @@ async function openSimulation(page) {
   await expect(page.locator('.vq43-sim-page')).toBeVisible();
   await expect(page.locator('.vq43-sim-options-scroll')).toBeVisible();
 }
+
+test('Notifications has a functional menu, read counter, clear and close', async ({ page }) => {
+  const notice = '실행 실패 기록';
+  await page.addInitScript(value => {
+    const key = 'visionqc-v4428-notifications';
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify([
+      { id: 'test-alert', createdAt: 1, level: 'ERROR', message: value, read: false },
+    ]));
+  }, notice);
+  await openSimulation(page);
+  const menu = page.locator('#vq43-menu-button');
+  await menu.click();
+  await expect(menu).toHaveAttribute('aria-expanded', 'true');
+  const badge = page.locator('#vq43-notification-count');
+  await expect(badge).toHaveText('1');
+  await page.locator('[data-vq-action="notifications-open"]').click();
+  const panel = page.locator('#vq43-notification-panel');
+  await expect(panel).toHaveClass(/\bopen\b/);
+  await expect(panel).toContainText(notice);
+  await expect(badge).toBeHidden();
+  await panel.locator('[data-vq-notification-action="clear"]').click();
+  await expect(panel).toContainText('기록된 오류·경고가 없습니다.');
+  await panel.locator('[data-vq-notification-action="close"]').click();
+  await expect(panel).not.toHaveClass(/\bopen\b/);
+  await page.reload();
+  expect(await page.evaluate(() => localStorage.getItem('visionqc-v4428-notifications'))).toBe('[]');
+  verifyUiControls('#vq43-menu-button', 'data-vq-action=notifications-open',
+    'data-vq-notification-action=clear', 'data-vq-notification-action=close');
+});
+
+test('VPDL options, filter and output edits survive mode changes and reload', async ({ page }) => {
+  await page.route('http://127.0.0.1:*/api/**', route => route.fulfill({ json: { ok: false } }));
+  await openSimulation(page);
+  const sets = [
+    { mode: 'green', scope: 'green', values: {
+      keepSubfolders: false, useGpu: false, gpuDevices: '2', jpegQuality: 82, printEvery: 27,
+      heatmapImageSave: false, forceJet: false, heatmapAlpha: 63, heatmapAlphaCut: 40,
+      cellIdCsvPath: 'C:\\Fixture\\cell-filter.csv', keywordMode: true, keywordInputRoot: 'C:\\Fixture\\green',
+    } },
+    { mode: 'blue', scope: 'blue', values: {
+      saveAsJpeg: false, skipExisting: true, expectedXMin: 31, expectedXMax: 93, maxYDiff: 33,
+      cropHeight: 71, cropWidth: 141,
+    } },
+    { mode: 'integrated', scope: 'integrated', values: { keepCropImages: false, keywordMode: true,
+      keywordInputRoot: 'C:\\Fixture\\integrated' } },
+    { mode: 'integrated', scope: 'execution', values: { parallelPositions: true, autoDistributeGpu: false,
+      maxParallelPositions: 3 } },
+    { mode: 'integrated', scope: 'root', values: { outputRoot: 'C:\\Fixture\\output', csvMaxRows: 50,
+      csvSplitByDate: true } },
+  ];
+  const switchMode = async mode => page.locator('[data-vq-mode="' + mode + '"]').click();
+  const field = (scope, name) => page.locator('input[data-sim-scope="' + scope + '"][data-sim-field="' + name + '"]').first();
+  const positionKeyword = name => field('position', name);
+  for (const { mode, scope, values } of sets) {
+    await switchMode(mode);
+    for (const [name, value] of Object.entries(values)) {
+      if (typeof value === 'boolean') {
+        // A value equal to the default is still entered by the user: toggle away and back.
+        const box = field(scope, name);
+        if (await box.isChecked() === value) await box.setChecked(!value);
+        await box.setChecked(value);
+      }
+      else await field(scope, name).fill(String(value));
+    }
+    if (mode === 'green') {
+      await positionKeyword('greenKeyword').fill('green-fixture');
+    }
+  }
+  await positionKeyword('integratedKeyword').fill('integrated-fixture');
+  // Changing modes renders fresh form controls bound to saved state.
+  await page.reload();
+  await expect(page.locator('.vq43-sim-page')).toBeVisible();
+  for (const { mode, scope, values } of sets) {
+    await switchMode(mode);
+    for (const [name, value] of Object.entries(values)) {
+      const control = field(scope, name);
+      if (value === true) await expect(control).toBeChecked();
+      else if (value === false) await expect(control).not.toBeChecked();
+      else await expect(control).toHaveValue(String(value));
+    }
+    if (mode === 'green') await expect(positionKeyword('greenKeyword')).toHaveValue('green-fixture');
+  }
+  await expect(positionKeyword('integratedKeyword')).toHaveValue('integrated-fixture');
+  verifyUiControls(...[...new Set(sets.flatMap(({ values }) => Object.keys(values)),
+  ), 'greenKeyword', 'integratedKeyword'].map(name => 'data-sim-field=' + name));
+});
+
+test('VPDL Worker selection survives status polling and switches to the selected version', async ({ page }) => {
+  const workerVersions = [
+    { apiVersion: '8.0', workerInstalled: true, displayName: 'VPDL 4.0' },
+    { apiVersion: '8.2', workerInstalled: true, displayName: 'VPDL 4.2' },
+  ];
+  let selected = '8.0';
+  const switches = [];
+  await page.route('http://127.0.0.1:*/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/status') return route.fulfill({ json: {
+      ok: true, vpdlAvailable: true, agentVersion: '1.4.24', activeVpdlApiVersion: selected,
+      availableVpdlVersions: workerVersions,
+    } });
+    if (path === '/api/vpdl/select') {
+      const body = route.request().postDataJSON();
+      selected = body.apiVersion;
+      switches.push(selected);
+      return route.fulfill({ json: { ok: true, restarting: true } });
+    }
+    return route.fulfill({ json: { ok: false } });
+  });
+  await openSimulation(page);
+  const menu = page.locator('#vq43-vpdl-worker-select');
+  await expect(menu).toHaveValue('8.0');
+  await expect(menu).toHaveAttribute('title', 'VPDL Worker 버전');
+  await selectWithKeyboard(menu, '8.2');
+  const editedNode = await menu.elementHandle();
+  await page.waitForFunction(node => !node.isConnected, editedNode);
+  await expect(menu).toHaveValue('8.2');
+  await page.locator('[data-vq-action="simulation-vpdl-select"]').click();
+  await expect.poll(() => switches).toEqual(['8.2']);
+  await expect(page.locator('#vq43-toast')).toContainText('VPDL Worker를 전환');
+  await expect(menu.locator('option[selected]')).toHaveAttribute('value', '8.2');
+  verifyUiControls('#vq43-vpdl-worker-select', 'data-vq-action=simulation-vpdl-select');
+});
 
 test.describe('VisionQC v4.4.38 FHD interaction regression', () => {
   test('Tool add/remove preserves all edited runtime parameters', async ({ page }) => {
@@ -237,10 +359,22 @@ test.describe('VisionQC v4.4.38 FHD interaction regression', () => {
     await page.mouse.wheel(0, -220);
     const zoom = await page.locator('#vq43-modal-zoom-value').textContent();
     expect(zoom).not.toBe('100%');
+    const shown = () => page.locator('#vq43-modal-zoom-image').getAttribute('src');
+    const sourceImage = await shown();
     await page.getByRole('button', { name:'Crack Heatmap' }).click();
     await expect(page.locator('#vq43-modal-zoom-value')).toHaveText(zoom);
-    await page.getByRole('button', { name:'원본', exact:true }).click();
+    await expect(page.locator('[data-vq-action="modal-overlay-image"]').first()).toHaveClass(/\bactive\b/);
+    await expect.poll(shown).not.toBe(sourceImage);
+    await page.getByRole('button', { name:'Crop', exact:true }).click();
+    await expect(page.locator('[data-vq-action="modal-crop-image"]')).toHaveClass(/\bactive\b/);
     await expect(page.locator('#vq43-modal-zoom-value')).toHaveText(zoom);
+    await page.getByRole('button', { name:'원본', exact:true }).click();
+    await expect(page.locator('[data-vq-action="modal-original-image"]')).toHaveClass(/\bactive\b/);
+    await expect(page.locator('#vq43-modal-zoom-value')).toHaveText(zoom);
+    await page.locator('[data-vq-action="modal-reset"]').click();
+    await expect(page.locator('#vq43-modal-zoom-value')).toHaveText('100%');
+    verifyUiControls('data-vq-action=modal-overlay-image', 'data-vq-action=modal-crop-image',
+      'data-vq-action=modal-original-image', 'data-vq-action=modal-reset');
   });
 
   test('split dark-white icon switches to a persisted white theme without rerendering state', async ({ page }) => {

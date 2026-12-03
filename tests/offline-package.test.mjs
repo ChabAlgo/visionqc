@@ -14,6 +14,18 @@ const installerProject = read('LocalAgent_v0.2.12/OfflineInstaller/VisionQC.Agen
 const workerBuild = read('LocalAgent_v0.2.12/BUILD_VPDL_WORKERS.ps1');
 const workerLocator = read('LocalAgent_v0.2.12/Services/VpdlWorkerLocator.cs');
 
+test('both Agent implementations enforce allowed API origins before route dispatch', () => {
+  for (const code of [server, read('LocalAgent_v0.2.12/CoreWorker/CoreAgentServer.cs')]) {
+    const requestHandler = code.slice(code.indexOf('private async Task HandleClient'));
+    const policy = requestHandler.match(/if \(request\.Path\.StartsWith\("\/api\/".*&& !IsAllowedOrigin\(origin\)\)[\s\S]*?WriteResponse\(stream, 403,[\s\S]*?return;\s*}/);
+    assert.ok(policy, 'API Origin validation must return before handling any request');
+    assert.ok(policy.index < requestHandler.indexOf('switch (request.Path)'));
+    const parser = code.slice(code.indexOf('private async Task<HttpRequest> ReadRequest'));
+    assert.match(parser, /!IsAllowedOrigin\(requestOrigin\)\) return (?:req|request);[\s\S]*?const int maxBodyLength/);
+    assert.match(parser, /contentLength > maxBodyLength\)\) return null;[\s\S]*?while \(body.Length < contentLength\)/);
+  }
+});
+
 test('worker recovery opens offline UI only once and preserves crash diagnostics', () => {
   const launcher = read('LocalAgent_v0.2.12/Launcher/Program.cs');
   const diagnostics = read('LocalAgent_v0.2.12/Services/AgentDiagnostics.cs');
@@ -40,8 +52,8 @@ test('selected VPDL native path is prepended even if already present later in PA
 test('download controls point to the versioned single-exe and offline package', () => {
   assert.match(web, /simulation-agent-download/);
   assert.match(web, /simulation-offline-download/);
-  assert.match(web, /VisionQC_Agent_Installer_v1\.4\.23\.exe/);
-  assert.match(web, /VisionQC_Offline_v4\.8\.23\.zip/);
+  assert.match(web, /VisionQC_Agent_Installer_v1\.4\.24\.exe/);
+  assert.match(web, /VisionQC_Offline_v4\.8\.24\.zip/);
   assert.match(web, /function downloadAgentInstaller/);
   assert.match(web, /function downloadOfflinePackage/);
 });

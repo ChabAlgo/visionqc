@@ -466,7 +466,7 @@ namespace VisionQC.LocalAgent
                     if (kind == "neurocle-model")
                     {
                         dialog.SetTitle("VisionQC 뉴로클 모델 파일 선택");
-                        filters = new[] { new ComDlgFilterSpec { pszName="Neuro-R 모델 / Predictor",pszSpec="*.net;*.nrpd" } };
+                        filters = new[] { new ComDlgFilterSpec { pszName="Neuro-R 모델 / Predictor / Flowchart",pszSpec="*.net;*.nrpd;*.nrfc" } };
                     }
                     else if (kind == "result")
                     {

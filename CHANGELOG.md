@@ -1,5 +1,12 @@
 # VisionQC 4.8.22 / Agent 1.4.22
 
+## 4.8.24 / Agent 1.4.24 (2026-12-03)
+
+- Core·VPDL Agent의 허용 Origin 사전 적용과 HTTP 요청 본문 길이 제한.
+- FlowchartV2 SDK의 `.nrfc` 순차 이진 분류 Flowchart 실행, 단일 모델 빌드 경로 분리.
+- Judgement 우선순위 입력 반영, Blue Stream 변경 시 Blue Tool 목록 갱신, 모든 컨트롤 툴팁.
+- UI 전수 릴리스 조건: 같은 시험의 실제 사용자 입력과 결과 확인이 있는 컨트롤만 검증으로 인정. 상세: RELEASE_NOTES_v4.8.24_KR.md, VALIDATION_v4.8.24_KR.md.
+
 ## 4.8.23 / Agent 1.4.23 (2026-11-27)
 
 - 뉴로클 전용 설정·모델 로드·시뮬레이션·중지 및 공통 CSV/DB/대시보드 연결.

@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, verifyUiControls } from './ui-regression-fixture.mjs';
 test('filename settings use one timestamp field and retain old profile rules', async ({ page }, testInfo) => {
   await page.addInitScript(() => localStorage.setItem('visionqc-v43-active-page','settings'));
   await page.goto('/index.html?vqDebug=1&browserRegression=1',{waitUntil:'domcontentloaded'});
@@ -54,7 +54,9 @@ test('filename rules export and validated import without changing the saved prof
   expect(exported.profile.cellId.candidateLength).toBe(20);
   expect(exported.profile.dateTime.mode).toBe('split');
 
-  await card.locator('#vq43-naming-import').setInputFiles({name:'rule.json',mimeType:'application/json',buffer:Buffer.from('\uFEFF'+JSON.stringify({...exported,profile:{...exported.profile,name:'가져온 규칙',version:7,delimiter:'__'}}))});
+  const chooser=page.waitForEvent('filechooser');
+  await card.locator('[data-vq-action="naming-profile-import"]').click();
+  await (await chooser).setFiles({name:'rule.json',mimeType:'application/json',buffer:Buffer.from('\uFEFF'+JSON.stringify({...exported,profile:{...exported.profile,name:'가져온 규칙',version:7,delimiter:'__'}}))});
   await expect(card.locator('#vq43-naming-name')).toHaveValue('가져온 규칙');
   await expect(card.locator('#vq43-naming-delimiter')).toHaveValue('__');
   const state=await page.evaluate(()=>({active:JSON.parse(localStorage.getItem('visionqc-v450-naming-profile')),saved:localStorage.getItem('visionqc-v4725-naming-profiles')}));
@@ -65,6 +67,7 @@ test('filename rules export and validated import without changing the saved prof
   await card.locator('#vq43-naming-import').setInputFiles({name:'bad.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify({...exported,schemaVersion:99}))});
   await expect(page.locator('#vq43-toast')).toContainText('지원하지 않는 규칙 파일 버전');
   expect((await page.evaluate(()=>JSON.parse(localStorage.getItem('visionqc-v450-naming-profile')))).name).toBe('가져온 규칙');
+  verifyUiControls('#vq43-naming-delimiter','data-naming-field','data-vq-action=naming-profile-export','data-vq-action=naming-profile-import');
 });
 
 test('Simulation Options has inner spacing and the saved-rule select follows dark theme', async ({page}) => {

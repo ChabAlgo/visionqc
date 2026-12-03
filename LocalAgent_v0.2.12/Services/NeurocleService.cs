@@ -43,10 +43,20 @@ namespace VisionQC.LocalAgent.Services
             public double anomalyThreshold {get;set;} public bool policyConfirmed {get;set;}
         }
         internal sealed class ClassInfo {public int index {get;set;} public string name {get;set;}}
+        internal sealed class FlowchartStageInfo
+        {
+            public int modelIndex {get;set;} public int okIndex {get;set;} public int defectIndex {get;set;}
+            public string defectLabel {get;set;}
+        }
+        internal sealed class FlowchartPrediction
+        {
+            public int modelIndex {get;set;} public int predictedClass {get;set;} public string predictedLabel {get;set;}
+            public double defectProbability {get;set;}
+        }
         internal sealed class Metadata
-        {public string id {get;set;} public string name {get;set;} public int modelType {get;set;} public string version {get;set;} public List<ClassInfo> classes {get;set;}}
+        {public string id {get;set;} public string name {get;set;} public int modelType {get;set;} public string version {get;set;} public List<ClassInfo> classes {get;set;} public List<FlowchartStageInfo> flowchartStages {get;set;}}
         internal sealed class Prediction
-        {public string id {get;set;} public string result {get;set;} public double score {get;set;} public double rawScore {get;set;} public int predictedClass {get;set;} public string predictedLabel {get;set;} public List<double> probabilities {get;set;}}
+        {public string id {get;set;} public string result {get;set;} public double score {get;set;} public double rawScore {get;set;} public int predictedClass {get;set;} public string predictedLabel {get;set;} public List<double> probabilities {get;set;} public List<FlowchartPrediction> flowchartStages {get;set;}}
         private sealed class Reply
         {public bool ok {get;set;} public string error {get;set;} public List<Metadata> models {get;set;} public List<Prediction> tools {get;set;}}
         private readonly object _sync=new object();
@@ -126,7 +136,8 @@ namespace VisionQC.LocalAgent.Services
         {
             CloseChild();Directory.CreateDirectory(_root);
             string sdk=Path.GetFullPath(config.runtimeDirectory),lib=Path.Combine(sdk,"lib","Release");
-            string executable=BuildRunner(sdk);
+            bool requiresFlowchart=config.positions.SelectMany(position=>position.models).Any(model=>IsFlowchart(model.path));
+            string executable=BuildRunner(sdk,requiresFlowchart);
             token.ThrowIfCancellationRequested();
             var child=new Child(executable,lib);lock(_sync)_child=child;
             lock(_sync)_stage="loading";
@@ -135,12 +146,13 @@ namespace VisionQC.LocalAgent.Services
             if(reply.models==null||reply.models.Count!=config.positions.Sum(p=>p.models.Count))throw new InvalidDataException("뉴로클 모델 수가 요청과 다릅니다.");
             lock(_sync){_metadata=reply.models;_ready=true;_signature=signature;_stage="loaded";}
         }
-        private string BuildRunner(string sdk)
+        private string BuildRunner(string sdk,bool requiresFlowchart)
         {
-            string binding=Path.Combine(sdk,"csharp","nrt.cs"),source;
+            string binding=File.ReadAllText(Path.Combine(sdk,"csharp","nrt.cs")),source;
             using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("VisionQC.NeurocleRunner.cs"))
             {if(stream==null)throw new FileNotFoundException("뉴로클 연결 모듈이 없습니다. Agent를 업데이트하세요.");using(var reader=new StreamReader(stream))source=reader.ReadToEnd();}
-            string key;using(var sha=SHA256.Create())key=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(source+File.ReadAllText(binding)))).Replace("-","");
+            string variant=requiresFlowchart?"flowchart-v2\n":"predictor\n";
+            string key;using(var sha=SHA256.Create())key=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(variant+source+binding))).Replace("-","");
             string directory=Path.Combine(_root,"sdk-cache",key),executable=Path.Combine(directory,"VisionQC.NeurocleRunner.exe");
             if(File.Exists(executable))return executable;
             Directory.CreateDirectory(directory);
@@ -148,10 +160,23 @@ namespace VisionQC.LocalAgent.Services
             {
                 var options=new CompilerParameters(new[]{"System.dll","System.Core.dll","System.Web.Extensions.dll"},executable,false)
                     {GenerateExecutable=true,GenerateInMemory=false,CompilerOptions="/platform:x64 /unsafe /optimize+",TempFiles=new TempFileCollection(directory,false)};
-                var result=provider.CompileAssemblyFromSource(options,File.ReadAllText(binding),source);
-                if(result.Errors.HasErrors)throw new InvalidOperationException("Neuro-R C# API 연결 빌드 실패: "+string.Join("; ",result.Errors.Cast<CompilerError>().Where(e=>!e.IsWarning).Take(6).Select(e=>e.ToString())));
+                if(requiresFlowchart)options.CompilerOptions+=" /define:VISIONQC_FLOWCHART_V2";
+                var result=provider.CompileAssemblyFromSource(options,binding,source);
+                if(result.Errors.HasErrors)
+                {
+                    string message=requiresFlowchart?".nrfc FlowchartV2 C# API 연결 빌드 실패: ":"Neuro-R C# API 연결 빌드 실패: ";
+                    throw new InvalidOperationException(message+string.Join("; ",result.Errors.Cast<CompilerError>().Where(e=>!e.IsWarning).Take(6).Select(e=>e.ToString())));
+                }
             }
             return executable;
+        }
+        private static bool FlowchartBindingAvailable(string binding)
+        {
+            return binding.Contains("public class FlowchartV2") && binding.Contains("get_result_by_model_idx(");
+        }
+        private static bool IsFlowchart(string path)
+        {
+            return string.Equals(Path.GetExtension(path),".nrfc",StringComparison.OrdinalIgnoreCase);
         }
         private void Simulate(Config config,CancellationToken token)
         {
@@ -235,7 +260,9 @@ namespace VisionQC.LocalAgent.Services
         private void Validate(Config config,bool simulate)
         {
             if(config==null||string.IsNullOrWhiteSpace(config.runtimeDirectory))throw new InvalidDataException("Neuro-R SDK 폴더를 선택하세요.");
-            foreach(string path in new[]{Path.Combine(config.runtimeDirectory,"csharp","nrt.cs"),Path.Combine(config.runtimeDirectory,"lib","Release","nrt.dll")})if(!File.Exists(path))throw new FileNotFoundException("Neuro-R SDK 파일이 없습니다: "+path);
+            string binding=Path.Combine(config.runtimeDirectory,"csharp","nrt.cs");
+            foreach(string path in new[]{binding,Path.Combine(config.runtimeDirectory,"lib","Release","nrt.dll")})if(!File.Exists(path))throw new FileNotFoundException("Neuro-R SDK 파일이 없습니다: "+path);
+            bool? flowchartAvailable=null;
             if(config.device!="gpu"&&config.device!="cpu")throw new InvalidDataException("CPU 또는 CUDA GPU를 선택하세요.");
             if(config.deviceIndex<0||config.deviceIndex>255||(config.device=="cpu"&&config.deviceIndex!=0))throw new InvalidDataException("CPU 장치 번호는 0, GPU는 유효한 번호를 사용하세요.");
             if(config.channels!=1&&config.channels!=3)throw new InvalidDataException("이미지 채널은 1 또는 3입니다.");
@@ -250,11 +277,24 @@ namespace VisionQC.LocalAgent.Services
                 {
                     if(model==null||string.IsNullOrWhiteSpace(model.id)||!ids.Add(model.id)||string.IsNullOrWhiteSpace(model.name)||!names.Add(model.name.Trim()))throw new InvalidDataException("모델 이름·ID가 비어 있거나 중복입니다.");
                     model.name=model.name.Trim();model.path=Path.GetFullPath(model.path??"");
-                    if(!File.Exists(model.path)||!(Path.GetExtension(model.path).Equals(".net",StringComparison.OrdinalIgnoreCase)||Path.GetExtension(model.path).Equals(".nrpd",StringComparison.OrdinalIgnoreCase)))throw new InvalidDataException(".net 또는 .nrpd 모델을 선택하세요: "+model.name);
+                    var extension=Path.GetExtension(model.path);
+                    bool flowchart=IsFlowchart(model.path);
+                    if(!File.Exists(model.path)||!(flowchart||string.Equals(extension,".net",StringComparison.OrdinalIgnoreCase)||string.Equals(extension,".nrpd",StringComparison.OrdinalIgnoreCase)))throw new InvalidDataException(".net, .nrpd 또는 .nrfc 모델을 선택하세요: "+model.name);
+                    if(flowchart)
+                    {
+                        if(!flowchartAvailable.HasValue)flowchartAvailable=FlowchartBindingAvailable(File.ReadAllText(binding));
+                        if(!flowchartAvailable.Value)throw new InvalidDataException(".nrfc Flowchart에는 FlowchartV2를 제공하는 Neuro-R SDK가 필요합니다: "+model.name);
+                    }
                     if(simulate)
                     {
-                        var meta=_metadata.Single(m=>m.id==model.id);
                         if(!model.policyConfirmed)throw new InvalidDataException(model.name+": 정상 클래스와 Score 기준을 확인하세요.");
+                        var meta=_metadata.SingleOrDefault(m=>m.id==model.id);
+                        if(meta==null)throw new InvalidDataException("현재 설정의 뉴로클 모델을 먼저 로드하세요.");
+                        if(flowchart)
+                        {
+                            if(meta.flowchartStages==null||meta.flowchartStages.Count==0)throw new InvalidDataException("Flowchart 모델을 다시 로드하세요.");
+                            continue;
+                        }
                         if(model.scoreScale<=0||double.IsNaN(model.scoreScale)||double.IsInfinity(model.scoreScale))throw new InvalidDataException("Score 배율은 0보다 커야 합니다.");
                         if(meta.modelType==7){if(double.IsNaN(model.anomalyThreshold)||double.IsInfinity(model.anomalyThreshold)||model.anomalyThreshold<0)throw new InvalidDataException("이상 분류의 NG 원시 점수 기준을 입력하세요.");}
                         else if(model.okClasses==null||model.okClasses.Count==0||model.okClasses.Any(c=>!meta.classes.Any(v=>v.index==c)))throw new InvalidDataException(model.name+": 정상으로 판정할 클래스를 선택하세요.");

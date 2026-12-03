@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,verifyUiControls} from './ui-regression-fixture.mjs';
 async function open(page){await page.addInitScript(()=>localStorage.setItem('visionqc-v43-active-page','settings'));await page.goto('/index.html?vqDebug=1&browserRegression=1');await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());}
 test('rename retains stable identity and old alias, edits persist and UI adds aliases with new position',async({page})=>{
  await open(page);
@@ -11,6 +11,8 @@ test('rename retains stable identity and old alias, edits persist and UI adds al
  expect(await page.evaluate(()=>window.__VISIONQC_DEBUG__.normalizePosition('ca_top'))).toBe('TCA');
  expect(await page.evaluate(()=>window.__VISIONQC_DEBUG__.normalizePosition('SIDE_CAM'))).toBe('SIDE');
  await page.screenshot({path:'test-results/v489-alias-settings.png',fullPage:true});
+ verifyUiControls('data-position-name-key', 'data-position-alias-key', '#vq43-new-position-name',
+   '#vq43-new-position-aliases', 'data-vq-action=position-add');
 });
 test('cross-position canonical and normalized alias duplicates are rejected in a visible dialog',async({page})=>{
  await open(page);const messages=[];page.on('dialog',async d=>{messages.push(d.message());await d.accept();});

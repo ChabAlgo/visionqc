@@ -1,0 +1,65 @@
+// Appended to the synthetic nrt.cs after the missing-API and partial-API checks.
+namespace nrt
+{
+    public static class ModelV2 { public const int MODELIO_DEFAULT = 0; }
+
+    public sealed class InputV2 : System.IDisposable
+    {
+        internal string Path;
+        public Status extend(string path, int channels) { Path = path; return Status.STATUS_SUCCESS; }
+        public void Dispose() {}
+    }
+
+    public class FlowchartV2 : System.IDisposable
+    {
+        private readonly string _path;
+        public FlowchartV2(string path, int flags, int index, int count, bool fp16, bool threshold, DevType device)
+        {
+            _path = path;
+        }
+        public Status get_status() { return Status.STATUS_SUCCESS; }
+        public int get_model_count() { return 2; }
+        public FlowchartPredictor get_model(int modelIndex) { return new FlowchartPredictor(_path, modelIndex); }
+        public FlowchartResult predict(InputV2 input) { return new FlowchartResult(input.Path); }
+        public void Dispose() {}
+    }
+
+    public sealed class FlowchartPredictor : System.IDisposable
+    {
+        private readonly string _path;
+        private readonly int _index;
+        internal FlowchartPredictor(string path, int index) { _path = path; _index = index; }
+        public ModelType get_model_type() { return ModelType.CLASSIFICATION; }
+        public int get_num_classes() { return 2; }
+        public string get_class_name(int classIndex)
+        {
+            if (classIndex == 0) return _path.Contains("no_ok") ? "NORMAL" : "OK";
+            return _index == 0 || _path.Contains("duplicates") ? "First" : "Second";
+        }
+        public string get_model_version() { return "fixture"; }
+        public void Dispose() {}
+    }
+
+    public sealed class FlowchartGroups : System.Collections.Generic.List<Result>, System.IDisposable
+    {
+        public void Dispose() {}
+    }
+
+    public sealed class FlowchartResult : System.IDisposable
+    {
+        private readonly string _image;
+        public FlowchartResult(string path) { _image = System.IO.Path.GetFileName(path); }
+        public Status get_status() { return Status.STATUS_SUCCESS; }
+        public FlowchartGroups get_result_by_model_idx(int index)
+        {
+            bool ng = index == 0 && _image.Contains("_first_ng") || index == 1 && _image.Contains("_second_ng");
+            bool ran = !_image.Contains("_empty") &&
+                (index == 0 ? !_image.Contains("_out_of_order") :
+                    !_image.Contains("_incomplete") && (!_image.Contains("_first_ng") || _image.Contains("_after_ng")));
+            float score = ng ? .93F : (index == 0 ? .1F : .35F);
+            if (_image.Contains("_score_invalid")) score = 1.5F;
+            return new FlowchartGroups { new Result(_image) { classes = new Classes(ng, ran ? 1 : 0), probs = new Probs(ng, score) } };
+        }
+        public void Dispose() {}
+    }
+}

@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.8.23';
+  const VERSION = '4.8.24';
   const DEFAULT_POSITION_DEFS = [
     { key:'CA_TOP', name:'CA(TOP)' },
     { key:'AN_TOP', name:'AN(TOP)' },
@@ -27,9 +27,9 @@
   const NG_POSITION_PREFIX = 'ng-position:';
   const IMG_RE = /\.(png|jpe?g|bmp|gif|webp|tif?f)$/i;
   const LOCAL_AGENT_URL = 'http://127.0.0.1:17891';
-  const EXPECTED_AGENT_VERSION = '1.4.23';
-  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.23.exe';
-  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.23.zip';
+  const EXPECTED_AGENT_VERSION = '1.4.24';
+  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.24.exe';
+  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.24.zip';
   // SQLite에는 사용자가 명시적으로 남기려는 두 종류의 결과만 표시한다.
   // 이전 버전의 단발 검사(single-inspection) 이력은 보존하되 화면 집계에서는 제외한다.
   const PERSISTED_HISTORY_SOURCE_TYPES = ['simulation', 'csv-import', 'csv-file-stream'];
@@ -439,7 +439,7 @@
           <nav class="vq43-nav">
             ${navItem('main', 'main', '메인', 'Cell · Position · Tool NG율')}
             ${navItem('analysis', 'analysis', '분석', 'Tool별 Score 세부 분석')}
-            ${navItem('simulation', 'simulation', '시뮬레이션', 'VPDL Local Runtime · GPU')}
+            ${navItem('simulation', 'simulation', '시뮬레이션', 'VPDL · Neuro-R Runtime')}
             ${navItem('classification', 'classification', '분류', '이미지 분류')}
             ${navItem('settings', 'settings', '설정', 'Input · 실제 NG 경로')}
             ${navItem('history', 'history', '검사 이력', 'SQLite · 날짜별 NG율 · 이미지')}
@@ -447,8 +447,8 @@
           <div class="vq43-rail-bottom" aria-label="향후 기능">
             <button type="button" class="vq43-rail-placeholder vq43-notification-item" data-vq-action="notifications-open" title="오류·경고 알림"><span class="vq43-rail-icon">${railIconSvg('bell')}<i id="vq43-notification-count" class="vq43-notification-count" hidden>0</i></span><b>알림</b></button>
             <button type="button" class="vq43-rail-placeholder vq43-theme-toggle" data-vq-action="theme-toggle" aria-pressed="${state.theme === 'light'}" title="${state.theme === 'light' ? '다크 모드로 전환' : '화이트 모드로 전환'}"><span class="vq43-rail-icon">${railIconSvg('theme')}</span><b data-vq-theme-label>${state.theme === 'light' ? '다크 모드' : '화이트 모드'}</b></button>
-            <button type="button" class="vq43-rail-placeholder" title="Language (추후 지원)"><span class="vq43-rail-icon">${railIconSvg('language')}</span><b>Language</b></button>
-            <button type="button" class="vq43-rail-placeholder" title="Login (추후 지원)"><span class="vq43-rail-icon">${railIconSvg('login')}</span><b>Login</b></button>
+            <button type="button" class="vq43-rail-placeholder" title="언어 전환은 현재 사용할 수 없습니다." data-vq-unavailable disabled><span class="vq43-rail-icon">${railIconSvg('language')}</span><b>언어</b></button>
+            <button type="button" class="vq43-rail-placeholder" title="로그인은 현재 사용할 수 없습니다." data-vq-unavailable disabled><span class="vq43-rail-icon">${railIconSvg('login')}</span><b>로그인</b></button>
             <div class="vq43-rail-version" title="VisionQC Web ${VERSION} · Local Agent ${EXPECTED_AGENT_VERSION}"><span>v${VERSION}</span><b>Web v${VERSION} · Agent v${EXPECTED_AGENT_VERSION}</b></div>
           </div>
         </aside>
@@ -1241,19 +1241,76 @@
     name:'결과 CSV와 화면에 표시할 판정 이름입니다.'
   };
 
+  const CONTROL_TOOLTIP_SELECTOR = 'button, a[href], input:not([type=hidden]), select, textarea, [role=button], label.vq43-sim-check';
+  const ACTION_TOOLTIP_TEXT = {
+    'close-modal':'이미지 뷰어를 닫습니다.',
+    'close-chart-modal':'확대 Score 그래프를 닫습니다.',
+    'chart-modal-reset':'Score 그래프의 확대 및 이동을 초기화합니다.',
+    'modal-reset':'이미지 확대 및 이동을 초기화합니다.',
+    'modal-prev':'목록에 있는 이전 이미지를 표시합니다.',
+    'modal-next':'목록에 있는 다음 이미지를 표시합니다.',
+    'modal-move-delet':'현재 이미지를 제외 폴더로 이동합니다.',
+    'simulation-preview-close':'Crop 미리보기를 닫습니다.',
+    'position-add':'입력한 이름과 별칭을 Position 목록에 추가합니다.',
+    'save-csv-history':'현재 분석 결과를 SQLite 검사 이력에 저장합니다.',
+    'history-cell-ids-cancel':'편집한 Cell ID 검색 조건을 적용하지 않고 닫습니다.'
+  };
+
+  const CLASS_SETTINGS_TOOLTIP_TEXT = {
+    'Name':'분류에 표시할 클래스 이름을 입력합니다.',
+    'Hotkey':'이 클래스를 선택할 단축키를 입력합니다.',
+    'Multi Label Key':'한 이미지에 여러 라벨을 지정할 때 사용할 단축키입니다.',
+    'Delete':'이 클래스 설정 행을 삭제합니다.'
+  };
+
+  function controlTooltipLabel(element) {
+    const label = Array.from(element.labels || [], item => {
+      const copy = item.cloneNode(true);
+      copy.querySelectorAll('input, select, textarea, button').forEach(control => control.remove());
+      return copy.textContent;
+    }).join(' ');
+    const ownText = element.matches('input, select, textarea') ? '' : element.textContent;
+    let name = element.getAttribute('aria-label') || label.trim() || element.placeholder || ownText;
+    if (!String(name || '').trim() && element.closest('.vq-class-settings')) {
+      const heading = element.previousElementSibling;
+      if (heading?.tagName === 'P') name = CLASS_SETTINGS_TOOLTIP_TEXT[heading.textContent.trim()];
+      if (!name && element.matches('button') && element.querySelector('svg.lucide-x')) name = '클래스 설정을 닫습니다.';
+    }
+    if (!String(name || '').trim() && element.matches('button')) {
+      if (element.querySelector('svg.lucide-chevron-left')) name = '이전 이미지';
+      if (element.querySelector('svg.lucide-chevron-right')) name = '다음 이미지';
+      // Icon-only close buttons of classification dialogs (for example Input Cell ID) name their dialog.
+      if (!name && element.querySelector('svg.lucide-x')) {
+        const title = element.parentElement?.closest('div')?.parentElement?.querySelector('h2')?.textContent?.trim();
+        name = title ? `${title} 창을 닫습니다.` : '창을 닫습니다.';
+      }
+    }
+    return String(name || '').replace(/\s+/g, ' ').trim();
+  }
+
   function applySimulationTooltips(root = document) {
-    $$('input,select,textarea,button,label.vq43-sim-check', root).forEach((element) => {
-      if (!element.closest('.vq43-sim-page') && !element.dataset.vqTooltip) return;
+    const controls = $$(CONTROL_TOOLTIP_SELECTOR, root);
+    if (root.matches?.(CONTROL_TOOLTIP_SELECTOR)) controls.unshift(root);
+    const originalGreen = state.page === 'simulation' && state.simulationMode === 'green' && ensureSimulationForm().green.originalProcess;
+    controls.forEach((element) => {
       const input = element.matches('label.vq43-sim-check') ? element.querySelector('input') : element;
       const field = input?.dataset.simFallbackField || input?.dataset.simToolField || input?.dataset.simJudgementField || input?.dataset.simField;
       const action = element.dataset.vqAction;
-      const originalGreen = state.simulationMode === 'green' && ensureSimulationForm().green.originalProcess;
+      const noticeAction = element.dataset.vqNotificationAction;
       const actionText = action === 'simulation-runtime-load' ? (originalGreen ? '선택한 Workspace 구성을 확인합니다. 검사는 독립 프로세스에서 새 Runtime으로 실행합니다.' : '선택한 Workspace를 VPDL Runtime에 실제로 로드해 Simulation 시작 시 재사용합니다.')
         : action === 'simulation-start' ? (originalGreen ? '독립 Green 프로세스에서 Runtime 생성·Workspace 로드 후 검사를 시작합니다.' : '사전 로드된 Runtime으로 즉시 Simulation을 시작합니다.')
         : action === 'simulation-tool-remove' ? '선택 열에 체크된 Tool 행을 설정에서 삭제합니다.'
-        : action === 'simulation-browse' ? 'Windows 파일 또는 폴더 선택 창을 엽니다.' : '';
+        : action === 'simulation-browse' ? 'Windows 파일 또는 폴더 선택 창을 엽니다.'
+        : noticeAction === 'close' ? '알림 목록을 닫습니다.'
+        : noticeAction === 'clear' ? '알림 목록의 모든 기록을 지웁니다.'
+        : ACTION_TOOLTIP_TEXT[action] || '';
       const text = element.dataset.vqTooltip || input?.dataset.vqTooltip || SIMULATION_TOOLTIPS[field] || actionText;
-      if (!text) return;
+      if (!text) {
+        if (element.title?.trim()) return;
+        const label = controlTooltipLabel(element);
+        if (/[\p{L}\p{N}]/u.test(label)) element.title = label;
+        return;
+      }
       element.dataset.vqTooltip = text;
       if (element.dataset.vqTooltipBound === '1') return;
       element.dataset.vqTooltipBound = '1';
@@ -1987,7 +2044,7 @@
   }
 
   async function saveDashboardHistory() {
-    if(state.remoteAnalysis?.engine==='neurocle')return runNeurocleApiAction('history');
+    if(state.remoteAnalysis?.engine==='neurocle')return runNeurocleApiAction('history',state.remoteAnalysis.runId);
     if(state.remoteAnalysis)return saveAgentAnalysisHistory();
     const context = dashboardHistoryContext();
     if (context.disabled) return;
@@ -3524,7 +3581,7 @@
 
   function customDropdown(kind, label, value, options) {
     const selected = options.find((option) => option.value === value) || options[0];
-    return `<div class="vq43-dropdown-field"><label>${escapeHtml(label)}</label><div class="vq43-dropdown" data-vq-dropdown="${kind}"><button type="button" class="vq43-dropdown-button" aria-haspopup="listbox" aria-expanded="false"><span>${escapeHtml(selected?.label || '')}</span><b aria-hidden="true">⌄</b></button><div class="vq43-dropdown-menu" role="listbox">${options.map((option) => `<button type="button" class="vq43-dropdown-option ${option.value === value ? 'selected' : ''}" data-value="${escapeHtml(option.value)}" role="option" aria-selected="${option.value === value}">${escapeHtml(option.label)}</button>`).join('')}</div></div></div>`;
+    return `<div class="vq43-dropdown-field"><label>${escapeHtml(label)}</label><div class="vq43-dropdown" data-vq-dropdown="${kind}"><button type="button" class="vq43-dropdown-button" data-vq-dropdown-toggle="${escapeHtml(kind)}" title="${escapeHtml(label)} 선택" aria-haspopup="listbox" aria-expanded="false"><span>${escapeHtml(selected?.label || '')}</span><b aria-hidden="true">⌄</b></button><div class="vq43-dropdown-menu" role="listbox">${options.map((option) => `<button type="button" class="vq43-dropdown-option ${option.value === value ? 'selected' : ''}" data-value="${escapeHtml(option.value)}" role="option" aria-selected="${option.value === value}">${escapeHtml(option.label)}</button>`).join('')}</div></div></div>`;
   }
 
   function sortAnalysisScorePoints(points) {
@@ -3949,16 +4006,6 @@
       return '<div class="vq43-history-row" data-vq-history-row="' + item.imageId + '"><span title="' + escapeHtml(item.inspectedAtUtc || '') + '">' + escapeHtml(formatHistoryTimestamp(item.captureTimestamp || item.inspectedAtUtc)) + '</span><strong>' + escapeHtml(item.cellId || '-') + '</strong><span>' + escapeHtml(item.position || '-') + '</span><span class="vq43-history-workspace" title="' + escapeHtml(item.workspaceKey || workspace) + '">' + escapeHtml(workspace) + '</span><b class="' + (result === 'NG' ? 'ng' : 'ok') + '">' + escapeHtml(result) + '</b><span class="vq43-history-tools">' + (toolText || '-') + '</span><button class="vq43-btn" data-vq-action="history-open-image" data-vq-history-image-id="' + item.imageId + '" ' + (imageEnabled ? '' : 'disabled') + '>이미지</button></div>';
     }).join('');
     return '<div class="vq43-history-table">' + head + rows + '</div>';
-  }
-
-  function renderHistoryLegacy() {
-    const data = state.historyData || { totalCount:0, ngCount:0, uniqueCellCount:0, daily:[], items:[] };
-    const f = state.historyFilters;
-    const totalPages = Math.max(1, Math.ceil(Number(data.totalCount || 0) / Number(f.pageSize || 50)));
-    const page = Math.max(1, Math.min(Number(f.page || 1), totalPages));
-    const status = state.historyLoading ? 'SQLite 이력 조회 중...' : (state.historyFileImport?.running ? `대용량 CSV 저장 중 · ${numberText(state.historyFileImport.processed)}행` : `SQLite DB · ${escapeHtml(data.databasePath || 'Local Agent 연결 후 확인')}`);
-    $('#vq43-page').innerHTML = `<div class="vq43-content vq43-history-page"><div class="vq43-topline"><div><div class="vq43-eyebrow">Persistent Inspection History</div><h1 class="vq43-title">검사 이력 · 날짜별 NG율</h1><p class="vq43-subtitle">SQLite에서 조건을 먼저 검색한 뒤 페이지 단위로 가져옵니다. 같은 Cell ID + Position은 마지막 기록을 대표값으로 집계합니다. 원본 이미지는 복사하지 않고 필요한 한 장만 Local Agent가 표시합니다.</p></div><div class="vq43-top-actions"><button class="vq43-btn vq43-btn-blue" data-vq-action="history-refresh" ${state.historyLoading?'disabled':''}>${state.historyLoading?'조회 중...':'조회'}</button><button class="vq43-btn vq43-btn-green" data-vq-action="history-import-file" ${state.historyFileImport?.running?'disabled':''}>대용량 CSV 직접 저장</button></div></div><section class="vq43-history-filter"><label>시작일<input type="date" data-history-field="fromDate" value="${escapeHtml(f.fromDate)}"></label><label>종료일<input type="date" data-history-field="toDate" value="${escapeHtml(f.toDate)}"></label><label>Cell ID<input data-history-field="cellId" value="${escapeHtml(f.cellId)}" placeholder="부분 검색"></label><label>Position<input data-history-field="position" value="${escapeHtml(f.position)}" placeholder="예: CA(TOP)"></label><label>Tool<input data-history-field="tool" value="${escapeHtml(f.tool)}" placeholder="예: Crack"></label><label>Tool 결과<select data-history-field="toolResult"><option value="" ${!f.toolResult?'selected':''}>전체</option><option value="NG" ${f.toolResult==='NG'?'selected':''}>NG</option><option value="OK" ${f.toolResult==='OK'?'selected':''}>OK</option></select></label><label>전체 결과<select data-history-field="totalResult"><option value="" ${!f.totalResult?'selected':''}>전체</option><option value="NG" ${f.totalResult==='NG'?'selected':''}>NG</option><option value="OK" ${f.totalResult==='OK'?'selected':''}>OK</option></select></label></section><p class="vq43-history-status">${status}</p><section class="vq43-history-kpis"><div><span>검사 Cell·Position</span><strong>${numberText(data.totalCount)}</strong></div><div class="ng"><span>NG Cell·Position</span><strong>${numberText(data.ngCount)}</strong></div><div><span>고유 Cell·Position</span><strong>${numberText(data.uniqueCellCount)}</strong></div><div><span>NG율</span><strong>${rateText(data.totalCount ? data.ngCount / data.totalCount : 0)}</strong></div></section><section class="vq43-section vq43-history-chart"><div class="vq43-section-title"><div><h3>날짜별 NG율</h3><p>촬영 시각이 없으면 검사 시각을 사용합니다. 막대 위에 마우스를 올리면 전체/NG 건수를 확인할 수 있습니다.</p></div></div>${historyDateBars(data.daily)}</section><section class="vq43-section"><div class="vq43-section-title"><div><h3>Cell 이미지 탐색</h3><p>원본 FullPath와 Green Tool Heatmap Overlay 경로를 같은 Viewer에서 전환할 수 있습니다.</p></div><span>${numberText(data.totalCount)}건 · ${page} / ${totalPages} 페이지</span></div>${historyRecordRows(data.items)}<div class="vq43-history-pagination"><button class="vq43-btn" data-vq-action="history-page" data-vq-history-page="${page-1}" ${page<=1?'disabled':''}>이전</button><span>${page} / ${totalPages}</span><button class="vq43-btn" data-vq-action="history-page" data-vq-history-page="${page+1}" ${page>=totalPages?'disabled':''}>다음</button></div></section></div>`;
-    if (!state.historyLoaded && !state.historyLoading && !state.historyAttempted) setTimeout(() => refreshHistory(false, false), 0);
   }
 
   function historyResultOptions(selected) {
@@ -4511,7 +4558,17 @@
       const batch = $('#vq43-sim-batch');
       if (batch) batch.textContent = numberText(Math.max(1, Number(value) || 1));
     }
-    if (scope === 'position' && field === 'blueToolName') syncSimulationFallbackRows(false);
+    // A Blue Tool belongs to one Stream. Keep the selected Tool valid for the newly chosen Stream,
+    // using the same choice as Runtime File Load, so the Agent never receives a Tool from another Stream.
+    let blueToolChanged = false;
+    if (scope === 'position' && field === 'blueStreamName') {
+      const blueTools = workspaceTools(target.blueWorkspaceInfo, value, 'Blue');
+      if (blueTools.length && !blueTools.some(tool => tool.name === target.blueToolName)) {
+        target.blueToolName = blueTools.find(tool => tool.name === 'Locate')?.name || blueTools[0].name;
+        blueToolChanged = true;
+      }
+    }
+    if (scope === 'position' && (field === 'blueToolName' || blueToolChanged)) syncSimulationFallbackRows(false);
     persistSimulationForm();
     const keywordStructure = (scope === 'green' || scope === 'integrated') && field === 'keywordMode';
     const streamStructure = scope === 'position' && (field === 'greenStreamName' || field === 'blueStreamName');
@@ -4519,6 +4576,7 @@
       refreshSimulationOptionsOnly();
       refreshSimulationPositionListOnly();
     } else if (allowStructuralRender && scope === 'green' && field === 'originalProcess') refreshSimulationOptionsOnly();
+    else if (allowStructuralRender && field === 'blueStreamName') refreshWorkspaceInspectionUi(key, 'blue');
     else if (allowStructuralRender && streamStructure) refreshAllToolNameValidation();
   }
 
@@ -4586,7 +4644,10 @@
         form.green.judgements[index][field] = input.type === 'number' ? Number(input.value) : input.value;
         persistSimulationForm();
       };
-      input.oninput = sync; input.onchange = sync; input.onclick = (e) => e.stopPropagation(); input.onkeydown = (e) => e.stopPropagation();
+      // Priority is the judgement order sent to the Agent. A committed value moves the row,
+      // instead of being silently replaced by its previous position.
+      const commitPriority = () => { if (!state.simulationProgress?.running) setSimulationJudgementPriority(index, input.value); };
+      input.oninput = sync; input.onchange = field === 'priority' ? commitPriority : sync; input.onclick = (e) => e.stopPropagation(); input.onkeydown = (e) => e.stopPropagation();
     });
     $$('[data-sim-fallback-index]', shell).forEach((input) => {
       const index = Number(input.dataset.simFallbackIndex);
@@ -5373,6 +5434,21 @@
     if (String(a.name).toUpperCase() === 'ERROR' || String(b.name).toUpperCase() === 'ERROR') return;
     form.green.judgements[index] = b; form.green.judgements[next] = a;
     renumberSimulationJudgements(form); persistSimulationForm(); refreshSimulationOptionsOnly();
+  }
+
+  function setSimulationJudgementPriority(index, requested) {
+    const form = ensureSimulationForm();
+    const item = form.green.judgements[index];
+    const isError = (judgement) => String(judgement?.name).toUpperCase() === 'ERROR';
+    const ordered = form.green.judgements.filter((judgement) => !isError(judgement));
+    const target = Math.round(Number(requested));
+    if (item && !isError(item) && Number.isFinite(target)) {
+      ordered.splice(ordered.indexOf(item), 1);
+      ordered.splice(Math.min(ordered.length, Math.max(0, target - 1)), 0, item);
+      form.green.judgements = [...ordered, ...form.green.judgements.filter(isError)];
+      renumberSimulationJudgements(form); persistSimulationForm();
+    }
+    refreshSimulationOptionsOnly();
   }
 
   function renumberSimulationJudgements(form = ensureSimulationForm()) {
@@ -6701,8 +6777,15 @@
     if (actions) actions.innerHTML = simulationTopActionsHtml();
     const oldCard = $('.vq43-sim-agent-card', page);
     if (oldCard) {
+      const previousWorker = $('#vq43-vpdl-worker-select', oldCard);
       const holder = document.createElement('div');
       holder.innerHTML = simulationAgentCardHtml();
+      const updatedWorker = $('#vq43-vpdl-worker-select', holder);
+      if (previousWorker && updatedWorker &&
+          updatedWorker.value === Array.from(previousWorker.options).find(option => option.defaultSelected)?.value &&
+          Array.from(updatedWorker.options).some(option => option.value === previousWorker.value)) {
+        updatedWorker.value = previousWorker.value;
+      }
       oldCard.replaceWith(holder.firstElementChild);
     }
     bindPageControls();
@@ -6716,6 +6799,7 @@
 
   const NEUROCLE_CONFIG_KEY='visionqc-neurocle-config-v1';
   let neurocleForm=null,neuroclePicking=false,neurocleStatus=null,neurocleActiveRunId="",neurocleStatusRenderKey="";
+  let neurocleStartJobId='';
   function ensureNeurocleForm() {
     if(!neurocleForm){
       const value=safeJsonParse(safeStorageGet(NEUROCLE_CONFIG_KEY),{}),stored=value&&typeof value==='object'&&!Array.isArray(value)?value:{};
@@ -6736,6 +6820,11 @@
   function neurocleField(label,field,value,options={}) {
     return `<label class="vq43-neuro-field"><span>${label}</span><input data-neuro-field="${field}" type="${options.type||'text'}" value="${escapeHtml(String(value))}" ${options.type==='number'?'min="'+(options.min??0)+'" step="1"':''} title="${escapeHtml(options.title||label)}" ${options.placeholder?'placeholder="'+escapeHtml(options.placeholder)+'"':''}></label>`;
   }
+  function neuroclePolicyConfirmed() {
+    const positions=Object.values(ensureNeurocleForm().positions).filter(position=>position.enabled);
+    return positions.length>0&&positions.every(position=>position.models.length>0
+      && position.models.every(model=>model.policyConfirmed));
+  }
   function updateNeurocleConnectionDom() {
     const node=$('#vq43-neurocle-connection');if(!node)return;
     node.textContent=state.simulationAgent?.status==='connected'?`Local Agent ${state.simulationAgent.version} · ${neurocleStatus?.apiVersion?(neurocleStatus.ready?'뉴로클 모델 로드 완료':'뉴로클 지원 · 모델 미로드'):'뉴로클 지원 Agent 업데이트 필요'}`:'Local Agent 미연결 · 경로를 직접 입력하거나 Agent 연결 후 선택하세요.';
@@ -6746,10 +6835,11 @@
       const action=input.dataset.neuroAction;
       input.disabled=busy||!!state.simulationProgress?.running;
       if(action==='stop')input.disabled=!busy;
-      if(action==='start')input.disabled=busy||!neurocleStatus?.ready||state.simulationAgent?.status!=='connected'||!!state.simulationProgress?.running;
+      if(action==='start')input.disabled=input.disabled||!neurocleStatus?.ready||!neuroclePolicyConfirmed()
+        ||state.simulationAgent?.status!=='connected';
       if(action==='load')input.disabled=busy||!neurocleStatus?.apiVersion||!!state.simulationProgress?.running;
       if(action==='results')input.disabled=busy||!neurocleStatus?.runId;
-      if(action==='history')input.disabled=busy||neurocleStatus?.stage!=='completed';
+      if(action==='history')input.disabled=busy||neurocleStatus?.stage!=='completed'||!neurocleStatus.runId;
       if(action==='model-remove' && ensureNeurocleForm().positions[input.dataset.neuroKey]?.models.length<2)input.disabled=true;
     });
   }
@@ -6758,7 +6848,7 @@
     const positionCards=simulationPositionDefs().map(({key,label})=>{
       const p=form.positions[key];
       return `<section class="vq43-sim-panel vq43-neuro-position" data-neuro-position="${escapeHtml(key)}"><div class="vq43-sim-panel-head"><label><input type="checkbox" data-neuro-enabled="${escapeHtml(key)}" ${p.enabled?'checked':''} title="이 Position을 뉴로클 설정에 포함합니다."> <strong>${escapeHtml(label)}</strong></label><button class="vq43-btn" data-neuro-action="model-add" data-neuro-key="${escapeHtml(key)}" title="이 Position에 사용할 검사 모델을 하나 더 추가합니다.">모델 추가</button></div>
-      <div class="vq43-neuro-models">${p.models.map(model=>`<div class="vq43-neuro-model" data-neuro-model-id="${escapeHtml(model.id)}"><label class="vq43-neuro-field"><span>검사 이름</span><input data-neuro-model-field="name" data-neuro-key="${escapeHtml(key)}" data-neuro-id="${escapeHtml(model.id)}" value="${escapeHtml(model.name)}" title="대시보드에서 구분할 검사·모델 이름입니다."></label><label class="vq43-neuro-field"><span>모델 파일</span><input data-neuro-model-field="path" data-neuro-key="${escapeHtml(key)}" data-neuro-id="${escapeHtml(model.id)}" value="${escapeHtml(model.path)}" placeholder="뉴로클에서 내보낸 모델 파일 경로" title="학습 프로젝트가 아닌 실행용 모델 파일의 원본 경로를 입력합니다. Neuro-R의 .net 모델 또는 해당 GPU에 최적화된 .nrpd Predictor를 사용합니다."></label><button class="vq43-btn" data-neuro-action="model-pick" data-neuro-key="${escapeHtml(key)}" data-neuro-id="${escapeHtml(model.id)}" title="이 검사에 사용할 모델 파일 한 개를 선택합니다.">파일 선택</button><button class="vq43-btn vq43-btn-red" data-neuro-action="model-remove" data-neuro-key="${escapeHtml(key)}" data-neuro-id="${escapeHtml(model.id)}" ${p.models.length<2?'disabled':''} title="이 모델 설정만 제거합니다. 원본 파일은 삭제하지 않습니다.">제거</button>${neurocleModelPolicyHtml(key,model)}</div>`).join('')}</div>
+      <div class="vq43-neuro-models">${p.models.map(model=>`<div class="vq43-neuro-model" data-neuro-model-id="${escapeHtml(model.id)}"><label class="vq43-neuro-field"><span>검사 이름</span><input data-neuro-model-field="name" data-neuro-key="${escapeHtml(key)}" data-neuro-id="${escapeHtml(model.id)}" value="${escapeHtml(model.name)}" title="대시보드에서 구분할 검사·모델 이름입니다."></label><label class="vq43-neuro-field"><span>모델 파일</span><input data-neuro-model-field="path" data-neuro-key="${escapeHtml(key)}" data-neuro-id="${escapeHtml(model.id)}" value="${escapeHtml(model.path)}" placeholder="뉴로클에서 내보낸 모델 파일 경로" title="학습 프로젝트가 아닌 실행용 모델 파일의 원본 경로를 입력합니다. Neuro-R의 .net, GPU용 .nrpd Predictor 또는 순차 이진 분류용 .nrfc Flowchart를 선택합니다."></label><button class="vq43-btn" data-neuro-action="model-pick" data-neuro-key="${escapeHtml(key)}" data-neuro-id="${escapeHtml(model.id)}" title="이 검사에 사용할 모델 파일 한 개를 선택합니다.">파일 선택</button><button class="vq43-btn vq43-btn-red" data-neuro-action="model-remove" data-neuro-key="${escapeHtml(key)}" data-neuro-id="${escapeHtml(model.id)}" ${p.models.length<2?'disabled':''} title="이 모델 설정만 제거합니다. 원본 파일은 삭제하지 않습니다.">제거</button>${neurocleModelPolicyHtml(key,model)}</div>`).join('')}</div>
       <div class="vq43-neuro-folder-head"><strong>검사 이미지 폴더</strong><button class="vq43-btn" data-neuro-action="images-add" data-neuro-key="${escapeHtml(key)}" title="다른 경로의 폴더도 추가할 수 있습니다. 같은 이름의 폴더는 전체 경로로 구분합니다.">폴더 추가</button></div>
       <div class="vq43-neuro-roots">${p.imageRoots.map((path,index)=>`<div><span title="${escapeHtml(path)}">${escapeHtml(path)}</span><button class="vq43-btn" data-neuro-action="images-remove" data-neuro-key="${escapeHtml(key)}" data-neuro-index="${index}" title="이 폴더의 설정만 제거합니다. 원본 이미지는 유지합니다.">제거</button></div>`).join('')||'<p class="vq43-subtitle">추가한 폴더가 없습니다.</p>'}</div>
       <div class="vq43-neuro-manual"><input data-neuro-folder-input="${escapeHtml(key)}" placeholder="이미지 폴더 경로 직접 입력" title="폴더의 전체 경로를 입력하고 추가를 누릅니다."><button class="vq43-btn" data-neuro-action="images-manual" data-neuro-key="${escapeHtml(key)}" title="입력한 경로를 폴더 목록에 추가합니다.">추가</button></div></section>`;
@@ -6777,8 +6867,20 @@
   }
   function neurocleModelPolicyHtml(key,model) {
     const meta=neurocleStatus?.models?.find(value=>value.id===model.id);if(!meta)return '';
+    if (meta.flowchartStages?.length) return neurocleFlowchartPolicyHtml(key, model, meta);
     const attr=`data-neuro-key="${escapeHtml(key)}" data-neuro-id="${escapeHtml(model.id)}"`;
     return `<div class="vq43-neuro-policy"><strong>${escapeHtml(meta.name)} · ${({1:'분류',2:'분할',7:'이상 분류',8:'이상 분할'})[meta.modelType]||meta.modelType}</strong><p>${(meta.classes||[]).map(value=>`${value.index}: ${escapeHtml(value.name)}`).join(' / ')}</p>${meta.modelType===7?`<label>NG 원시 점수 기준 <input type="number" step="any" data-neuro-model-field="anomalyThreshold" ${attr} value="${model.anomalyThreshold}" title="이상 분류는 원시 점수가 이 값 이상이면 NG로 판정합니다."></label>`:`<label>정상 클래스 번호 <input data-neuro-model-field="okClasses" ${attr} value="${escapeHtml(model.okClasses.join(', '))}" placeholder="예: 0 또는 0, 2" title="위 실제 클래스 중 정상으로 판정할 번호를 쉼표로 구분합니다. 임의로 정상 클래스를 지정하지 않습니다."></label>`}<label>Score 배율 <input type="number" min="0.000001" step="any" data-neuro-model-field="scoreScale" ${attr} value="${model.scoreScale}" title="대시보드 Score = SDK 원시 Score ÷ 배율. 확률 0~1이면 1입니다. 분류는 정상 외 클래스의 최대 확률, 분할은 정상 외 Blob의 최대 확률입니다. 원시 점수는 CSV에도 보존합니다."></label><label><input type="checkbox" data-neuro-model-field="policyConfirmed" ${attr} ${model.policyConfirmed?'checked':''} title="정상 클래스·원시 점수 기준·Score 배율을 확인했습니다."> 판정 기준 확인</label></div>`;
+  }
+  function neurocleFlowchartPolicyHtml(key, model, meta) {
+    const stages = meta.flowchartStages.map(stage => escapeHtml(stage.defectLabel)).join(' → ');
+    return `<div class="vq43-neuro-policy">
+      <strong>${escapeHtml(meta.name)} · Flowchart</strong>
+      <p>${stages}</p>
+      <p>각 단계가 OK일 때 다음 단계로 진행합니다. NG는 첫 불량 단계의 확률, 전체 OK는 검사한 단계의 최대 불량 확률을 Score로 사용합니다.</p>
+      <label><input type="checkbox" data-neuro-model-field="policyConfirmed"
+        data-neuro-key="${escapeHtml(key)}" data-neuro-id="${escapeHtml(model.id)}"
+        ${model.policyConfirmed?'checked':''} title="Flowchart의 검사 순서와 불량 판정·Score 기준을 확인했습니다."> 판정 기준 확인</label>
+    </div>`;
   }
   function neurocleRequest() {
     const form=ensureNeurocleForm();return {...form,positions:simulationPositionDefs().filter(p=>form.positions[p.key].enabled).map(p=>({...form.positions[p.key],key:p.key,name:p.label})),deviceIndex:form.device==='cpu'?0:form.deviceIndex,namingProfile:state.namingProfile,exclusionFolderNames:exclusionSettings().names,webVersion:VERSION};
@@ -6787,31 +6889,43 @@
     neurocleStatus=value;const key=JSON.stringify({job:value.jobId,models:value.models}),changed=key!==neurocleStatusRenderKey;neurocleStatusRenderKey=key;
     if(state.page==='simulation'&&state.simulationMode==='neurocle'&&changed)renderNeurocleSimulation();
     updateNeurocleConnectionDom();
-    if(value.runId&&value.stage==='running'){neurocleActiveRunId=value.runId;state.simulationLiveRunId=value.runId;}
-    if(value.runId===neurocleActiveRunId&&['running','completed','cancelled','failed'].includes(value.stage)){
-      state.simulationLiveRunId=value.runId;
-      const finished=!value.busy;
-      syncAgentSimulation({mode:'neurocle',simulationRunId:value.runId,processed:value.processed,resultCsv:value.outputFiles?.[0]||''},finished);
-    }
+    if(!value.runId||!['running','completed','cancelled','failed'].includes(value.stage))return;
+    // A short run can finish before the first status response that includes its run ID.
+    const completedRequestedJob=value.stage==='completed'&&neurocleStartJobId&&value.jobId===neurocleStartJobId;
+    if(value.stage==='running'||completedRequestedJob)neurocleActiveRunId=value.runId;
+    if(value.runId!==neurocleActiveRunId)return;
+    state.simulationLiveRunId=value.runId;
+    syncAgentSimulation({mode:'neurocle',simulationRunId:value.runId,processed:value.processed,resultCsv:value.outputFiles?.[0]||''},!value.busy);
   }
-  async function runNeurocleApiAction(action) {
+  async function runNeurocleApiAction(action, historyRunId=neurocleStatus?.runId) {
     if(state.simulationAgent?.status!=='connected')return showToast('Local Agent 연결이 필요합니다.',true);
     try {
       if(action==='results'){
-        if(!neurocleStatus?.runId)throw new Error('표시할 검사 결과가 없습니다.');
-        state.simulationLiveRunId=neurocleStatus.runId;state.simulationSyncedRunId='';
-        await syncAgentSimulation({mode:'neurocle',simulationRunId:neurocleStatus.runId,processed:neurocleStatus.processed,resultCsv:neurocleStatus.outputFiles?.[0]||''},true);setPage('main');return;
+        const run=neurocleStatus;
+        if(!run?.runId)throw new Error('표시할 검사 결과가 없습니다.');
+        state.simulationLiveRunId=run.runId;state.simulationSyncedRunId='';
+        await syncAgentSimulation({mode:'neurocle',simulationRunId:run.runId,processed:run.processed,resultCsv:run.outputFiles?.[0]||''},true);
+        if(state.simulationSyncedRunId===run.runId&&state.remoteAnalysis?.runId===run.runId)setPage('main');
+        return;
       }
       if(action==='history'){
-        const runId=state.remoteAnalysis?.engine==='neurocle'?state.remoteAnalysis.runId:neurocleStatus?.runId;
+        const runId=historyRunId;
+        if(!runId)throw new Error('저장할 뉴로클 검사 결과가 없습니다.');
         const result=await agentFetch('/api/neurocle/save-history',{method:'POST',timeout:120000,body:{runId,decision:'save'}});if(!result?.ok)throw new Error(result?.error||'DB 저장 실패');
         if(state.remoteAnalysis?.runId===runId)state.remoteAnalysis.saved=true;state.historyLoaded=false;showToast('뉴로클 결과를 검사 이력 DB에 저장했습니다.');return;
       }
-      if(action==='start')await refreshActualNgFolders(true,false);
+      if(action==='start'){
+        if(!neuroclePolicyConfirmed())throw new Error('활성 Position의 모든 모델 판정 기준을 확인하세요.');
+        await refreshActualNgFolders(true,false);
+      }
       const request=neurocleRequest(),result=await agentFetch(`/api/neurocle/${action}`,{method:'POST',timeout:15000,body:request});
       if(!result?.ok)throw new Error(result?.error||'뉴로클 요청 실패');
       if(action==='load'){for(const position of Object.values(ensureNeurocleForm().positions))for(const model of position.models)model.policyConfirmed=false;saveNeurocleForm();}
-      if(action==='start'){prepareLiveSimulationData({mode:'neurocle',positions:request.positions.map(p=>({displayName:p.name}))});neurocleActiveRunId='';}
+      if(action==='start'){
+        prepareLiveSimulationData({mode:'neurocle',positions:request.positions.map(p=>({displayName:p.name}))});
+        neurocleActiveRunId='';
+        neurocleStartJobId=result.jobId||'';
+      }
       acceptNeurocleStatus({...neurocleStatus,...result,stage:action==='load'?'compiling':'scanning',error:''});
       await pollSimulationAgentStatus();
     }catch(error){showToast(`뉴로클: ${error.message}`,true);}
@@ -6822,7 +6936,7 @@
         if(input.dataset.neuroEnabled)form.positions[input.dataset.neuroEnabled].enabled=input.checked;
         else if(input.dataset.neuroModelField){const model=form.positions[input.dataset.neuroKey]?.models.find(model=>model.id===input.dataset.neuroId);if(model){const field=input.dataset.neuroModelField;model[field]=field==='okClasses'?input.value.split(/[ ,]+/).filter(Boolean).map(Number):field==='policyConfirmed'?input.checked:['scoreScale','anomalyThreshold'].includes(field)?Number(input.value):input.value;if(field!=='policyConfirmed'){model.policyConfirmed=false;input.closest('.vq43-neuro-model')?.querySelector('[data-neuro-model-field="policyConfirmed"]')?.removeAttribute('checked');const confirmation=input.closest('.vq43-neuro-model')?.querySelector('[data-neuro-model-field="policyConfirmed"]');if(confirmation)confirmation.checked=false;}}}
         else {const field=input.dataset.neuroField;form[field]=input.type==='checkbox'?input.checked:input.type==='number'?safePositiveInt(input.value,field==='csvMaxRows'?1000000:0,field==='csvMaxRows'?2147483647:255):field==='channels'?Number(input.value):input.value;}
-        saveNeurocleForm();};input.oninput=sync;input.onchange=sync;
+        saveNeurocleForm();updateNeurocleConnectionDom();};input.oninput=sync;input.onchange=sync;
     });
     root.querySelectorAll('[data-neuro-action]').forEach(button=>button.onclick=()=>runNeurocleAction(button));
   }
@@ -7598,7 +7712,7 @@
     const nextDisabled = toolViewer ? (!mediaNext && sequenceIndex>=sequenceCount-1 && !toolViewer.page.hasMore) : scoreNavigation ? scorePointIndex >= scorePointCount - 1&&!state.remoteAnalysis?.scores?.page.hasMore : (!mediaNext && (!sequenceNavigation || sequenceIndex >= sequenceCount - 1)&&!state.remoteAnalysis?.missPage?.hasMore&&!miss.detailPage?.hasMore);
     const canMoveActualNg = !selectedOverlay && !!image.actualNg && !!image.fileHandle && !!image.rootHandleKey;
     const moveButton = canMoveActualNg ? '<button type="button" class="vq43-modal-delete" data-vq-action="modal-move-delet">이미지 제외</button>' : '';
-    modal.innerHTML = `<div class="vq43-modal-card"><div class="vq43-modal-head"><div><small>${escapeHtml(miss.label || 'Actual NG Image')}</small><strong>${escapeHtml(miss.cellId)} · ${miss.position}</strong></div><div class="vq43-modal-head-actions"><button class="vq43-btn" data-vq-action="copy-single-image" title="현재 선택한 이미지 원본 한 장을 저장합니다.">이미지 복사</button>${moveButton}<button class="vq43-close" data-vq-action="close-modal">×</button></div></div>${switcher}${heatmapCreate}<div class="vq43-modal-image" id="vq43-modal-viewport"><div class="vq43-modal-media-layer"><img id="vq43-modal-zoom-image" draggable="false" src="${state.modalUrl}" alt="${escapeHtml(image.file?.name || image.name || image.relativePath)}"></div><div class="vq43-modal-zoom-tools"><span id="vq43-modal-zoom-value">100%</span><button data-vq-action="modal-reset">원위치</button></div><div class="vq43-modal-help">마우스 휠: 확대/축소 · 드래그: 이동 · 더블클릭: 원위치</div></div><div class="vq43-modal-foot"><div class="vq4816-viewer-navigation">${showNavigation?`<button class="vq43-modal-nav prev" data-vq-action="modal-prev" ${previousDisabled?'disabled':''}>‹</button><button class="vq43-modal-nav next" data-vq-action="modal-next" ${nextDisabled?'disabled':''}>›</button>`:''}</div><div class="vq43-modal-path"><span>${escapeHtml(image.relativePath)}</span><b>${countText}</b></div><div class="vq43-modal-scores">${scores}</div></div></div>`;
+    modal.innerHTML = `<div class="vq43-modal-card"><div class="vq43-modal-head"><div><small>${escapeHtml(miss.label || 'Actual NG Image')}</small><strong>${escapeHtml(miss.cellId)} · ${escapeHtml(miss.position)}</strong></div><div class="vq43-modal-head-actions"><button class="vq43-btn" data-vq-action="copy-single-image" title="현재 선택한 이미지 원본 한 장을 저장합니다.">이미지 복사</button>${moveButton}<button class="vq43-close" data-vq-action="close-modal">×</button></div></div>${switcher}${heatmapCreate}<div class="vq43-modal-image" id="vq43-modal-viewport"><div class="vq43-modal-media-layer"><img id="vq43-modal-zoom-image" draggable="false" src="${state.modalUrl}" alt="${escapeHtml(image.file?.name || image.name || image.relativePath)}"></div><div class="vq43-modal-zoom-tools"><span id="vq43-modal-zoom-value">100%</span><button data-vq-action="modal-reset">원위치</button></div><div class="vq43-modal-help">마우스 휠: 확대/축소 · 드래그: 이동 · 더블클릭: 원위치</div></div><div class="vq43-modal-foot"><div class="vq4816-viewer-navigation">${showNavigation?`<button class="vq43-modal-nav prev" data-vq-action="modal-prev" ${previousDisabled?'disabled':''}>‹</button><button class="vq43-modal-nav next" data-vq-action="modal-next" ${nextDisabled?'disabled':''}>›</button>`:''}</div><div class="vq43-modal-path"><span>${escapeHtml(image.relativePath)}</span><b>${countText}</b></div><div class="vq43-modal-scores">${scores}</div></div></div>`;
     modal.querySelector('[data-vq-action="copy-single-image"]')?.addEventListener('click',event=>{event.stopPropagation();copySingleModalImage(image,miss.position,event.currentTarget);});
     modal.classList.add('open');
     applyModalTransform();
@@ -8448,6 +8562,15 @@
     const observer = new MutationObserver(() => patchReactHeader());
     const root = $('#root');
     if (root) observer.observe(root, { childList: true, subtree: true });
+    applySimulationTooltips();
+    const controlObserver = new MutationObserver((changes) => {
+      for (const change of changes) {
+        for (const node of change.addedNodes) {
+          if (node.nodeType === Node.ELEMENT_NODE) applySimulationTooltips(node);
+        }
+      }
+    });
+    controlObserver.observe(document.body, { childList: true, subtree: true });
 
     // 저장 데이터 복원이 끝날 때까지 화면을 막지 않습니다.
     // Chrome 프로필마다 IndexedDB/폴더 핸들 상태가 달라도 즉시 기본 화면으로 진입합니다.

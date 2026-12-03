@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,verifyUiControls} from './ui-regression-fixture.mjs';
 import fs from 'node:fs/promises';
 
 async function start(page){
@@ -32,6 +32,7 @@ test('Tool exports exact dated NG Cells and respects threshold without duplicate
  rows=await csv(page,selector);expect(rows).toHaveLength(11);
  await page.locator('[data-vq-action="dashboard-all"]').click();
  rows=await csv(page,selector);expect(rows).toHaveLength(21);
+ verifyUiControls('data-vq-action=download-tool-ng','data-vq-action=dashboard-all');
 });
 
 test('Daily NG counts Cells once across Positions and dates with any selected NG',async({page})=>{
@@ -64,6 +65,7 @@ test('Date graph Position selection and CSV include OK Cells and honor empty sel
  await page.locator('[data-chart-position="AN(TOP)"]').uncheck();
  rows=await csv(page,'[data-vq-action="download-chart-csv"][data-chart-scope="main"]');expect(rows).toHaveLength(1);
  await expect(page.getByText('표시할 날짜별 이력이 없습니다.')).toBeVisible();
+ verifyUiControls('data-vq-action=download-chart-csv');
 });
 test('Output row limit has explicit readable foreground and background',async({page})=>{
  await start(page);await page.evaluate(()=>window.__VISIONQC_DEBUG__.setPage('simulation'));

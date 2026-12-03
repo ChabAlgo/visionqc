@@ -13,21 +13,22 @@ const cleanCss = read('visionqc-v4433-clean.css');
 const html = read('index.html');
 const server = read('LocalAgent_v0.2.12/AgentServer.cs');
 
-test('v4.8.23 Web cache and Agent download targets are declared', () => {
-  assert.match(read('VERSION.txt'), /v4\.8\.23/);
-  assert.match(html, /visionqc-extension\.js\?v=4\.8\.23/);
+test('v4.8.24 Web cache and Agent download targets are declared', () => {
+  assert.match(read('VERSION.txt'), /v4\.8\.24/);
+  assert.match(html, /visionqc-extension\.js\?v=4\.8\.24/);
   assert.match(html, /visionqc-v470\.css\?v=4\.7\.9/);
-  assert.match(js, /const VERSION = '4\.8\.23'/);
-  assert.match(js, /const EXPECTED_AGENT_VERSION = '1\.4\.23'/);
-  assert.match(js, /VisionQC_Agent_Installer_v1\.4\.23\.exe/);
-  assert.match(js, /VisionQC_Offline_v4\.8\.23\.zip/);
+  assert.match(js, /const VERSION = '4\.8\.24'/);
+  assert.match(js, /const EXPECTED_AGENT_VERSION = '1\.4\.24'/);
+  assert.match(js, /VisionQC_Agent_Installer_v1\.4\.24\.exe/);
+  assert.match(js, /VisionQC_Offline_v4\.8\.24\.zip/);
 });
 
 test('persistent History page has filters, server-side pagination, daily NG chart and image viewer', () => {
   assert.match(js, /navItem\('history', 'history'/);
   assert.match(js, /function renderHistory\(\)/);
   assert.match(js, /data-history-field="fromDate"/);
-  assert.match(js, /data-history-field="cellId"/);
+  assert.match(js, /data-vq-action="history-cell-ids-open"/);
+  assert.match(js, /id="vq43-history-cell-id-draft"/);
   assert.match(js, /\/api\/history\/search/);
   assert.match(js, /\/api\/history\/import-file\/start/);
   assert.match(js, /\/api\/history\/import-file\/status/);

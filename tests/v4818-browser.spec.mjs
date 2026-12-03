@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,verifyUiControls} from './ui-regression-fixture.mjs';
 import {readFileSync} from 'node:fs';
 const manifest=JSON.parse(readFileSync(new URL('../RELEASE_MANIFEST.json',import.meta.url)));
 const id='0123456789abcdef0123456789abcdef';
@@ -57,6 +57,7 @@ test('slow image copy leaves date/threshold/viewer usable and cancels only the i
  expect(requests.find(r=>r.path==='/api/analysis/export/cancel').body).toEqual({analysisId:id,exportId});expect(requests.filter(r=>r.path==='/api/analysis/cancel')).toHaveLength(0);
  expect(requests.filter(r=>r.path==='/api/analysis/export/status').every(r=>r.body.exportId===exportId)).toBe(true);expect(original.date).toBe('');
  await page.locator('[data-vq-action="download-tool-ng"]').first().click();await expect.poll(()=>starts).toBe(2);
+ verifyUiControls('data-vq-action=copy-tool-images');
 });
 test('cancel requested before export acknowledgement is delivered to its export ID',async({page})=>{
  const requests=await setup(page);let releaseStart,cancelled=false;

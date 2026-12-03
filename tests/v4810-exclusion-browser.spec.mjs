@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,verifyUiControls} from './ui-regression-fixture.mjs';
 async function open(page){await page.goto('/index.html?vqDebug=1&browserRegression=1');await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());}
 test('explicit exclusions add/delete/select and migrate without hidden historical names',async({page})=>{
  await page.addInitScript(()=>{localStorage.setItem('visionqc-v43-active-page','settings');if(!localStorage.getItem('visionqc-exclusion-folders'))localStorage.setItem('visionqc-exclusion-folders',JSON.stringify({name:'Discard',names:['Delet','Old','Discard']}));});
@@ -20,6 +20,7 @@ test('explicit exclusions add/delete/select and migrate without hidden historica
  await page.locator('[data-exclusion-delete="Ignore"]').click();
  expect(await page.evaluate(()=>window.__VISIONQC_DEBUG__.simulationRequestSnapshot().exclusionFolderNames)).toEqual([]);
  await page.reload();await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());await expect(page.locator('[data-exclusion-delete]')).toHaveCount(0);
+ verifyUiControls('#vq4810-exclusion-folder','#vq4812-exclusion-add','data-exclusion-destination','data-exclusion-delete');
 });
 test('settings columns preserve requested order and fit desktop',async({page})=>{
  await page.addInitScript(()=>localStorage.setItem('visionqc-v43-active-page','settings'));await open(page);

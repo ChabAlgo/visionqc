@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,verifyUiControls} from './ui-regression-fixture.mjs';
 import {readFileSync} from 'node:fs';
 const agentVersion=JSON.parse(readFileSync(new URL('../RELEASE_MANIFEST.json',import.meta.url))).agentVersion;
 async function open(page){
@@ -34,6 +34,7 @@ test('NG registrations preserve same-name different roots, refresh new cells, re
   const d=window.__VISIONQC_DEBUG__,root=await navigator.storage.getDirectory();const p=await root.getDirectoryHandle('one');const dir=await p.getDirectoryHandle('SameName');
   return {images:d.analysisInputSnapshot().images,originalStillPresent:!!await dir.getFileHandle('20260203080000_P163GG22M2100001.png')};
  });expect(after.images).toHaveLength(2);expect(after.originalStillPresent).toBe(true);
+ verifyUiControls('data-vq-action=remove-ng-source');
 });
 
 test('failed NG refresh leaves all previous registrations and labels intact',async({page})=>{
@@ -55,7 +56,15 @@ test('viewer previous and next controls stay separate at desktop and small width
   const left=await page.locator('#vq43-modal [data-vq-action="modal-prev"]').boundingBox(),right=await page.locator('#vq43-modal [data-vq-action="modal-next"]').boundingBox();
   expect(right.x-left.x-left.width).toBeGreaterThan(24);expect(Math.abs(right.y-left.y)).toBeLessThan(2);
  }
- await page.keyboard.press('ArrowRight');await expect.poll(()=>page.evaluate(()=>window.__VISIONQC_DEBUG__.modalSequenceSnapshot().index)).toBe(1);
+ const index=()=>page.evaluate(()=>window.__VISIONQC_DEBUG__.modalSequenceSnapshot().index);
+ await expect.poll(index).toBe(0);
+ await page.locator('#vq43-modal [data-vq-action="modal-next"]').click();
+ await expect.poll(index).toBe(1);
+ await page.locator('#vq43-modal [data-vq-action="modal-prev"]').click();
+ await expect.poll(index).toBe(0);
+ await page.keyboard.press('ArrowRight');
+ await expect.poll(index).toBe(1);
+ verifyUiControls('data-vq-action=modal-next','data-vq-action=modal-prev');
 });
 
 test('simulation folder addition retains previous paths, deduplicates and preserves cancel',async({page})=>{
@@ -68,6 +77,7 @@ test('simulation folder addition retains previous paths, deduplicates and preser
  await page.goto('/index.html?vqDebug=1&browserRegression=1');await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());
  await page.evaluate(()=>window.__VISIONQC_DEBUG__.openSimulation());
  await page.locator('[data-vq-action="simulation-mode"][data-vq-mode="green"]').click();
+ await expect(page.locator('[data-vq-action="simulation-mode"][data-vq-mode="green"]')).toHaveAttribute('aria-pressed','true');
  const row=page.locator('.vq43-sim-path').filter({has:page.locator('input[data-sim-field="greenImageRoot"]')}).first();
  await expect(row.locator('button').first()).toBeEnabled();await row.locator('button').first().click();
  await expect(row.locator('input')).toHaveValue('C:\\A; D:\\B');
@@ -76,4 +86,5 @@ test('simulation folder addition retains previous paths, deduplicates and preser
  const request=await page.evaluate(()=>window.__VISIONQC_DEBUG__.simulationRequestSnapshot());
  expect(request.positions[0].greenImageRoots).toEqual(['C:\\A','D:\\B','E:\\C']);
  expect(picks).toBe(3);
+ verifyUiControls('data-vq-action=simulation-mode','data-vq-action=simulation-browse');
 });

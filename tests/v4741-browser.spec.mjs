@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, selectWithKeyboard, verifyUiControls } from './ui-regression-fixture.mjs';
 import { readFile } from 'node:fs/promises';
 
 async function open(page) {
@@ -47,6 +47,7 @@ test('classification header exports the labels currently assigned in the image U
   },bytes);
   expect(contents.workbook).toContain('name="OK"');
   expect(contents.sheet).toContain('P163GG22M2100136');
+  verifyUiControls('data-vq-header-role=cells');
 });
 
 test('completion prompt requires explicit choice, retries failures and sends the exact run ID',async({page})=>{
@@ -84,7 +85,7 @@ test('Position changes refresh dependent lists and clicking date input invokes c
     await route.fulfill({contentType:'application/json',body:JSON.stringify({ok:true,totalCount:1,page:1,items:[{imageId:1,cellId:'CELL',position:f.position,inspectedAtUtc:'2026-09-16T08:34:26.5892578Z',tools:[]}],daily:[],filterOptions:{positions:['AN(TOP)','CA(TOP)'],tools:f.position==='AN(TOP)'?['Crack']:['Edge'],workspaceTypes:['green'],workspaces:[{value:f.position,label:f.position+' Workspace',workspaceType:'green'}]}})});
   });
   await page.evaluate(()=>window.__VISIONQC_DEBUG__.seedHistoryFilters());
-  await page.locator('[data-history-field="position"]').selectOption('AN(TOP)');
+  await selectWithKeyboard(page.locator('[data-history-field="position"]'),'AN(TOP)');
   await expect(page.locator('[data-history-field="tool"] option')).toHaveText(['전체','Crack']);
   await expect(page.locator('[data-history-field="workspaceKey"] option')).toHaveText(['전체','AN(TOP) Workspace']);
   await expect(page.locator('.vq43-history-table')).toContainText('2026-09-16 / 08:34:26');
@@ -92,4 +93,77 @@ test('Position changes refresh dependent lists and clicking date input invokes c
   await page.evaluate(()=>{window.pickerCount=0;HTMLInputElement.prototype.showPicker=function(){window.pickerCount++;};});
   await page.locator('[data-history-field="fromDate"]').click({position:{x:20,y:15}});
   expect(await page.evaluate(()=>window.pickerCount)).toBe(1);
+  verifyUiControls('data-history-field=position');
+});
+
+test('History result filters show specific tooltips and preserve exact query values', async ({ page }) => {
+  await open(page);
+  const calls = [];
+  await page.route('**/api/history/search', route => {
+    const filters = route.request().postDataJSON();
+    calls.push(filters);
+    return route.fulfill({ json: { ok: true, totalCount: 1, page: filters.page,
+      items: [{ cellId: 'FILTERED-CELL', position: 'AN(TOP)', tools: [] }], daily: [] } });
+  });
+  await page.evaluate(() => window.__VISIONQC_DEBUG__.seedHistoryFilters());
+  const tool = page.locator('[data-history-field="toolResult"]');
+  const position = page.locator('[data-history-field="totalResult"]');
+  await expect(tool).toHaveAttribute('title', 'Tool 결과');
+  await expect(position).toHaveAttribute('title', 'Position 결과');
+  await selectWithKeyboard(tool, 'NG');
+  await selectWithKeyboard(position, 'OK');
+  await page.locator('[data-vq-action="history-refresh"]').click();
+  await expect.poll(() => calls.at(-1)).toMatchObject({ toolResult: 'NG', totalResult: 'OK' });
+  await expect(page.locator('.vq43-history-table')).toContainText('FILTERED-CELL');
+  verifyUiControls('data-history-field=toolResult', 'data-history-field=totalResult',
+    'data-vq-action=history-refresh');
+});
+
+test('History applies dates, workspace, tool, deduplicated Cell IDs and pagination to the request', async ({ page }) => {
+  await open(page);
+  const searches = [];
+  await page.route('**/api/history/search', route => {
+    const filters = route.request().postDataJSON();
+    searches.push(filters);
+    return route.fulfill({ json: { ok: true, totalCount: 101, page: filters.page, pageSize: 50,
+      items: [{ cellId: 'PAGE-' + filters.page, position: 'AN(TOP)', tools: [] }],
+      daily: [], filterOptions: { workspaceTypes: ['green'], tools: ['Crack'],
+        workspaces: [{ value: 'fixture', label: 'Workspace A', workspaceType: 'green' }] } } });
+  });
+  await page.evaluate(() => window.__VISIONQC_DEBUG__.seedHistoryFilters());
+  const field = name => page.locator('[data-history-field="' + name + '"]');
+  const action = name => page.locator('[data-vq-action="' + name + '"]');
+  await field('fromDate').fill('2026-09-01');
+  await field('toDate').fill('2026-09-30');
+  await selectWithKeyboard(field('workspaceType'), 'green');
+  await expect.poll(() => searches.at(-1)?.workspaceType).toBe('green');
+  await selectWithKeyboard(field('workspaceKey'), 'fixture');
+  await expect.poll(() => searches.at(-1)?.workspaceKey).toBe('fixture');
+  await selectWithKeyboard(field('tool'), 'Crack');
+  await action('history-cell-ids-open').click();
+  const draft = page.locator('#vq43-history-cell-id-draft');
+  await expect(draft).toBeVisible();
+  await draft.fill('ID-1, ID-2\nID-1');
+  await action('history-cell-ids-apply').click();
+  await expect.poll(() => searches.at(-1)).toMatchObject({ fromDate: '2026-09-01', toDate: '2026-09-30',
+    workspaceType: 'green', workspaceKey: 'fixture', tool: 'Crack', cellIds: ['ID-1', 'ID-2'], page: 1 });
+  await expect(page.locator('.vq43-history-table')).toContainText('PAGE-1');
+  await action('history-page').last().click();
+  await expect(page.locator('.vq43-history-table')).toContainText('PAGE-2');
+  expect(searches.at(-1).page).toBe(2);
+  await action('history-page').first().click();
+  await expect(page.locator('.vq43-history-table')).toContainText('PAGE-1');
+  await action('history-cell-ids-open').click();
+  await expect(draft).toHaveValue('ID-1\nID-2');
+  await draft.fill('changed-in-draft');
+  await action('history-cell-ids-cancel').click();
+  await action('history-cell-ids-open').click();
+  await expect(draft).toHaveValue('ID-1\nID-2');
+  await action('history-cell-ids-clear').click();
+  await expect.poll(() => searches.at(-1)?.cellIds).toEqual([]);
+  // Dates are set with fill() here; trusted keyboard entry for them is verified in ui-release-dashboard.spec.mjs.
+  verifyUiControls('data-history-field=workspaceType',
+    'data-history-field=workspaceKey', 'data-history-field=tool', 'data-vq-action=history-page',
+    'data-vq-action=history-cell-ids-open', 'data-vq-action=history-cell-ids-apply', 'data-vq-action=history-cell-ids-cancel',
+    'data-vq-action=history-cell-ids-clear', '#vq43-history-cell-id-draft');
 });

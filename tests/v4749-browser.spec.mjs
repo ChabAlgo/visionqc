@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,verifyUiControls} from './ui-regression-fixture.mjs';
 async function open(page){await page.goto('/index.html?vqDebug=1&browserRegression=1');await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());}
 const rows=[1,2,3].map(i=>({cellId:`P163GG22M210000${i}`,position:'AN(TOP)',captureTimestamp:'2026-02-03T08:00:00',totalResult:'OK',tools:{Crack:{tool:'Crack',result:'OK',score:.8}}}));
 test('multiple NG folders, repeated exclusions, next image and refreshed counts survive reload',async({page})=>{
@@ -43,6 +43,7 @@ test('multiple NG folders, repeated exclusions, next image and refreshed counts 
  await page.evaluate(()=>window.__VISIONQC_DEBUG__.saveAnalysisSnapshot());await page.reload();await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());
  expect((await snapshot()).misses).toHaveLength(1);expect((await snapshot()).images).toHaveLength(1);
  await page.locator('[data-vq-action="open-miss"]').first().click();await expect(page.locator('#vq43-modal')).toHaveClass(/open/);
+ await expect(page.locator('#vq43-modal')).toContainText('P163GG22M210000');verifyUiControls('data-vq-action=modal-move-delet','data-vq-action=open-miss');
 });
 test('Cell ID CSV preserves IDs, deduplicates, matches each date and restores input without source files',async({page})=>{
  await open(page);await page.evaluate(rows=>window.__VISIONQC_DEBUG__.seedRows([...rows,{...rows[0],captureTimestamp:'2026-02-04T08:00:00'}]),rows);

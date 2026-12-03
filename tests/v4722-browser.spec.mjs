@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './ui-regression-fixture.mjs';
 for(const theme of ['dark','light']) test('production Green options preserve GPU and remove experiments: '+theme,async({page},testInfo)=>{
   const errors=[]; page.on('pageerror',e=>errors.push(e.message));
   await page.addInitScript(theme=>{

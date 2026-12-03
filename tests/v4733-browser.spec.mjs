@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './ui-regression-fixture.mjs';
 
 async function open(page) {
   // These legacy synthetic fixtures must not adopt the locally running Agent.

@@ -1,4 +1,4 @@
-import {test,expect} from '@playwright/test';
+import {test,expect} from './ui-regression-fixture.mjs';
 import {readFile} from 'node:fs/promises';
 
 test('report includes every date in rows of twenty and changes nothing outside charts',async({page,context})=>{
