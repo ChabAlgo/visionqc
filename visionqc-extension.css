@@ -948,9 +948,15 @@ body.vq43-theme-light .vq4817-maintenance-controls label,body.vq43-theme-light .
 /* Neurocle settings stay separate from the VPDL form. */
 .vq43-neuro-options{display:flex;flex-direction:column;gap:16px;min-width:0}
 .vq43-neuro-field{display:flex;flex-direction:column;gap:6px;min-width:0;margin:8px 0;font-size:13px}
-.vq43-neurocle-page input:not([type=checkbox]),.vq43-neurocle-page select{box-sizing:border-box;min-width:0;width:100%;padding:9px 10px;border:1px solid #334155;border-radius:7px;background:#071424;color:#f8fafc;font:inherit}
-.vq43-neuro-model{display:grid;grid-template-columns:minmax(100px,1fr) minmax(160px,2fr) auto auto;gap:8px;align-items:end;margin:8px 0}
-.vq43-neuro-model>.vq43-btn{margin-bottom:8px;white-space:nowrap}
+.vq43-neuro-policy input:not([type=checkbox]){box-sizing:border-box;min-width:0;padding:5px 8px;border:1px solid #2a3a55;border-radius:8px;background:#040b16;color:#dbeafe}
+.vq43-sim-position-row-new.vq43-neuro-position{grid-template-columns:115px minmax(0,1fr) minmax(0,1fr);align-items:start}
+.vq43-neuro-models,.vq43-neuro-images{min-width:0}
+.vq43-neuro-model{margin:0 0 7px}
+.vq43-neuro-models>button{min-height:32px;padding:4px 9px;font-size:13px}
+.vq43-neuro-position .vq43-sim-path>div{flex-wrap:wrap}
+.vq43-neuro-position .vq43-sim-path input{flex:1 1 10rem}
+.vq43-neurocle-page .vq43-sim-option-section summary{margin-top:6px;font-size:13px;cursor:pointer}
+@media(max-width:720px){.vq43-sim-position-row-new.vq43-neuro-position{grid-template-columns:minmax(0,1fr)}}
 .vq43-neuro-policy{grid-column:1/-1;border-top:1px solid #334155;padding:10px 0;display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:13px}
 .vq43-neuro-policy p{flex-basis:100%;margin:0;overflow-wrap:anywhere}
 .vq43-neuro-policy label{max-width:250px;display:flex;gap:6px;align-items:center}
@@ -962,7 +968,6 @@ body.vq43-theme-light .vq4817-maintenance-controls label,body.vq43-theme-light .
 .vq43-neuro-manual{display:flex;align-items:center;gap:8px;margin-top:8px}
 .vq43-neuro-position .vq43-sim-panel-head label{display:flex;align-items:center;gap:8px;min-width:0}
 .vq43-neurocle-page .vq43-note{font-size:13px;line-height:1.7;margin-top:10px}
-body.vq43-theme-light .vq43-neurocle-page input:not([type=checkbox]),body.vq43-theme-light .vq43-neurocle-page select{background:#fff;color:#0f172a;border-color:#94a3b8}
-@media(max-width:1100px){.vq43-neuro-model{grid-template-columns:minmax(90px,1fr) minmax(130px,2fr)}.vq43-neuro-model>.vq43-btn{margin:0 0 8px}}
+body.vq43-theme-light .vq43-neuro-policy input:not([type=checkbox]){background:#fff;color:#0f172a;border-color:#94a3b8}
 
 .vq43-neuro-options label:not(.vq43-neuro-field){display:inline-flex;align-items:center;gap:6px;margin:8px 12px 8px 0;font-size:14px}

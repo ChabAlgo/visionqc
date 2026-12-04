@@ -1,7 +1,7 @@
 // Appended to the synthetic nrt.cs after the missing-API and partial-API checks.
 namespace nrt
 {
-    public static class ModelV2 { public const int MODELIO_DEFAULT = 0; }
+    public static class ModelV2 { public const int MODELIO_DEFAULT = 0; public const int MODELIO_OUT_CAM = 1; }
 
     public sealed class InputV2 : System.IDisposable
     {
@@ -13,14 +13,16 @@ namespace nrt
     public class FlowchartV2 : System.IDisposable
     {
         private readonly string _path;
+        private readonly bool _withCam;
         public FlowchartV2(string path, int flags, int index, int count, bool fp16, bool threshold, DevType device)
         {
             _path = path;
+            _withCam = (flags & ModelV2.MODELIO_OUT_CAM) != 0;
         }
         public Status get_status() { return Status.STATUS_SUCCESS; }
         public int get_model_count() { return 2; }
         public FlowchartPredictor get_model(int modelIndex) { return new FlowchartPredictor(_path, modelIndex); }
-        public FlowchartResult predict(InputV2 input) { return new FlowchartResult(input.Path); }
+        public FlowchartResult predict(InputV2 input) { return new FlowchartResult(input.Path,_withCam); }
         public void Dispose() {}
     }
 
@@ -34,7 +36,7 @@ namespace nrt
         public string get_class_name(int classIndex)
         {
             if (classIndex == 0) return _path.Contains("no_ok") ? "NORMAL" : "OK";
-            return _index == 0 || _path.Contains("duplicates") ? "First" : "Second";
+            return _index == 0 || _path.Contains("duplicates") ? "Crack" : "FoilDamage";
         }
         public string get_model_version() { return "fixture"; }
         public void Dispose() {}
@@ -48,7 +50,8 @@ namespace nrt
     public sealed class FlowchartResult : System.IDisposable
     {
         private readonly string _image;
-        public FlowchartResult(string path) { _image = System.IO.Path.GetFileName(path); }
+        private readonly bool _withCam;
+        public FlowchartResult(string path, bool withCam) { _image = System.IO.Path.GetFileName(path); _withCam=withCam; }
         public Status get_status() { return Status.STATUS_SUCCESS; }
         public FlowchartGroups get_result_by_model_idx(int index)
         {
@@ -58,7 +61,7 @@ namespace nrt
                     !_image.Contains("_incomplete") && (!_image.Contains("_first_ng") || _image.Contains("_after_ng")));
             float score = ng ? .93F : (index == 0 ? .1F : .35F);
             if (_image.Contains("_score_invalid")) score = 1.5F;
-            return new FlowchartGroups { new Result(_image) { classes = new Classes(ng, ran ? 1 : 0), probs = new Probs(ng, score) } };
+            return new FlowchartGroups { new Result(_image) { classes = new Classes(ng, ran ? 1 : 0), probs = new Probs(ng, score), cams = _withCam && ran ? new CAMList() : null } };
         }
         public void Dispose() {}
     }

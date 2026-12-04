@@ -26,7 +26,7 @@ namespace VisionQC.LocalAgent.Services
         {
             public string runtimeDirectory {get;set;} public string device {get;set;} = "gpu";
             public int deviceIndex {get;set;} public bool fp16 {get;set;} public bool thresholdFlag {get;set;} = true;
-            public int channels {get;set;} = 3; public string outputRoot {get;set;} public long csvMaxRows {get;set;} = 1000000;
+            public int channels {get;set;} = 3; public bool saveFlowchartCam {get;set;} = true; public string outputRoot {get;set;} public long csvMaxRows {get;set;} = 1000000;
             public bool csvSplitByDate {get;set;} public string webVersion {get;set;}
             public NamingProfile namingProfile {get;set;} public List<string> exclusionFolderNames {get;set;}
             public List<Position> positions {get;set;} = new List<Position>();
@@ -51,14 +51,16 @@ namespace VisionQC.LocalAgent.Services
         internal sealed class FlowchartPrediction
         {
             public int modelIndex {get;set;} public int predictedClass {get;set;} public string predictedLabel {get;set;}
-            public double defectProbability {get;set;}
+            public double defectProbability {get;set;} public bool hasCam {get;set;}
         }
         internal sealed class Metadata
-        {public string id {get;set;} public string name {get;set;} public int modelType {get;set;} public string version {get;set;} public List<ClassInfo> classes {get;set;} public List<FlowchartStageInfo> flowchartStages {get;set;}}
+        {public string id {get;set;} public string name {get;set;} public int modelType {get;set;} public string version {get;set;} public List<ClassInfo> classes {get;set;} public List<FlowchartStageInfo> flowchartStages {get;set;}
+         // Result Tool names: one per Flowchart stage in stage order, otherwise one per model.
+         public List<string> toolNames {get;set;}}
         internal sealed class Prediction
         {public string id {get;set;} public string result {get;set;} public double score {get;set;} public double rawScore {get;set;} public int predictedClass {get;set;} public string predictedLabel {get;set;} public List<double> probabilities {get;set;} public List<FlowchartPrediction> flowchartStages {get;set;}}
         private sealed class Reply
-        {public bool ok {get;set;} public string error {get;set;} public List<Metadata> models {get;set;} public List<Prediction> tools {get;set;}}
+        {public bool ok {get;set;} public string error {get;set;} public string sdkVersion {get;set;} public List<Metadata> models {get;set;} public List<Prediction> tools {get;set;}}
         private readonly object _sync=new object();
         private readonly string _root;
         private readonly JavaScriptSerializer _json=new JavaScriptSerializer {MaxJsonLength=8*1024*1024};
@@ -71,14 +73,18 @@ namespace VisionQC.LocalAgent.Services
         private DateTime _started,_ended;
         private List<Metadata> _metadata=new List<Metadata>();
         private string[] _outputs=new string[0];
+        private NeurocleSdk _sdk;
         internal NeurocleService(string dataRoot) {_root=Path.Combine(dataRoot,"neurocle");}
         internal bool IsBusy {get {lock(_sync)return _busy||_savingHistory;}}
         internal string ValidateLoad(string body)
         {try {var config=new JavaScriptSerializer().Deserialize<Config>(body);Validate(config,false);Signature(config);return null;}catch(Exception ex){return ex.Message;}}
         internal object Status()
         {
+            NeurocleSdk sdk;lock(_sync)sdk=_sdk;
+            if(sdk==null)sdk=NeurocleSdk.Discover();
             lock(_sync)return new {ok=true,apiVersion=1,busy=_busy||_savingHistory,ready=_ready,stage=_stage,error=_error,jobId=_jobId,runId=_runId,
                 processed=_processed,total=_total,models=_metadata,outputFiles=_outputs,historyDecision=_historyDecision,
+                runtimeDirectory=sdk?.Directory??"",sdkVersion=sdk?.Version??"",
                 elapsedSeconds=_started==default(DateTime)?0:(((_busy?DateTime.UtcNow:_ended)-_started).TotalSeconds),
                 suggestedSdkRoot=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),"Neuro-R")};
         }
@@ -94,7 +100,7 @@ namespace VisionQC.LocalAgent.Services
                 string signature;
                 try {signature=Signature(config);}catch(Exception ex){return new {ok=false,error=ex.Message};}
                 if(simulate && (!_ready||_child==null||signature!=_signature))return new {ok=false,error="현재 설정의 뉴로클 모델을 먼저 로드하세요."};
-                if(!simulate){_ready=false;_metadata=new List<Metadata>();_signature="";}
+                if(!simulate){_ready=false;_metadata=new List<Metadata>();_signature="";_sdk=null;}
                 _busy=true;_error="";_jobId=Guid.NewGuid().ToString("N");_processed=0;_total=0;_started=DateTime.UtcNow;_ended=_started;
                 if(simulate){_runId="";_database="";_historyDecision="";}
                 _stage=simulate?"scanning":"compiling";
@@ -141,10 +147,55 @@ namespace VisionQC.LocalAgent.Services
             token.ThrowIfCancellationRequested();
             var child=new Child(executable,lib);lock(_sync)_child=child;
             lock(_sync)_stage="loading";
-            var reply=child.Exchange(new {command="load",device=config.device,deviceIndex=config.deviceIndex,thresholdFlag=config.thresholdFlag,fp16=config.fp16,
+            var reply=child.Exchange(new {command="load",device=config.device,deviceIndex=config.deviceIndex,thresholdFlag=config.thresholdFlag,fp16=config.fp16,saveFlowchartCam=config.saveFlowchartCam,
                 models=config.positions.SelectMany(p=>p.models).ToArray()},TimeSpan.FromMinutes(20),token);
             if(reply.models==null||reply.models.Count!=config.positions.Sum(p=>p.models.Count))throw new InvalidDataException("뉴로클 모델 수가 요청과 다릅니다.");
-            lock(_sync){_metadata=reply.models;_ready=true;_signature=signature;_stage="loaded";}
+            AssignToolNames(config,reply.models);
+            lock(_sync){_sdk=NeurocleSdk.Describe(sdk).WithRuntimeVersion(reply.sdkVersion);_metadata=reply.models;_ready=true;_signature=signature;_stage="loaded";}
+        }
+        // Tool identity comes from the SDK (stage defect label or model name), never from the editable display name.
+        private static void AssignToolNames(Config config,List<Metadata> metadata)
+        {
+            foreach(var position in config.positions)
+            {
+                var planned=new List<Tuple<Metadata,string,string>>();
+                foreach(var model in position.models)
+                {
+                    var meta=metadata.Single(m=>m.id==model.id);string file=Path.GetFileNameWithoutExtension(model.path);
+                    meta.name=string.IsNullOrWhiteSpace(meta.name)?file:meta.name.Trim();meta.toolNames=new List<string>();
+                    if(IsFlowchart(model.path))foreach(var stage in meta.flowchartStages)planned.Add(Tuple.Create(meta,stage.defectLabel,file));
+                    else planned.Add(Tuple.Create(meta,meta.name,file));
+                }
+                var used=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach(var item in planned)
+                {
+                    // Same SDK name twice in one Position, or a name the CSV importer reads as Total_result, needs a qualifier.
+                    string letters=new string(item.Item2.Where(char.IsLetterOrDigit).ToArray());
+                    bool ambiguous=letters.Length==0||letters.Equals("total",StringComparison.OrdinalIgnoreCase)||planned.Count(p=>p.Item2.Equals(item.Item2,StringComparison.OrdinalIgnoreCase))>1;
+                    string name=ambiguous?item.Item2+" ["+item.Item3+"]":item.Item2,unique=name;
+                    for(int number=2;!used.Add(unique);number++)unique=name+" #"+number;
+                    item.Item1.toolNames.Add(unique);
+                }
+            }
+        }
+        private static IEnumerable<AgentHistoryToolResultRequest> ToolResults(Metadata meta,Prediction prediction,string camPrefix,int modelIndex)
+        {
+            if(meta.flowchartStages==null||meta.flowchartStages.Count==0)
+            {yield return new AgentHistoryToolResultRequest{tool=meta.toolNames[0],result=prediction.result,score=prediction.score};yield break;}
+            // Only executed stages are returned; skipped stages stay blank in CSV and absent in SQLite.
+            foreach(var step in prediction.flowchartStages??new List<FlowchartPrediction>())
+            {
+                int index=meta.flowchartStages.FindIndex(stage=>stage.modelIndex==step.modelIndex);
+                if(index<0)throw new InvalidDataException("Flowchart 단계 정보가 로드한 모델과 다릅니다.");
+                string overlayPath=null;
+                if(step.hasCam)
+                {
+                    if(string.IsNullOrEmpty(camPrefix))throw new InvalidDataException("요청하지 않은 Neuro-R CAM 결과입니다.");
+                    overlayPath=camPrefix+"_"+modelIndex.ToString(CultureInfo.InvariantCulture)+"_"+step.modelIndex.ToString(CultureInfo.InvariantCulture)+".png";
+                    if(!File.Exists(overlayPath))throw new IOException("Neuro-R CAM 결과 파일이 없습니다.");
+                }
+                yield return new AgentHistoryToolResultRequest{tool=meta.toolNames[index],result=step.predictedClass==meta.flowchartStages[index].defectIndex?"NG":"OK",score=step.defectProbability,overlayPath=overlayPath};
+            }
         }
         private string BuildRunner(string sdk,bool requiresFlowchart)
         {
@@ -158,9 +209,13 @@ namespace VisionQC.LocalAgent.Services
             Directory.CreateDirectory(directory);
             using(var provider=new CSharpCodeProvider())
             {
-                var options=new CompilerParameters(new[]{"System.dll","System.Core.dll","System.Web.Extensions.dll"},executable,false)
+                var options=new CompilerParameters(new[]{"System.dll","System.Core.dll","System.Web.Extensions.dll","System.Drawing.dll"},executable,false)
                     {GenerateExecutable=true,GenerateInMemory=false,CompilerOptions="/platform:x64 /unsafe /optimize+",TempFiles=new TempFileCollection(directory,false)};
                 if(requiresFlowchart)options.CompilerOptions+=" /define:VISIONQC_FLOWCHART_V2";
+                if(requiresFlowchart && binding.Contains("MODELIO_OUT_CAM") && binding.Contains("public CAMList cams"))
+                    options.CompilerOptions+=" /define:VISIONQC_NEUROCLE_CAM";
+                if(binding.Contains("public static string get_version_str()"))
+                    options.CompilerOptions+=" /define:VISIONQC_NEUROCLE_VERSION";
                 var result=provider.CompileAssemblyFromSource(options,binding,source);
                 if(result.Errors.HasErrors)
                 {
@@ -196,6 +251,7 @@ namespace VisionQC.LocalAgent.Services
                         command.Transaction=transaction;command.CommandText="INSERT OR IGNORE INTO queue(position_key,path) VALUES(@position,@path)";
                         command.Parameters.AddWithValue("@position","");command.Parameters.AddWithValue("@path","");
                         var excluded=new HashSet<string>(config.exclusionFolderNames??new List<string>{"Delet"},StringComparer.OrdinalIgnoreCase);
+                        excluded.Add("VisionQC_Neurocle_Heatmap");
                         foreach(var position in config.positions)
                         foreach(string root in position.imageRoots)
                         foreach(string path in Images(root,excluded,token))
@@ -208,13 +264,15 @@ namespace VisionQC.LocalAgent.Services
                     token.ThrowIfCancellationRequested();if(_total==0)throw new InvalidDataException("검사할 이미지가 없습니다.");
                     string csvPath=Path.Combine(config.outputRoot,"results_"+DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")+"_neurocle_"+Guid.NewGuid().ToString("N").Substring(0,6)+".csv");
                     writer=new PartitionedCsvWriter(csvPath,config.csvMaxRows,config.csvSplitByDate);
-                    var names=config.positions.SelectMany(p=>p.models).Select(m=>m.name).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    string camDirectory=Path.Combine(config.outputRoot,"VisionQC_Neurocle_Heatmap",Path.GetFileNameWithoutExtension(csvPath));
+                    var metadata=_metadata.ToDictionary(m=>m.id,StringComparer.Ordinal);
+                    var names=config.positions.SelectMany(p=>p.models).SelectMany(m=>metadata[m.id].toolNames).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                     var header=new List<string>{"Date","Time","Cell ID","Position","FullPath","WorkspaceName","Total_result"};
-                    foreach(string name in names){header.Add(name+"_result");header.Add(name+"_score");}header.Add("NeurocleRawJson");
-                    if(header.Distinct(StringComparer.OrdinalIgnoreCase).Count()!=header.Count)throw new InvalidDataException("CSV 기본 열과 겹치는 모델 이름입니다. 검사 이름을 변경하세요.");
+                    foreach(string name in names){header.Add(name+"_result");header.Add(name+"_score");header.Add(name+"_overlayPath");}header.Add("NeurocleRawJson");
+                    if(header.Distinct(StringComparer.OrdinalIgnoreCase).Count()!=header.Count)throw new InvalidDataException("SDK의 모델 또는 단계 이름이 CSV 기본 열과 겹칩니다.");
                     writer.WriteLine(ResultCsv.WriteRecord(header));
                     session=store.Start(new SqliteRunStore.RunStoreStart{SourceType="simulation",Mode="neurocle",SourceName=Path.GetFileName(csvPath),AgentVersion=Program.AgentVersion,WebVersion=config.webVersion,
-                        OutputRoot=config.outputRoot,ConfigJson=_json.Serialize(new {settings=config,models=_metadata}),NamingProfile=config.namingProfile,NamingProfileJson=_json.Serialize(config.namingProfile)});
+                        OutputRoot=config.outputRoot,ConfigJson=_json.Serialize(new {settings=config,models=_metadata,sdkVersion=_sdk?.Version??""}),NamingProfile=config.namingProfile,NamingProfileJson=_json.Serialize(config.namingProfile)});
                     lock(_sync){_database=store.DatabasePath;_runId=session.RunId;_outputs=new string[0];_stage="running";}
                     long after=0;
                     while(true)
@@ -226,7 +284,8 @@ namespace VisionQC.LocalAgent.Services
                         foreach(var item in batch)
                         {
                             token.ThrowIfCancellationRequested();var position=config.positions.First(p=>p.key==item.Item2);
-                            var reply=_child.Exchange(new {command="predict",path=item.Item3,channels=config.channels,models=position.models},TimeSpan.FromMinutes(5),token);
+                            string camPrefix=config.saveFlowchartCam?Path.Combine(camDirectory,item.Item1.ToString(CultureInfo.InvariantCulture)):null;
+                            var reply=_child.Exchange(new {command="predict",path=item.Item3,channels=config.channels,models=position.models,camPrefix},TimeSpan.FromMinutes(5),token);
                             if(reply.tools==null||reply.tools.Count!=position.models.Count||reply.tools.Select(t=>t.id).Distinct().Count()!=position.models.Count)throw new InvalidDataException("뉴로클 Tool 결과가 누락되거나 중복되었습니다.");
                             var parse=NamingProfileParser.Parse(config.namingProfile??new NamingProfile(),item.Item3);
                             var record=new AgentHistoryRecordRequest{sourceFileName=Path.GetFileName(item.Item3),fullPath=item.Item3,cellId=string.IsNullOrWhiteSpace(parse.cellId)?Path.GetFileNameWithoutExtension(item.Item3):parse.cellId,
@@ -234,12 +293,12 @@ namespace VisionQC.LocalAgent.Services
                                 totalResult=reply.tools.Any(t=>t.result=="NG")?"NG":"OK",tools=new List<AgentHistoryToolResultRequest>()};
                             foreach(var prediction in reply.tools)
                             {
-                                var model=position.models.Single(m=>m.id==prediction.id);
+                                if(!position.models.Any(m=>m.id==prediction.id))throw new InvalidDataException("요청하지 않은 뉴로클 모델 결과입니다.");
                                 if((prediction.result!="OK"&&prediction.result!="NG")||double.IsNaN(prediction.score)||double.IsInfinity(prediction.score)||prediction.score<0||prediction.score>1)throw new InvalidDataException("유효하지 않은 뉴로클 검사 결과입니다.");
-                                record.tools.Add(new AgentHistoryToolResultRequest{tool=model.name,result=prediction.result,score=prediction.score});
+                                record.tools.AddRange(ToolResults(metadata[prediction.id],prediction,camPrefix,position.models.FindIndex(model=>model.id==prediction.id)));
                             }
                             var row=new List<string>{parse.captureDate??"",parse.captureTime??"",record.cellId,position.name,item.Item3,record.workspaceName,record.totalResult};
-                            foreach(string name in names){var tool=record.tools.FirstOrDefault(t=>t.tool.Equals(name,StringComparison.OrdinalIgnoreCase));row.Add(tool?.result??"");row.Add(tool?.score?.ToString("R",CultureInfo.InvariantCulture)??"");}
+                            foreach(string name in names){var tool=record.tools.FirstOrDefault(t=>t.tool.Equals(name,StringComparison.OrdinalIgnoreCase));row.Add(tool?.result??"");row.Add(tool?.score?.ToString("R",CultureInfo.InvariantCulture)??"");row.Add(tool?.overlayPath??"");}
                             row.Add(_json.Serialize(reply.tools));writer.WriteLine(ResultCsv.WriteRecord(row));store.AppendImportedRecord(session,record);
                             Interlocked.Increment(ref _processed);after=item.Item1;
                         }
@@ -259,7 +318,14 @@ namespace VisionQC.LocalAgent.Services
         }
         private void Validate(Config config,bool simulate)
         {
-            if(config==null||string.IsNullOrWhiteSpace(config.runtimeDirectory))throw new InvalidDataException("Neuro-R SDK 폴더를 선택하세요.");
+            if(config==null)throw new InvalidDataException("뉴로클 설정이 비어 있습니다.");
+            if(string.IsNullOrWhiteSpace(config.runtimeDirectory))
+            {
+                // A run stays on the SDK its models were loaded with; a new load uses the detected installation.
+                var sdk=NeurocleSdk.Discover();
+                if(sdk==null)throw new InvalidDataException("설치된 Neuro-R SDK를 찾지 못했습니다. Neuro-R SDK 폴더를 선택하세요.");
+                config.runtimeDirectory=sdk.Directory;
+            }
             string binding=Path.Combine(config.runtimeDirectory,"csharp","nrt.cs");
             foreach(string path in new[]{binding,Path.Combine(config.runtimeDirectory,"lib","Release","nrt.dll")})if(!File.Exists(path))throw new FileNotFoundException("Neuro-R SDK 파일이 없습니다: "+path);
             bool? flowchartAvailable=null;
@@ -272,11 +338,12 @@ namespace VisionQC.LocalAgent.Services
             {
                 if(p==null||string.IsNullOrWhiteSpace(p.key)||string.IsNullOrWhiteSpace(p.name)||!keys.Add(p.key)||!posNames.Add(p.name))throw new InvalidDataException("Position 이름·키가 비어 있거나 중복입니다.");
                 if(p.models==null||p.models.Count==0||p.models.Count>64)throw new InvalidDataException("Position별 모델은 1~64개입니다.");
-                var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach(var model in p.models)
                 {
-                    if(model==null||string.IsNullOrWhiteSpace(model.id)||!ids.Add(model.id)||string.IsNullOrWhiteSpace(model.name)||!names.Add(model.name.Trim()))throw new InvalidDataException("모델 이름·ID가 비어 있거나 중복입니다.");
-                    model.name=model.name.Trim();model.path=Path.GetFullPath(model.path??"");
+                    if(model==null||string.IsNullOrWhiteSpace(model.id)||!ids.Add(model.id))throw new InvalidDataException("모델 ID가 비어 있거나 중복입니다.");
+                    if(string.IsNullOrWhiteSpace(model.path))throw new InvalidDataException(p.name+": 모델 파일을 선택하세요.");
+                    // The display name only labels messages; results use SDK names.
+                    model.path=Path.GetFullPath(model.path);model.name=string.IsNullOrWhiteSpace(model.name)?Path.GetFileNameWithoutExtension(model.path):model.name.Trim();
                     var extension=Path.GetExtension(model.path);
                     bool flowchart=IsFlowchart(model.path);
                     if(!File.Exists(model.path)||!(flowchart||string.Equals(extension,".net",StringComparison.OrdinalIgnoreCase)||string.Equals(extension,".nrpd",StringComparison.OrdinalIgnoreCase)))throw new InvalidDataException(".net, .nrpd 또는 .nrfc 모델을 선택하세요: "+model.name);
@@ -307,7 +374,7 @@ namespace VisionQC.LocalAgent.Services
         private static string Signature(Config config)
         {
             var paths=new[]{Path.Combine(config.runtimeDirectory,"csharp","nrt.cs"),Path.Combine(config.runtimeDirectory,"lib","Release","nrt.dll")}.Concat(config.positions.SelectMany(p=>p.models).Select(m=>m.path));
-            var value=new StringBuilder(config.device+"|"+config.deviceIndex+"|"+config.fp16+"|"+config.thresholdFlag);
+            var value=new StringBuilder(config.device+"|"+config.deviceIndex+"|"+config.fp16+"|"+config.thresholdFlag+"|"+config.saveFlowchartCam);
             foreach(var p in config.positions)foreach(var m in p.models)value.Append("|").Append(p.key).Append("|").Append(m.id);
             foreach(string path in paths){var file=new FileInfo(path);value.Append("|").Append(file.FullName).Append("|").Append(file.Length).Append("|").Append(file.LastWriteTimeUtc.Ticks);}
             using(var sha=SHA256.Create())return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(value.ToString())));
@@ -360,6 +427,65 @@ namespace VisionQC.LocalAgent.Services
                 }
             }
             public void Dispose(){if(_disposed)return;_disposed=true;try{if(!_process.HasExited)_process.Kill();_process.WaitForExit(3000);}catch{} _process.Dispose(); /* Event callbacks finish before their bounded queue can be collected. */}
+        }
+    }
+
+    // Checks a short fixed list of folders: no drive sweep and no registry access.
+    internal sealed class NeurocleSdk
+    {
+        private static readonly object Sync=new object();
+        private static NeurocleSdk _found;
+        private static DateTime _checkedUtc;
+        internal string Directory {get;private set;}
+        internal string Version {get;private set;}
+
+        internal NeurocleSdk WithRuntimeVersion(string version)
+        {
+            const string prefix="NRT_VERSION_";
+            version=(version??"").Trim();
+            if(version.StartsWith(prefix,StringComparison.Ordinal))version=version.Substring(prefix.Length).Replace('_','.');
+            return new NeurocleSdk{Directory=Directory,Version=string.IsNullOrEmpty(version)?Version:version};
+        }
+
+        internal static NeurocleSdk Discover()
+        {
+            lock(Sync)
+            {
+                // Status is polled continuously, so avoid probing redirected folders on every request.
+                if((DateTime.UtcNow-_checkedUtc).TotalSeconds<30)return _found;
+                _found=Candidates().Where(IsSdk).Select(Describe).FirstOrDefault();
+                _checkedUtc=DateTime.UtcNow;
+                return _found;
+            }
+        }
+        internal static NeurocleSdk Describe(string directory)
+        {
+            string full=Path.GetFullPath(directory),version="";
+            try
+            {
+                var info=FileVersionInfo.GetVersionInfo(Path.Combine(full,"lib","Release","nrt.dll"));
+                version=(string.IsNullOrWhiteSpace(info.FileVersion)?info.ProductVersion:info.FileVersion)??"";
+                if(!version.Any(c=>c>='1'&&c<='9'))version="";
+            }
+            catch(IOException){}
+            return new NeurocleSdk{Directory=full,Version=version.Trim()};
+        }
+        private static IEnumerable<string> Candidates()
+        {
+            yield return Environment.GetEnvironmentVariable("VISIONQC_NEUROCLE_SDK");
+            yield return Under(Environment.SpecialFolder.MyDocuments,"Neuro-R");
+            // MyDocuments can be redirected (OneDrive) while the SDK stays in the local profile.
+            yield return Under(Environment.SpecialFolder.UserProfile,@"Documents\Neuro-R");
+            yield return Under(Environment.SpecialFolder.CommonDocuments,"Neuro-R");
+            yield return Under(Environment.SpecialFolder.ProgramFiles,"Neuro-R");
+        }
+        private static string Under(Environment.SpecialFolder folder,string relative)
+        {string root=Environment.GetFolderPath(folder);return root.Length==0?null:Path.Combine(root,relative);}
+        private static bool IsSdk(string directory)
+        {
+            if(string.IsNullOrWhiteSpace(directory))return false;
+            try {return Path.IsPathRooted(directory)&&File.Exists(Path.Combine(directory,"csharp","nrt.cs"))&&File.Exists(Path.Combine(directory,"lib","Release","nrt.dll"));}
+            catch(ArgumentException){return false;}
         }
     }
 }

@@ -239,7 +239,7 @@ namespace VisionQC.LocalAgent.Services
         private sealed class CsvColumnMap
         {
             internal int SourceFile=-1,SourceRow=-1;
-            internal bool HasInspectionDate;
+            internal bool HasInspectionDate, IsNeurocle;
             internal int CellId = -1, FullPath = -1, ProcessedPath = -1, Position = -1, WorkspaceType = -1, WorkspaceName = -1, WorkspaceKey = -1, TotalResult = -1, Judgement = -1, CaptureTimestamp = -1, Date = -1, Time = -1;
             internal readonly List<ToolColumn> Tools = new List<ToolColumn>();
 
@@ -260,6 +260,7 @@ namespace VisionQC.LocalAgent.Services
                     if(key=="sourcefile"||key=="sourcefilename"){map.SourceFile=index;continue;}
                     if(key=="sourcerow"||key=="sourcerownumber"){map.SourceRow=index;continue;}
                     if(key=="inspectiondate"){map.HasInspectionDate=true;continue;}
+                    if(key=="neuroclerawjson"){map.IsNeurocle=true;continue;}
                     if (map.CellId < 0 && (key == "cellid" || key == "cell" || key == "id")) { map.CellId = index; continue; }
                     if (map.FullPath < 0 && (key == "fullpath" || key == "imagepath" || key == "filepath" || key == "sourceimagepath" || key == "sourcefilepath")) { map.FullPath = index; continue; }
                     if (map.ProcessedPath < 0 && (key == "processedpath" || key == "processingpath" || key == "croppath")) { map.ProcessedPath = index; continue; }
@@ -274,11 +275,13 @@ namespace VisionQC.LocalAgent.Services
                     if (map.Time < 0 && (key == "time" || key == "capturetime")) { map.Time = index; continue; }
 
                     string toolName;
-                    bool isScore;
-                    if (!TryToolColumn(header, out toolName, out isScore)) continue;
+                    string suffix;
+                    if (!TryToolColumn(header, out toolName, out suffix)) continue;
                     ToolColumn tool;
                     if (!toolMap.TryGetValue(toolName, out tool)) { tool = new ToolColumn { Name = toolName }; toolMap[toolName] = tool; map.Tools.Add(tool); }
-                    if (isScore) tool.Score = index; else tool.Result = index;
+                    if (suffix == "score") tool.Score = index;
+                    else if (suffix == "overlaypath") tool.OverlayPath = index;
+                    else tool.Result = index;
                 }
                 return map;
             }
@@ -295,8 +298,11 @@ namespace VisionQC.LocalAgent.Services
                 {
                     string result = Value(values, column.Result);
                     string scoreText = Value(values, column.Score);
+                    string overlayPath = Value(values, column.OverlayPath);
+                    if (IsNeurocle && result.Length == 0 && scoreText.Length == 0 && overlayPath.Length == 0) continue;
+                    if (column.Result < 0 && column.Score < 0) continue;
                     double? parsedScore = ResultCsv.ParseScore(scoreText);
-                    output.Add(new AgentHistoryToolResultRequest { tool = column.Name, result = result, score = parsedScore });
+                    output.Add(new AgentHistoryToolResultRequest { tool = column.Name, result = result, score = parsedScore, overlayPath = overlayPath.Length == 0 ? null : overlayPath });
                 }
                 return output;
             }
@@ -306,19 +312,18 @@ namespace VisionQC.LocalAgent.Services
                 return new string((value ?? "").Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
             }
 
-            private static bool TryToolColumn(string header, out string toolName, out bool isScore)
+            private static bool TryToolColumn(string header, out string toolName, out string suffix)
             {
                 string text = (header ?? "").Trim();
                 toolName = "";
-                isScore = false;
+                suffix = "";
                 int split = text.LastIndexOf('_');
                 if (split < 1) split = text.LastIndexOf(' ');
                 if (split < 1) return false;
-                string suffix = Normalize(text.Substring(split + 1));
-                if (suffix != "result" && suffix != "score") return false;
+                suffix = Normalize(text.Substring(split + 1));
+                if (suffix != "result" && suffix != "score" && suffix != "overlaypath") return false;
                 toolName = text.Substring(0, split).Trim();
                 if (string.IsNullOrWhiteSpace(toolName) || string.Equals(Normalize(toolName), "total", StringComparison.OrdinalIgnoreCase)) return false;
-                isScore = suffix == "score";
                 return true;
             }
 
@@ -327,6 +332,7 @@ namespace VisionQC.LocalAgent.Services
                 internal string Name;
                 internal int Result = -1;
                 internal int Score = -1;
+                internal int OverlayPath = -1;
             }
         }
     }
