@@ -3,6 +3,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+#if VISIONQC_NEUROCLE_CAM
+using System.Drawing;
+using System.Drawing.Imaging;
+#endif
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -82,18 +86,24 @@ internal static class NeurocleRunner
                             for(int c=0;c<predictor.get_num_classes();c++)classes.Add(new {index=c,name=predictor.get_class_name(c)});
                             metadata.Add(new {id=model.id,name=predictor.get_model_name(),modelType=type,version=predictor.get_model_version(),classes=classes});
                         }
-                        Write(json,new {ok=true,models=metadata});
+                        string sdkVersion="";
+#if VISIONQC_NEUROCLE_VERSION
+                        sdkVersion=nrt.nrt.get_version_str();
+#endif
+                        Write(json,new {ok=true,models=metadata,sdkVersion});
                     }
                     else if(request.command=="predict")
                     {
                         var output=new List<object>();
-                        foreach(var model in request.models)
+                        for(int modelIndex=0;modelIndex<request.models.Count;modelIndex++)
                         {
+                            var model=request.models[modelIndex];
 #if VISIONQC_FLOWCHART_V2
                             ClassificationFlowchart flowchart;
                             if(flowcharts.TryGetValue(model.id,out flowchart))
                             {
-                                output.Add(flowchart.Predict(model.id,request.path,request.channels));
+                                string camPrefix=string.IsNullOrEmpty(request.camPrefix)?null:request.camPrefix+"_"+modelIndex.ToString(CultureInfo.InvariantCulture);
+                                output.Add(flowchart.Predict(model.id,request.path,request.channels,camPrefix));
                                 continue;
                             }
 #endif
@@ -177,7 +187,11 @@ internal static class NeurocleRunner
         internal ClassificationFlowchart(string path, Request request)
         {
             var device = request.device=="gpu" ? nrt.DevType.DEVICE_CUDA_GPU : nrt.DevType.DEVICE_CPU;
-            _flowchart = new nrt.FlowchartV2(path,nrt.ModelV2.MODELIO_DEFAULT,request.deviceIndex,1,request.fp16,request.thresholdFlag,device);
+            int flags=nrt.ModelV2.MODELIO_DEFAULT;
+#if VISIONQC_NEUROCLE_CAM
+            if(request.saveFlowchartCam)flags|=nrt.ModelV2.MODELIO_OUT_CAM;
+#endif
+            _flowchart = new nrt.FlowchartV2(path,flags,request.deviceIndex,1,request.fp16,request.thresholdFlag,device);
             try
             {
                 Check(_flowchart.get_status());
@@ -204,7 +218,7 @@ internal static class NeurocleRunner
             }
         }
 
-        internal object Predict(string id, string path, int channels)
+        internal object Predict(string id, string path, int channels, string camPrefix)
         {
             using(var input=new nrt.InputV2())
             {
@@ -212,12 +226,12 @@ internal static class NeurocleRunner
                 using(var result=_flowchart.predict(input))
                 {
                     Check(result.get_status());
-                    return ReadPrediction(id,result);
+                    return ReadPrediction(id,result,camPrefix);
                 }
             }
         }
 
-        private object ReadPrediction(string id,nrt.FlowchartResult result)
+        private object ReadPrediction(string id,nrt.FlowchartResult result,string camPrefix)
         {
             var observed=new List<object>();
             Stage rejected=null;
@@ -242,14 +256,59 @@ internal static class NeurocleRunner
                     throw new InvalidDataException("Flowchart 불량 확률이 0~1 범위를 벗어났습니다.");
                 if(lastClass==stage.defectIndex)rejected=stage;
                 score=rejected!=null?defectProbability:Math.Max(score,defectProbability);
+                bool hasCam=false;
+#if VISIONQC_NEUROCLE_CAM
+                if(rejected!=null && !string.IsNullOrEmpty(camPrefix))
+                {
+                    string camPath=camPrefix+"_"+stage.modelIndex.ToString(CultureInfo.InvariantCulture)+".png";
+                    hasCam=SaveCam(group,camPath);
+                }
+#endif
                 observed.Add(new {stage.modelIndex,predictedClass=lastClass,
-                    predictedLabel=rejected!=null?stage.defectLabel:"OK",defectProbability});
+                    predictedLabel=rejected!=null?stage.defectLabel:"OK",defectProbability,hasCam});
             }
             if(observed.Count==0 || (rejected==null && observed.Count!=Stages.Count))
                 throw new InvalidDataException("Flowchart가 모든 정상 단계를 완료하지 않았거나 확정된 불량을 반환하지 않았습니다.");
             return new {id,result=rejected!=null?"NG":"OK",score,rawScore=score,predictedClass=lastClass,
                 predictedLabel=rejected!=null?rejected.defectLabel:"OK",flowchartStages=observed};
         }
+
+#if VISIONQC_NEUROCLE_CAM
+        private static bool SaveCam(nrt.Result result,string path)
+        {
+            using(var cams=result.cams)
+            {
+                if(cams==null || cams.get_count()==0)return false;
+                using(var cam=cams.get(0))
+                {
+                    int width=cam.get_width(),height=cam.get_height();
+                    // Neuro-R provides a packed, 8-bit BGR image of the model input region.
+                    ulong bytes=cam.get_byte_size();
+                    IntPtr data=cam.get_data_ptr();
+                    if(width<=0 || height<=0 || bytes!=(ulong)width*(ulong)height*3 || bytes>int.MaxValue || data==IntPtr.Zero)
+                        throw new InvalidDataException("Neuro-R CAM 이미지 형식이 올바르지 않습니다.");
+                    using(var bitmap=new Bitmap(width,height,PixelFormat.Format24bppRgb))
+                    {
+                        var pixels=bitmap.LockBits(new Rectangle(0,0,width,height),ImageLockMode.WriteOnly,PixelFormat.Format24bppRgb);
+                        try
+                        {
+                            int rowBytes=width*3;
+                            var row=new byte[rowBytes];
+                            for(int y=0;y<height;y++)
+                            {
+                                Marshal.Copy(IntPtr.Add(data,y*rowBytes),row,0,rowBytes);
+                                Marshal.Copy(row,0,IntPtr.Add(pixels.Scan0,y*pixels.Stride),rowBytes);
+                            }
+                        }
+                        finally {bitmap.UnlockBits(pixels);}
+                        Directory.CreateDirectory(Path.GetDirectoryName(path));
+                        bitmap.Save(path,ImageFormat.Png);
+                    }
+                }
+                return true;
+            }
+        }
+#endif
 
         public void Dispose(){_flowchart.Dispose();}
     }
@@ -261,6 +320,7 @@ internal static class NeurocleRunner
         public string command {get;set;} public string path {get;set;} public string device {get;set;}
         public int deviceIndex {get;set;} public bool thresholdFlag {get;set;} public bool fp16 {get;set;}
         public int channels {get;set;} public List<Model> models {get;set;}
+        public bool saveFlowchartCam {get;set;} public string camPrefix {get;set;}
     }
     public sealed class Model
     {

@@ -17,8 +17,23 @@ namespace nrt {
  public sealed class Input:IDisposable {internal string Path;public Status extend(string path,int channels){Path=path;return Status.STATUS_SUCCESS;}public void Dispose(){}}
  public sealed class Result:IDisposable {
   public Classes classes;public Probs probs;public Blobs blobs=new Blobs();
+  public CAMList cams {get;set;}
   public Result(string path){bool defect=Path.GetFileNameWithoutExtension(path).Contains("_ng");classes=new Classes(defect);probs=new Probs(defect);}
   public Status get_status(){return Status.STATUS_SUCCESS;}public void Dispose(){}
+ }
+ public sealed class CAMList:IDisposable {
+  public ulong get_count(){return 1;}
+  public CAM get(int index){return new CAM();}
+  public void Dispose(){}
+ }
+ public sealed class CAM:IDisposable {
+  readonly IntPtr data=System.Runtime.InteropServices.Marshal.AllocHGlobal(18);
+  public CAM(){System.Runtime.InteropServices.Marshal.Copy(new byte[]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18},0,data,18);}
+  public int get_width(){return 3;}
+  public int get_height(){return 2;}
+  public ulong get_byte_size(){return 18;}
+  public IntPtr get_data_ptr(){return data;}
+  public void Dispose(){System.Runtime.InteropServices.Marshal.FreeHGlobal(data);}
  }
  public sealed class Class:IDisposable {public int idx;public void Dispose(){}}
  public sealed class Classes:IDisposable {public void Dispose(){}bool _ng;int _count;public Classes(bool ng,int count=1){_ng=ng;_count=count;}public ulong get_count(){return (ulong)_count;}public Class get(int i){return new Class{idx=_ng?1:0};}}
