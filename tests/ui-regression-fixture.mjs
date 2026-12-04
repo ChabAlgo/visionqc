@@ -22,14 +22,16 @@ export async function selectWithKeyboard(select, value) {
 
 // Types an ISO date (YYYY-MM-DD) into <input type=date> segment by segment with trusted keys.
 // The segment order follows the OS locale, so each order is tried until the field holds the date.
+// Chromium may auto-advance after a full month or day, so each segment is reached from the first one.
 export async function typeDateWithKeyboard(input, iso) {
   const [year, month, day] = iso.split('-');
+  const { keyboard } = input.page();
   for (const parts of [[year, month, day], [month, day, year], [day, month, year]]) {
     await input.evaluate(node => { node.value = ''; });
     await input.focus();
     for (const [index, part] of parts.entries()) {
-      if (index) await input.press('ArrowRight');
-      await input.pressSequentially(part);
+      for (const key of ['ArrowLeft', 'ArrowLeft', ...Array(index).fill('ArrowRight')]) await keyboard.press(key);
+      await keyboard.type(part);
     }
     if (await input.inputValue() === iso) return;
   }

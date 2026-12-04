@@ -60,8 +60,15 @@ test('Browser dashboard copies exact inspection paths per Tool, threshold, misse
   let json={ok:true};
   if(path==='/api/status')json={ok:true,agentVersion,analysisApiVersion:2,vpdlAvailable:true,state:{running:false}};
   if(path==='/api/pick/start')json={ok:true,path:'C:\\Exports'};
-  if(path==='/api/history/export/start'){exports.push(route.request().postDataJSON());json={ok:true,jobId:'exact-copy'};}
-  if(path==='/api/history/export/status')json={ok:true,jobId:'exact-copy',completed:true,running:false,result:{images:{copied:1,failed:0,directory:'C:\\Exports'}}};
+  if(path==='/api/history/export/start'){
+   exports.push(route.request().postDataJSON());
+   json={ok:true,jobId:'exact-copy-'+exports.length};
+  }
+  if(path==='/api/history/export/status'){
+   const {jobId}=route.request().postDataJSON();
+   const request=exports[Number(jobId.slice('exact-copy-'.length))-1];
+   json={ok:true,jobId,completed:true,running:false,result:{images:{copied:request.imagePaths.length,failed:0,directory:'C:\\Exports'}}};
+  }
   await route.fulfill({json});
  });
  const connected=page.waitForResponse(response=>response.url().endsWith('/api/status'));
@@ -73,9 +80,13 @@ test('Browser dashboard copies exact inspection paths per Tool, threshold, misse
  const threshold=page.locator('.vq43-threshold-input[data-position="AN(TOP)"][data-tool="Crack"]');await threshold.fill('0.8');await threshold.press('Tab');
  await page.locator('[data-vq-action="copy-tool-images"][data-position="AN(TOP)"][data-tool="Crack"]').click();await expect.poll(()=>exports.length).toBe(1);
  expect(exports[0].imagePaths).toEqual([source[0],source[3]].map(path=>({path,position:'AN(TOP)'})));
+ const toast=page.locator('#vq43-toast');
+ await expect(toast).toContainText('이미지 2개 복사');
  await page.locator('[data-vq-action="miss-tab"][data-vq-position="AN(TOP)"]').click();
  await page.locator('[data-vq-action="copy-miss-images"]').click();await expect.poll(()=>exports.length).toBe(2);expect(exports[1].imagePaths).toEqual([{path:source[4],position:'AN(TOP)'}]);
+ await expect(toast).toContainText('이미지 1개 복사');
  await page.locator('[data-vq-action="copy-all-images"]').click();await expect.poll(()=>exports.length).toBe(3);expect(exports[2].imagePaths.map(e=>e.path)).toEqual(source);
+ await expect(toast).toContainText('이미지 5개 복사');
  expect(JSON.stringify(exports)).not.toContain('preview.png');expect(JSON.stringify(exports)).not.toContain('processed.png');
  verifyUiControls('data-position','data-vq-action=miss-tab');
  // Even an existing alternative path must not replace an empty canonical inspection path.
