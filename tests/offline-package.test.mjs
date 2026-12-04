@@ -52,8 +52,8 @@ test('selected VPDL native path is prepended even if already present later in PA
 test('download controls point to the versioned single-exe and offline package', () => {
   assert.match(web, /simulation-agent-download/);
   assert.match(web, /simulation-offline-download/);
-  assert.match(web, /VisionQC_Agent_Installer_v1\.4\.25\.exe/);
-  assert.match(web, /VisionQC_Offline_v4\.8\.25\.zip/);
+  assert.match(web, /VisionQC_Agent_Installer_v1\.4\.26\.exe/);
+  assert.match(web, /VisionQC_Offline_v4\.8\.26\.zip/);
   assert.match(web, /function downloadAgentInstaller/);
   assert.match(web, /function downloadOfflinePackage/);
 });

@@ -1,8 +1,9 @@
 import {test,expect,selectWithKeyboard,verifyUiControls} from './ui-regression-fixture.mjs';
 import {readFileSync} from 'node:fs';
 const agentVersion=JSON.parse(readFileSync(new URL('../RELEASE_MANIFEST.json',import.meta.url))).agentVersion;
-async function open(page,neuro=false,{startStatuses=[],modelType=1,flowchartStages=null,runtime=null,failRuntimeDirectory=''}={}){
- let native={ok:true,apiVersion:1,busy:false,ready:false,stage:"idle",models:[],...runtime};
+async function open(page,neuro=false,{startStatuses=[],modelType=1,flowchartStages=null,runtime=null,failRuntimeDirectory='',legacySdk=false}={}){
+ let native={ok:true,apiVersion:1,busy:false,ready:false,stage:"idle",models:[],
+  ...(legacySdk?{}:{runtimeDirectory:"",sdkVersion:""}),...runtime};
  let started=false;
  const requests=[];
  await page.route('http://127.0.0.1:*/api/**',async route=>{
@@ -10,7 +11,7 @@ async function open(page,neuro=false,{startStatuses=[],modelType=1,flowchartStag
   let json={ok:true};
   if(path==='/api/status'){
    if(started&&startStatuses.length)native={...native,...startStatuses.shift()};
-   json={ok:true,agentVersion,analysisApiVersion:2,vpdlAvailable:false,instanceId:'neurocle-test',state:{running:false},...(neuro?{neurocle:native}:{})};
+   json={ok:true,agentVersion:legacySdk?'1.4.25':agentVersion,analysisApiVersion:2,vpdlAvailable:false,instanceId:'neurocle-test',state:{running:false},...(neuro?{neurocle:native}:{})};
   }
   if(path==='/api/pick/start')json=body.kind==='file'?{ok:true,path:'C:\\Models\\inspection.model'}:{ok:true,paths:['C:\\Images\\Same','D:\\Other\\Same']};
   if(path==='/api/neurocle/load'){
@@ -43,7 +44,8 @@ test('Neurocle displays the detected SDK and removes the manual inspection name'
  await simulation.locator('[data-neuro-model-field="path"]').first().fill('C:\\Fixture\\Flowchart.nrfc');
  await simulation.locator('[data-neuro-action="load"]').click();
  await expect.poll(() => requests.find(request => request.path === '/api/neurocle/load')?.body.runtimeDirectory).toBe('');
- const cam = simulation.locator('[data-neuro-field="saveFlowchartCam"]');
+ await expect(simulation.locator('.vq43-sim-output-main [data-neuro-field="saveFlowchartCam"]')).toHaveCount(0);
+ const cam=simulation.locator('.vq43-sim-options [data-neuro-field="saveFlowchartCam"]');
  await expect(cam).toBeChecked();
  await cam.uncheck();
  await expect(cam).not.toBeChecked();
@@ -51,13 +53,24 @@ test('Neurocle displays the detected SDK and removes the manual inspection name'
  const manual = simulation.locator('[data-neuro-field="runtimeDirectory"]');
  await manual.fill(failRuntimeDirectory);
  await simulation.locator('[data-neuro-action="load"]').click();
- await expect.poll(() => requests.filter(request => request.path === '/api/neurocle/load').at(-1)?.body.runtimeDirectory).toBe(failRuntimeDirectory);
+ await expect.poll(() => requests.filter(request => request.path === '/api/neurocle/load').at(-1)?.body)
+   .toMatchObject({runtimeDirectory:failRuntimeDirectory,saveFlowchartCam:false});
  await expect(simulation.locator('#vq43-neurocle-progress')).toContainText('Neuro-R SDK 로드 실패');
  await expect(manual).toBeVisible();
  await manual.fill('D:\\Alternative\\Neuro-R');
  await simulation.locator('[data-neuro-action="load"]').click();
  await expect.poll(() => requests.filter(request => request.path === '/api/neurocle/load').at(-1)?.body.runtimeDirectory).toBe('D:\\Alternative\\Neuro-R');
  verifyUiControls('data-neuro-field=saveFlowchartCam', 'data-neuro-field=runtimeDirectory');
+});
+
+test('Neurocle distinguishes a legacy Agent from an SDK discovery failure',async({page})=>{
+ await open(page,true,{legacySdk:true});
+ await page.locator('[data-vq-mode="neurocle"]').click();
+ const simulation=page.locator('.vq43-neurocle-page');
+ await expect(simulation.locator('#vq43-neuro-agent-badge')).toContainText('Agent 업데이트 필요');
+ await expect(simulation).not.toContainText('SDK 자동 감지 실패');
+ await expect(simulation.locator('[data-neuro-field="runtimeDirectory"]')).toBeVisible();
+ await expect(simulation.getByRole('button',{name:'Agent 업데이트'})).toBeVisible();
 });
 
 test('Neurocle tab opens a separate settings screen without requiring VPDL or claiming that models are loaded',async({page})=>{
@@ -187,6 +200,7 @@ test('Neurocle labels runtime, device and model inputs with tooltip help',async(
  await open(page,true);
  await page.locator('[data-vq-mode="neurocle"]').click();
  const panel=page.locator('.vq43-neurocle-page');
+ await expect(panel.locator('#vq43-neurocle-connection')).toContainText('SDK 자동 감지 실패');
  for(const selector of ['[data-neuro-action="runtime-pick"]','[data-neuro-field="device"]',
                        '[data-neuro-model-field="path"]','[data-neuro-action="model-pick"]']){
   await expect(panel.locator(selector).first()).toHaveAttribute('title',/\S/);

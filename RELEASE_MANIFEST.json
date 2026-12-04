@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.25-agent-v1.4.25",
-  "webVersion": "4.8.25",
-  "agentVersion": "1.4.25",
-  "minimumAgentVersion": "1.4.25",
+  "releaseTag": "visionqc-v4.8.26-agent-v1.4.26",
+  "webVersion": "4.8.26",
+  "agentVersion": "1.4.26",
+  "minimumAgentVersion": "1.4.26",
   "compatibility": {
-    "web": "4.8.25",
-    "agent": "1.4.25"
+    "web": "4.8.26",
+    "agent": "1.4.26"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.25.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.25.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.26.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.26.zip",
     "sha256": {
-      "agentInstaller": "BACB4E738DE25B914D4D01FC34A6DF29758FA7A2C127369A8062F369DAAC9462",
-      "offlinePackage": "7B92F13D07BD6E458FF2A9A59F0BBD8878A2985DD37534117BCDCD01A26E8D5F"
+      "agentInstaller": "ACBD8788D84C424AE0E877861120016A28D16D1EE77A5AC70466B39C1A80E39F",
+      "offlinePackage": "795C79E03B46BAFB12F4553AA47B4D1DA584B1B6D91D4D59B54FA9AAE7DED05B"
     }
   },
-  "notes": "Green Judgement 우선순위에서 빈 값과 범위 밖 입력으로 판정 순서가 바뀌는 문제 수정"
+  "notes": "Neuro-R SDK 자동 감지와 Flowchart 단계별 결과·CAM 지원. NG Heatmap 저장 옵션을 Simulation Options로 이동."
 }

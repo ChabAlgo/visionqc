@@ -1,2 +1,2 @@
-VisionQC DirectExport v4.8.25
-Local Agent recommended: v1.4.25
+VisionQC DirectExport v4.8.26
+Local Agent recommended: v1.4.26
