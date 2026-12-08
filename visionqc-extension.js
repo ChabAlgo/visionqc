@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.8.26';
+  const VERSION = '4.8.27';
   const DEFAULT_POSITION_DEFS = [
     { key:'CA_TOP', name:'CA(TOP)' },
     { key:'AN_TOP', name:'AN(TOP)' },
@@ -27,9 +27,9 @@
   const NG_POSITION_PREFIX = 'ng-position:';
   const IMG_RE = /\.(png|jpe?g|bmp|gif|webp|tif?f)$/i;
   const LOCAL_AGENT_URL = 'http://127.0.0.1:17891';
-  const EXPECTED_AGENT_VERSION = '1.4.26';
-  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.26.exe';
-  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.26.zip';
+  const EXPECTED_AGENT_VERSION = '1.4.27';
+  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.27.exe';
+  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.27.zip';
   // SQLite에는 사용자가 명시적으로 남기려는 두 종류의 결과만 표시한다.
   // 이전 버전의 단발 검사(single-inspection) 이력은 보존하되 화면 집계에서는 제외한다.
   const PERSISTED_HISTORY_SOURCE_TYPES = ['simulation', 'csv-import', 'csv-file-stream'];
@@ -6821,10 +6821,22 @@
   const NEUROCLE_CONFIG_KEY='visionqc-neurocle-config-v1';
   let neurocleForm=null,neuroclePicking=false,neurocleStatus=null,neurocleActiveRunId="",neurocleStatusRenderKey="";
   let neurocleStartJobId='';
+  const neurocleHeatmapLimits = {
+    heatmapAlpha: {defaultValue:55, max:100},
+    heatmapAlphaCut: {defaultValue:25, max:255}
+  };
+  function neurocleHeatmapValue(field, value) {
+    const {defaultValue, max} = neurocleHeatmapLimits[field];
+    if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return defaultValue;
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.min(max, Math.max(0, Math.round(number))) : defaultValue;
+  }
   function ensureNeurocleForm() {
     if(!neurocleForm){
       const value=safeJsonParse(safeStorageGet(NEUROCLE_CONFIG_KEY),{}),stored=value&&typeof value==='object'&&!Array.isArray(value)?value:{};
       neurocleForm={schemaVersion:1,engine:'neurocle',runtimeDirectory:String(stored.runtimeDirectory||''),saveFlowchartCam:stored.saveFlowchartCam!==false,
+        heatmapAlpha:neurocleHeatmapValue('heatmapAlpha', stored.heatmapAlpha),
+        heatmapAlphaCut:neurocleHeatmapValue('heatmapAlphaCut', stored.heatmapAlphaCut),
         fp16:stored.fp16===true,thresholdFlag:stored.thresholdFlag!==false,channels:stored.channels===1?1:3,device:stored.device==='cpu'?'cpu':'gpu',deviceIndex:safePositiveInt(stored.deviceIndex,0,255),
         outputRoot:String(stored.outputRoot||''),csvMaxRows:safePositiveInt(stored.csvMaxRows,1000000,2147483647),csvSplitByDate:stored.csvSplitByDate===true,
         positions:stored.positions&&typeof stored.positions==='object'&&!Array.isArray(stored.positions)?stored.positions:{}};
@@ -6961,7 +6973,12 @@
           <div class="vq43-sim-options-scroll">
             <section class="vq43-sim-option-section"><h3>Neurocle SDK / Runtime</h3><div class="vq43-sim-option-grid"><label class="vq43-sim-option-field"><span>감지된 SDK</span><input value="${escapeHtml(detectedDirDisplay)}" title="${escapeHtml(info.detectedDir||'Neuro-R SDK 자동 감지 경로')}" readonly></label><label class="vq43-sim-option-field"><span>SDK 버전</span><input value="${escapeHtml(detectedVerDisplay)}" title="모델 로드 시 실제로 연결한 Neuro-R Runtime 버전입니다." readonly></label></div>${sdkFallbackHtml}</section>
             <section class="vq43-sim-option-section"><h3>Execution / Device</h3><div class="vq43-sim-option-grid"><label class="vq43-sim-option-field"><span>실행 장치</span><select data-neuro-field="device" title="뉴로클 모델 실행에 사용할 CPU 또는 GPU를 지정합니다."><option value="gpu" ${form.device==='gpu'?'selected':''}>GPU</option><option value="cpu" ${form.device==='cpu'?'selected':''}>CPU</option></select></label><label class="vq43-sim-option-field"><span>GPU 번호</span><input data-neuro-field="deviceIndex" type="number" min="0" step="1" value="${escapeHtml(String(form.deviceIndex))}" title="GPU 모드에서 사용할 장치 번호입니다. Neuro-R CUDA GPU의 장치 번호입니다. CPU 모드에서는 0을 사용합니다."></label><label class="vq43-sim-option-field"><span>이미지 채널</span><select data-neuro-field="channels" title="SDK Input.extend에 전달할 채널 수입니다. 학습 조건에 맞춰 선택하세요."><option value="3" ${form.channels===3?'selected':''}>3 채널</option><option value="1" ${form.channels===1?'selected':''}>1 채널 (회색조)</option></select></label><label class="vq43-sim-check" title="Neuro-R 모델에 저장된 Threshold를 SDK에서 적용합니다."><input type="checkbox" data-neuro-field="thresholdFlag" ${form.thresholdFlag?'checked':''}><span>모델 Threshold 적용</span></label><label class="vq43-sim-check" title="모델 최적화 시 FP16 사용 여부입니다. 기본은 FP32입니다."><input type="checkbox" data-neuro-field="fp16" ${form.fp16?'checked':''}><span>FP16</span></label></div><p class="vq43-sim-option-note">분류·분할·이상 분류·이상 분할 모델을 지원합니다. 첫 모델 최적화에는 몇 분이 걸릴 수 있습니다.</p></section>
-            <section class="vq43-sim-option-section"><h3>Heatmap</h3><label class="vq43-sim-check" title="뉴로클 Flowchart에서 불량이 확정된 단계의 CAM을 저장합니다. 적용하려면 Runtime File Load를 다시 실행합니다."><input type="checkbox" data-neuro-field="saveFlowchartCam" ${form.saveFlowchartCam?'checked':''}><span>NG Heatmap 저장 (CAM)</span></label></section>
+            <section class="vq43-sim-option-section"><h3>Heatmap</h3><label class="vq43-sim-check" title="뉴로클 Flowchart에서 불량이 확정된 단계의 CAM을 저장합니다. 적용하려면 Runtime File Load를 다시 실행합니다."><input type="checkbox" data-neuro-field="saveFlowchartCam" ${form.saveFlowchartCam?'checked':''}><span>NG Heatmap 저장 (CAM)</span></label>
+              <div class="vq43-sim-option-grid">
+                <label class="vq43-sim-option-field"><span>HeatMap Alpha % (불투명도)</span><input data-neuro-field="heatmapAlpha" type="number" min="0" max="100" step="1" value="${form.heatmapAlpha}" title="다음 검사에서 저장할 히트맵의 불투명도입니다. 0%이면 원본만 보이고 100%이면 히트맵 색상이 가장 진합니다."></label>
+                <label class="vq43-sim-option-field"><span>Alpha Cut (표시 하한)</span><input data-neuro-field="heatmapAlphaCut" type="number" min="0" max="255" step="1" value="${form.heatmapAlphaCut}" title="다음 검사에서 이 값보다 강도가 낮은 히트맵 픽셀을 숨깁니다. 0부터 255까지 지정할 수 있습니다."></label>
+              </div>
+            </section>
           </div>
         </aside>
       </div>
@@ -7040,9 +7057,14 @@
   }
   function bindNeurocleControls(root) {
     root.querySelectorAll('[data-neuro-field],[data-neuro-enabled],[data-neuro-model-field]').forEach(input=>{
-      const sync=()=>{if(state.simulationProgress?.running||neurocleStatus?.busy)return;const form=ensureNeurocleForm();
+      const sync=event=>{if(state.simulationProgress?.running||neurocleStatus?.busy)return;const form=ensureNeurocleForm();
         if(input.dataset.neuroEnabled)form.positions[input.dataset.neuroEnabled].enabled=input.checked;
         else if(input.dataset.neuroModelField){const model=form.positions[input.dataset.neuroKey]?.models.find(model=>model.id===input.dataset.neuroId);if(model){const field=input.dataset.neuroModelField;model[field]=field==='okClasses'?input.value.split(/[ ,]+/).filter(Boolean).map(Number):field==='policyConfirmed'?input.checked:['scoreScale','anomalyThreshold'].includes(field)?Number(input.value):input.value;if(field!=='policyConfirmed'){model.policyConfirmed=false;input.closest('.vq43-neuro-model')?.querySelector('[data-neuro-model-field="policyConfirmed"]')?.removeAttribute('checked');const confirmation=input.closest('.vq43-neuro-model')?.querySelector('[data-neuro-model-field="policyConfirmed"]');if(confirmation)confirmation.checked=false;}}}
+        else if(Object.hasOwn(neurocleHeatmapLimits,input.dataset.neuroField)){
+          const field=input.dataset.neuroField;
+          form[field]=neurocleHeatmapValue(field,input.value);
+          if(event.type==='change')input.value=String(form[field]);
+        }
         else {const field=input.dataset.neuroField;form[field]=input.type==='checkbox'?input.checked:input.type==='number'?safePositiveInt(input.value,field==='csvMaxRows'?1000000:0,field==='csvMaxRows'?2147483647:255):field==='channels'?Number(input.value):input.value;}
         saveNeurocleForm();updateNeurocleConnectionDom();};input.oninput=sync;input.onchange=sync;
     });

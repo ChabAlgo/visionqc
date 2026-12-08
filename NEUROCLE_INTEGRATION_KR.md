@@ -26,7 +26,7 @@
 - **모델 Threshold 적용:** Predictor의 `threshold_flag`에 전달합니다. 대시보드의 Tool별 Threshold는 기존 방식대로 원래 NG 결과를 추가로 필터링합니다.
 - **ROI와 전처리:** 원본 경로를 SDK의 `Input.extend`에 전달하고 모델에 저장된 ROI·전처리는 Predictor가 처리합니다. VisionQC에서 별도로 크롭하거나 PNG로 변환하지 않습니다.
 
-- **Flowchart Heatmap:** 오른쪽 **Simulation Options**의 **NG Heatmap 저장 (CAM)**을 켜면 SDK가 반환한 불량 단계의 CAM을 Output 안의 VisionQC_Neurocle_Heatmap 폴더에 PNG로 저장합니다. 이 하위 폴더는 다음 뉴로클 검사에서 자동 제외합니다. 결과 또는 이력의 이미지 뷰어에서 해당 Tool의 **Heatmap** 탭을 열 수 있습니다. CAM은 SDK가 반환한 모델 입력 영역 그대로 표시합니다. 이 옵션을 바꾸면 **Runtime File Load**를 다시 실행합니다.
+- **Flowchart Heatmap:** 오른쪽 **Simulation Options → Heatmap**에서 **NG Heatmap 저장 (CAM)**을 켜면 불량을 판정한 단계의 CAM을 저장합니다. SDK가 제공한 ROI 좌표와 CAM 크기가 원본에 맞으면 해당 영역 위에 CAM을 합성합니다. 원본과 위치를 확인할 수 없는 경우에는 SDK의 CAM을 단독 PNG로 저장합니다. **HeatMap Alpha %**(기본 55%)와 **Alpha Cut**(기본 25)을 바꾸면 다음 검사에서 저장하는 합성에 반영됩니다. CAM 저장을 켜거나 끌 때는 **Runtime File Load**를 다시 실행합니다. 저장 위치는 Output 아래의 `VisionQC_Neurocle_Heatmap`이고, 다음 검사에서 이 폴더는 자동 제외합니다. 결과와 이력의 이미지 뷰어에서 해당 Tool의 **Heatmap** 탭을 열 수 있습니다. 기존 결과에는 그때 저장한 PNG가 표시됩니다.
 
 CSV에는 Date, Time, Cell ID, Position, 정확한 입력 FullPath, 모델 파일명, 전체 결과, Tool별 결과·Score·CAM 경로를 기록합니다. 기존 CSV와 이력의 이름은 당시 저장된 결과를 따르며 새 검사부터 SDK 이름을 사용합니다. `NeurocleRawJson`에는 원시 Score, 예측 클래스 번호·이름과 분류 확률을 보존합니다. 임시 결과 DB에는 실행 설정과 실제 모델 클래스 목록도 함께 저장합니다.
 

@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.26-agent-v1.4.26",
-  "webVersion": "4.8.26",
-  "agentVersion": "1.4.26",
-  "minimumAgentVersion": "1.4.26",
+  "releaseTag": "visionqc-v4.8.27-agent-v1.4.27",
+  "webVersion": "4.8.27",
+  "agentVersion": "1.4.27",
+  "minimumAgentVersion": "1.4.27",
   "compatibility": {
-    "web": "4.8.26",
-    "agent": "1.4.26"
+    "web": "4.8.27",
+    "agent": "1.4.27"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.26.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.26.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.27.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.27.zip",
     "sha256": {
-      "agentInstaller": "ACBD8788D84C424AE0E877861120016A28D16D1EE77A5AC70466B39C1A80E39F",
-      "offlinePackage": "795C79E03B46BAFB12F4553AA47B4D1DA584B1B6D91D4D59B54FA9AAE7DED05B"
+      "agentInstaller": "d5c1cac02021712c3c51b7a66f3cf1237724d839ace68a503c7ac384ffd7bc78",
+      "offlinePackage": "24519106239363f995b8f6d8d48be53a8a17803423426a80259ef7de163c0b5b"
     }
   },
-  "notes": "Neuro-R SDK 자동 감지와 Flowchart 단계별 결과·CAM 지원. NG Heatmap 저장 옵션을 Simulation Options로 이동."
+  "notes": "뉴로클 CAM을 Green처럼 원본 이미지 위 Heatmap 오버레이로 표시. 투명도·Luma Cut 설정은 Simulation Options Heatmap에서 조정."
 }

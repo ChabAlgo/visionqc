@@ -27,6 +27,8 @@ namespace VisionQC.LocalAgent.Services
             public string runtimeDirectory {get;set;} public string device {get;set;} = "gpu";
             public int deviceIndex {get;set;} public bool fp16 {get;set;} public bool thresholdFlag {get;set;} = true;
             public int channels {get;set;} = 3; public bool saveFlowchartCam {get;set;} = true; public string outputRoot {get;set;} public long csvMaxRows {get;set;} = 1000000;
+            // CAM overlay blend (Green semantics). Sent per predict and excluded from the load signature.
+            public int heatmapAlpha {get;set;} = 55; public int heatmapAlphaCut {get;set;} = 25;
             public bool csvSplitByDate {get;set;} public string webVersion {get;set;}
             public NamingProfile namingProfile {get;set;} public List<string> exclusionFolderNames {get;set;}
             public List<Position> positions {get;set;} = new List<Position>();
@@ -214,6 +216,9 @@ namespace VisionQC.LocalAgent.Services
                 if(requiresFlowchart)options.CompilerOptions+=" /define:VISIONQC_FLOWCHART_V2";
                 if(requiresFlowchart && binding.Contains("MODELIO_OUT_CAM") && binding.Contains("public CAMList cams"))
                     options.CompilerOptions+=" /define:VISIONQC_NEUROCLE_CAM";
+                // Bindings without the typed PredictorV2 ROI API keep saving the raw CAM.
+                if(requiresFlowchart && options.CompilerOptions.Contains("VISIONQC_NEUROCLE_CAM") && RoiBindingAvailable(binding))
+                    options.CompilerOptions+=" /define:VISIONQC_NEUROCLE_CAM_ROI";
                 if(binding.Contains("public static string get_version_str()"))
                     options.CompilerOptions+=" /define:VISIONQC_NEUROCLE_VERSION";
                 var result=provider.CompileAssemblyFromSource(options,binding,source);
@@ -228,6 +233,12 @@ namespace VisionQC.LocalAgent.Services
         private static bool FlowchartBindingAvailable(string binding)
         {
             return binding.Contains("public class FlowchartV2") && binding.Contains("get_result_by_model_idx(");
+        }
+        // Exact generated shape: owned INT32 NDBuffer from get_roi_info() plus is_patch_mode(), both bound to PredictorV2 natives.
+        private static bool RoiBindingAvailable(string binding)
+        {
+            return binding.Contains("public NDBuffer get_roi_info()") && binding.Contains("PredictorV2_get_roi_info") &&
+                binding.Contains("public bool is_patch_mode()") && binding.Contains("PredictorV2_is_patch_mode") && binding.Contains("DTYPE_INT32");
         }
         private static bool IsFlowchart(string path)
         {
@@ -285,7 +296,8 @@ namespace VisionQC.LocalAgent.Services
                         {
                             token.ThrowIfCancellationRequested();var position=config.positions.First(p=>p.key==item.Item2);
                             string camPrefix=config.saveFlowchartCam?Path.Combine(camDirectory,item.Item1.ToString(CultureInfo.InvariantCulture)):null;
-                            var reply=_child.Exchange(new {command="predict",path=item.Item3,channels=config.channels,models=position.models,camPrefix},TimeSpan.FromMinutes(5),token);
+                            var reply=_child.Exchange(new {command="predict",path=item.Item3,channels=config.channels,models=position.models,camPrefix,
+                                heatmapAlpha=config.heatmapAlpha,heatmapAlphaCut=config.heatmapAlphaCut},TimeSpan.FromMinutes(5),token);
                             if(reply.tools==null||reply.tools.Count!=position.models.Count||reply.tools.Select(t=>t.id).Distinct().Count()!=position.models.Count)throw new InvalidDataException("뉴로클 Tool 결과가 누락되거나 중복되었습니다.");
                             var parse=NamingProfileParser.Parse(config.namingProfile??new NamingProfile(),item.Item3);
                             var record=new AgentHistoryRecordRequest{sourceFileName=Path.GetFileName(item.Item3),fullPath=item.Item3,cellId=string.IsNullOrWhiteSpace(parse.cellId)?Path.GetFileNameWithoutExtension(item.Item3):parse.cellId,
@@ -332,6 +344,7 @@ namespace VisionQC.LocalAgent.Services
             if(config.device!="gpu"&&config.device!="cpu")throw new InvalidDataException("CPU 또는 CUDA GPU를 선택하세요.");
             if(config.deviceIndex<0||config.deviceIndex>255||(config.device=="cpu"&&config.deviceIndex!=0))throw new InvalidDataException("CPU 장치 번호는 0, GPU는 유효한 번호를 사용하세요.");
             if(config.channels!=1&&config.channels!=3)throw new InvalidDataException("이미지 채널은 1 또는 3입니다.");
+            if(config.heatmapAlpha<0||config.heatmapAlpha>100||config.heatmapAlphaCut<0||config.heatmapAlphaCut>255)throw new InvalidDataException("HeatMap Alpha는 0~100, Alpha Cut은 0~255입니다.");
             if(config.positions==null||config.positions.Count==0||config.positions.Count>64)throw new InvalidDataException("검사할 Position을 선택하세요.");
             var ids=new HashSet<string>(StringComparer.Ordinal);var keys=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var posNames=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach(var p in config.positions)
