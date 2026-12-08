@@ -54,6 +54,8 @@ namespace VisionQC.LocalAgent.Services
         {
             public int modelIndex {get;set;} public int predictedClass {get;set;} public string predictedLabel {get;set;}
             public double defectProbability {get;set;} public bool hasCam {get;set;}
+            // Requested CAM missing or unusable for a confirmed stage verdict: the verdict stays, the overlay is blank.
+            public string camError {get;set;}
         }
         internal sealed class Metadata
         {public string id {get;set;} public string name {get;set;} public int modelType {get;set;} public string version {get;set;} public List<ClassInfo> classes {get;set;} public List<FlowchartStageInfo> flowchartStages {get;set;}
@@ -62,7 +64,16 @@ namespace VisionQC.LocalAgent.Services
         internal sealed class Prediction
         {public string id {get;set;} public string result {get;set;} public double score {get;set;} public double rawScore {get;set;} public int predictedClass {get;set;} public string predictedLabel {get;set;} public List<double> probabilities {get;set;} public List<FlowchartPrediction> flowchartStages {get;set;}}
         private sealed class Reply
-        {public bool ok {get;set;} public string error {get;set;} public string sdkVersion {get;set;} public List<Metadata> models {get;set;} public List<Prediction> tools {get;set;}}
+        {public bool ok {get;set;} public string error {get;set;} public string scope {get;set;} public string kind {get;set;} public string sdkVersion {get;set;} public List<Metadata> models {get;set;} public List<Prediction> tools {get;set;}}
+        // Only this image is affected: no row, no record, no OK/NG; the run continues with the next image.
+        private sealed class ImageFailure : Exception {internal readonly string Kind;internal ImageFailure(string kind,string message):base(message){Kind=kind;}}
+        // The child died, timed out, broke the protocol, or reported unusable native state. The runtime is unloaded.
+        private sealed class WorkerFailure : Exception {internal WorkerFailure(string message):base(message){}}
+        // Every image failed on its own. Each reply was image-scoped, so the child is idle and in sync and stays loaded.
+        private sealed class ImagesFailure : Exception {internal ImagesFailure(string message):base(message){}}
+        internal sealed class ImageFailureInfo {public string position {get;set;} public string fileName {get;set;} public string kind {get;set;} public string message {get;set;}}
+        // Only the status list is bounded; every image failure is logged and the run continues, however many in a row.
+        private const int RecentFailureLimit=20;
         private readonly object _sync=new object();
         private readonly string _root;
         private readonly JavaScriptSerializer _json=new JavaScriptSerializer {MaxJsonLength=8*1024*1024};
@@ -70,12 +81,15 @@ namespace VisionQC.LocalAgent.Services
         private Task _task;
         private Child _child;
         private bool _busy,_ready,_disposed,_savingHistory;
-        private string _stage="idle",_error="",_signature="",_jobId="",_runId="",_database="",_historyDecision="";
-        private long _processed,_total;
+        private string _stage="idle",_error="",_signature="",_jobId="",_runId="",_database="",_historyDecision="",_warning="",_errorKind="";
+        private long _processed,_total,_failed,_camWarnings;
         private DateTime _started,_ended;
         private List<Metadata> _metadata=new List<Metadata>();
+        private readonly Queue<ImageFailureInfo> _failures=new Queue<ImageFailureInfo>();
         private string[] _outputs=new string[0];
         private NeurocleSdk _sdk;
+        // What the live child actually loaded; null whenever no runtime is loaded.
+        private object _runtime;
         internal NeurocleService(string dataRoot) {_root=Path.Combine(dataRoot,"neurocle");}
         internal bool IsBusy {get {lock(_sync)return _busy||_savingHistory;}}
         internal string ValidateLoad(string body)
@@ -84,8 +98,9 @@ namespace VisionQC.LocalAgent.Services
         {
             NeurocleSdk sdk;lock(_sync)sdk=_sdk;
             if(sdk==null)sdk=NeurocleSdk.Discover();
-            lock(_sync)return new {ok=true,apiVersion=1,busy=_busy||_savingHistory,ready=_ready,stage=_stage,error=_error,jobId=_jobId,runId=_runId,
-                processed=_processed,total=_total,models=_metadata,outputFiles=_outputs,historyDecision=_historyDecision,
+            lock(_sync)return new {ok=true,apiVersion=1,capabilities=new[]{"imageFailures","runtimeInfo"},busy=_busy||_savingHistory,ready=_ready,stage=_stage,error=_error,errorKind=_errorKind,warning=_warning,jobId=_jobId,runId=_runId,
+                // processed = images with a recorded result (CSV row and run record). failed = images skipped with no result.
+                processed=_processed,failed=_failed,total=_total,failures=_failures.ToArray(),models=_metadata,runtime=_runtime,outputFiles=_outputs,historyDecision=_historyDecision,
                 runtimeDirectory=sdk?.Directory??"",sdkVersion=sdk?.Version??"",
                 elapsedSeconds=_started==default(DateTime)?0:(((_busy?DateTime.UtcNow:_ended)-_started).TotalSeconds),
                 suggestedSdkRoot=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),"Neuro-R")};
@@ -102,8 +117,8 @@ namespace VisionQC.LocalAgent.Services
                 string signature;
                 try {signature=Signature(config);}catch(Exception ex){return new {ok=false,error=ex.Message};}
                 if(simulate && (!_ready||_child==null||signature!=_signature))return new {ok=false,error="현재 설정의 뉴로클 모델을 먼저 로드하세요."};
-                if(!simulate){_ready=false;_metadata=new List<Metadata>();_signature="";_sdk=null;}
-                _busy=true;_error="";_jobId=Guid.NewGuid().ToString("N");_processed=0;_total=0;_started=DateTime.UtcNow;_ended=_started;
+                if(!simulate){_ready=false;_metadata=new List<Metadata>();_signature="";_sdk=null;_runtime=null;}
+                _busy=true;_error="";_errorKind="";_warning="";_jobId=Guid.NewGuid().ToString("N");_processed=0;_failed=0;_camWarnings=0;_failures.Clear();_total=0;_started=DateTime.UtcNow;_ended=_started;
                 if(simulate){_runId="";_database="";_historyDecision="";}
                 _stage=simulate?"scanning":"compiling";
                 _cancel?.Dispose();_cancel=new CancellationTokenSource();var token=_cancel.Token;
@@ -111,11 +126,26 @@ namespace VisionQC.LocalAgent.Services
                 {
                     try {if(simulate)Simulate(config,token);else Load(config,signature,token);}
                     catch(OperationCanceledException){lock(_sync)_stage="cancelled";CloseChild();}
-                    catch(Exception ex){lock(_sync){_error=ex.Message;_stage="failed";}AgentDiagnostics.Write("NEUROCLE_ERROR",ex.ToString());CloseChild();}
+                    catch(Exception ex)
+                    {
+                        string kind=simulate?ErrorKind(ex):"load";
+                        lock(_sync){_error=ex.Message;_stage="failed";_errorKind=kind;}
+                        AgentDiagnostics.Write("NEUROCLE_ERROR","Kind="+kind+" | "+ex);
+                        // Config, storage and all-images failures happen while the child is idle and in sync, so the loaded models stay usable.
+                        if(kind!="config"&&kind!="storage"&&kind!="images")CloseChild();
+                    }
                     finally {lock(_sync){_busy=false;_ended=DateTime.UtcNow;}}
                 });
                 return new {ok=true,jobId=_jobId,busy=true};
             }
+        }
+        private static string ErrorKind(Exception ex)
+        {
+            if(ex is WorkerFailure)return "worker";
+            if(ex is ImagesFailure)return "images";
+            if(ex is IOException||ex is UnauthorizedAccessException||ex is SQLiteException)return "storage";
+            if(ex is InvalidDataException)return "config";
+            return "internal";
         }
         internal object Stop() {lock(_sync){_cancel?.Cancel();return new {ok=true};}}
         internal object Unload()
@@ -142,18 +172,40 @@ namespace VisionQC.LocalAgent.Services
         }
         private void Load(Config config,string signature,CancellationToken token)
         {
-            CloseChild();Directory.CreateDirectory(_root);
-            string sdk=Path.GetFullPath(config.runtimeDirectory),lib=Path.Combine(sdk,"lib","Release");
-            bool requiresFlowchart=config.positions.SelectMany(position=>position.models).Any(model=>IsFlowchart(model.path));
-            string executable=BuildRunner(sdk,requiresFlowchart);
-            token.ThrowIfCancellationRequested();
-            var child=new Child(executable,lib);lock(_sync)_child=child;
-            lock(_sync)_stage="loading";
-            var reply=child.Exchange(new {command="load",device=config.device,deviceIndex=config.deviceIndex,thresholdFlag=config.thresholdFlag,fp16=config.fp16,saveFlowchartCam=config.saveFlowchartCam,
-                models=config.positions.SelectMany(p=>p.models).ToArray()},TimeSpan.FromMinutes(20),token);
-            if(reply.models==null||reply.models.Count!=config.positions.Sum(p=>p.models.Count))throw new InvalidDataException("뉴로클 모델 수가 요청과 다릅니다.");
-            AssignToolNames(config,reply.models);
-            lock(_sync){_sdk=NeurocleSdk.Describe(sdk).WithRuntimeVersion(reply.sdkVersion);_metadata=reply.models;_ready=true;_signature=signature;_stage="loaded";}
+            // Selected device first, before any SDK call: a native exit during load leaves no other record of it.
+            string requested="Device="+config.device+":"+config.deviceIndex+" | FP16="+config.fp16+" | Models="+config.positions.Sum(p=>p.models.Count);
+            // compile and start come before the SDK; sdk-load means the child received the load command; metadata is the reply check.
+            string phase="compile";
+            try
+            {
+                CloseChild();Directory.CreateDirectory(_root);
+                string sdk=Path.GetFullPath(config.runtimeDirectory),lib=Path.Combine(sdk,"lib","Release");
+                bool requiresFlowchart=config.positions.SelectMany(position=>position.models).Any(model=>IsFlowchart(model.path));
+                AgentDiagnostics.Write("NEUROCLE_LOAD_START",requested+" | Flowchart="+requiresFlowchart+" | SDK="+sdk);
+                string executable=BuildRunner(sdk,requiresFlowchart);
+                token.ThrowIfCancellationRequested();
+                phase="start";
+                var child=new Child(executable,lib);lock(_sync)_child=child;
+                lock(_sync)_stage="loading";
+                phase="sdk-load";
+                var watch=Stopwatch.StartNew();
+                var reply=child.Exchange(new {command="load",device=config.device,deviceIndex=config.deviceIndex,thresholdFlag=config.thresholdFlag,fp16=config.fp16,saveFlowchartCam=config.saveFlowchartCam,
+                    models=config.positions.SelectMany(p=>p.models).ToArray()},TimeSpan.FromMinutes(20),token);
+                phase="metadata";
+                if(reply.models==null||reply.models.Count!=config.positions.Sum(p=>p.models.Count))throw new InvalidDataException("뉴로클 모델 수가 요청과 다릅니다.");
+                AssignToolNames(config,reply.models);
+                var runtime=new {device=config.device,deviceIndex=config.deviceIndex,fp16=config.fp16,thresholdFlag=config.thresholdFlag,saveFlowchartCam=config.saveFlowchartCam,
+                    models=config.positions.SelectMany(p=>p.models).Select(m=>new {id=m.id,path=m.path}).ToArray()};
+                AgentDiagnostics.Write("NEUROCLE_LOAD","Device="+config.device+":"+config.deviceIndex+" | FP16="+config.fp16+" | Models="+reply.models.Count+" | LoadMs="+watch.ElapsedMilliseconds+" | ChildCpuMs="+child.CpuMilliseconds());
+                lock(_sync){_sdk=NeurocleSdk.Describe(sdk).WithRuntimeVersion(reply.sdkVersion);_metadata=reply.models;_runtime=runtime;_ready=true;_signature=signature;_stage="loaded";}
+            }
+            catch(OperationCanceledException){throw;}
+            catch(Exception ex)
+            {
+                // Facts only (requested device, phase, error); the cause is not guessed from the device.
+                AgentDiagnostics.Write("NEUROCLE_LOAD_FAILED",requested+" | Phase="+phase+" | "+ex.GetType().Name+": "+OneLine(ex.Message));
+                throw;
+            }
         }
         // Tool identity comes from the SDK (stage defect label or model name), never from the editable display name.
         private static void AssignToolNames(Config config,List<Metadata> metadata)
@@ -188,13 +240,17 @@ namespace VisionQC.LocalAgent.Services
             foreach(var step in prediction.flowchartStages??new List<FlowchartPrediction>())
             {
                 int index=meta.flowchartStages.FindIndex(stage=>stage.modelIndex==step.modelIndex);
-                if(index<0)throw new InvalidDataException("Flowchart 단계 정보가 로드한 모델과 다릅니다.");
+                if(index<0)throw new WorkerFailure("Flowchart 단계 정보가 로드한 모델과 다릅니다.");
                 string overlayPath=null;
+                bool camError=!string.IsNullOrEmpty(step.camError);
+                if(camError&&(step.hasCam||string.IsNullOrEmpty(camPrefix)))throw new WorkerFailure("요청하지 않았거나 모순된 Neuro-R CAM 결과입니다.");
                 if(step.hasCam)
                 {
-                    if(string.IsNullOrEmpty(camPrefix))throw new InvalidDataException("요청하지 않은 Neuro-R CAM 결과입니다.");
+                    if(string.IsNullOrEmpty(camPrefix))throw new WorkerFailure("요청하지 않은 Neuro-R CAM 결과입니다.");
                     overlayPath=camPrefix+"_"+modelIndex.ToString(CultureInfo.InvariantCulture)+"_"+step.modelIndex.ToString(CultureInfo.InvariantCulture)+".png";
-                    if(!File.Exists(overlayPath))throw new IOException("Neuro-R CAM 결과 파일이 없습니다.");
+                    // A reported CAM that is not on disk is the same optional CAM warning as a child-reported camError:
+                    // the confirmed verdict and score stay, the overlay is blank, and Simulate logs and counts it after the row is written.
+                    if(!File.Exists(overlayPath)){overlayPath=null;step.hasCam=false;step.camError="Neuro-R CAM 결과 파일이 없습니다.";}
                 }
                 yield return new AgentHistoryToolResultRequest{tool=meta.toolNames[index],result=step.predictedClass==meta.flowchartStages[index].defectIndex?"NG":"OK",score=step.defectProbability,overlayPath=overlayPath};
             }
@@ -251,6 +307,7 @@ namespace VisionQC.LocalAgent.Services
             var store=new SqliteRunStore(Path.Combine(directory,"results.sqlite"));
             SqliteRunStore.RunStoreSession session=null;
             PartitionedCsvWriter writer=null;
+            var run=Stopwatch.StartNew();
             try
             {
                 using(var queue=new SQLiteConnection("Data Source="+queuePath+";Version=3;"))
@@ -296,37 +353,115 @@ namespace VisionQC.LocalAgent.Services
                         {
                             token.ThrowIfCancellationRequested();var position=config.positions.First(p=>p.key==item.Item2);
                             string camPrefix=config.saveFlowchartCam?Path.Combine(camDirectory,item.Item1.ToString(CultureInfo.InvariantCulture)):null;
-                            var reply=_child.Exchange(new {command="predict",path=item.Item3,channels=config.channels,models=position.models,camPrefix,
-                                heatmapAlpha=config.heatmapAlpha,heatmapAlphaCut=config.heatmapAlphaCut},TimeSpan.FromMinutes(5),token);
-                            if(reply.tools==null||reply.tools.Count!=position.models.Count||reply.tools.Select(t=>t.id).Distinct().Count()!=position.models.Count)throw new InvalidDataException("뉴로클 Tool 결과가 누락되거나 중복되었습니다.");
-                            var parse=NamingProfileParser.Parse(config.namingProfile??new NamingProfile(),item.Item3);
-                            var record=new AgentHistoryRecordRequest{sourceFileName=Path.GetFileName(item.Item3),fullPath=item.Item3,cellId=string.IsNullOrWhiteSpace(parse.cellId)?Path.GetFileNameWithoutExtension(item.Item3):parse.cellId,
-                                position=position.name,workspaceType="neurocle",workspaceName=string.Join(" / ",position.models.Select(m=>Path.GetFileName(m.path))),workspaceKey=string.Join("|",position.models.Select(m=>m.path)),captureTimestamp=parse.captureTimestamp,
-                                totalResult=reply.tools.Any(t=>t.result=="NG")?"NG":"OK",tools=new List<AgentHistoryToolResultRequest>()};
-                            foreach(var prediction in reply.tools)
+                            AgentHistoryRecordRequest record;List<string> row;
+                            // Counted and logged only once this image's row and record are written.
+                            var camWarnings=new List<string>();
+                            try
                             {
-                                if(!position.models.Any(m=>m.id==prediction.id))throw new InvalidDataException("요청하지 않은 뉴로클 모델 결과입니다.");
-                                if((prediction.result!="OK"&&prediction.result!="NG")||double.IsNaN(prediction.score)||double.IsInfinity(prediction.score)||prediction.score<0||prediction.score>1)throw new InvalidDataException("유효하지 않은 뉴로클 검사 결과입니다.");
-                                record.tools.AddRange(ToolResults(metadata[prediction.id],prediction,camPrefix,position.models.FindIndex(model=>model.id==prediction.id)));
+                                Reply reply;
+                                try
+                                {
+                                    reply=_child.Exchange(new {command="predict",path=item.Item3,channels=config.channels,models=position.models,camPrefix,
+                                        heatmapAlpha=config.heatmapAlpha,heatmapAlphaCut=config.heatmapAlphaCut},TimeSpan.FromMinutes(5),token);
+                                }
+                                catch(WorkerFailure ex)
+                                {
+                                    // The in-flight image is the only lead when the native child dies or hangs.
+                                    AgentDiagnostics.Write("NEUROCLE_WORKER_FAILED","Position="+position.name+" | Path="+item.Item3+" | "+ex.Message);
+                                    throw new WorkerFailure(ex.Message+" (처리 중 이미지: "+Path.GetFileName(item.Item3)+")");
+                                }
+                                // Shape mismatches mean the child no longer follows the protocol, not that the image is bad.
+                                if(reply.tools==null||reply.tools.Count!=position.models.Count||reply.tools.Select(t=>t.id).Distinct().Count()!=position.models.Count)throw new WorkerFailure("뉴로클 Tool 결과가 누락되거나 중복되었습니다.");
+                                var parse=NamingProfileParser.Parse(config.namingProfile??new NamingProfile(),item.Item3);
+                                record=new AgentHistoryRecordRequest{sourceFileName=Path.GetFileName(item.Item3),fullPath=item.Item3,cellId=string.IsNullOrWhiteSpace(parse.cellId)?Path.GetFileNameWithoutExtension(item.Item3):parse.cellId,
+                                    position=position.name,workspaceType="neurocle",workspaceName=string.Join(" / ",position.models.Select(m=>Path.GetFileName(m.path))),workspaceKey=string.Join("|",position.models.Select(m=>m.path)),captureTimestamp=parse.captureTimestamp,
+                                    totalResult=reply.tools.Any(t=>t.result=="NG")?"NG":"OK",tools=new List<AgentHistoryToolResultRequest>()};
+                                foreach(var prediction in reply.tools)
+                                {
+                                    if(!position.models.Any(m=>m.id==prediction.id))throw new WorkerFailure("요청하지 않은 뉴로클 모델 결과입니다.");
+                                    if((prediction.result!="OK"&&prediction.result!="NG")||double.IsNaN(prediction.score)||double.IsInfinity(prediction.score)||prediction.score<0||prediction.score>1)throw new WorkerFailure("유효하지 않은 뉴로클 검사 결과입니다.");
+                                    var meta=metadata[prediction.id];
+                                    record.tools.AddRange(ToolResults(meta,prediction,camPrefix,position.models.FindIndex(model=>model.id==prediction.id)));
+                                    // ToolResults has validated every executed stage and its CAM fields, and marked a reported CAM missing on disk with camError.
+                                    if(meta.flowchartStages!=null&&meta.flowchartStages.Count>0)
+                                        foreach(var step in (prediction.flowchartStages??new List<FlowchartPrediction>()).Where(s=>!string.IsNullOrEmpty(s.camError)))
+                                            camWarnings.Add("Tool="+meta.toolNames[meta.flowchartStages.FindIndex(stage=>stage.modelIndex==step.modelIndex)]+" | "+OneLine(step.camError));
+                                }
+                                row=new List<string>{parse.captureDate??"",parse.captureTime??"",record.cellId,position.name,item.Item3,record.workspaceName,record.totalResult};
+                                foreach(string name in names){var tool=record.tools.FirstOrDefault(t=>t.tool.Equals(name,StringComparison.OrdinalIgnoreCase));row.Add(tool?.result??"");row.Add(tool?.score?.ToString("R",CultureInfo.InvariantCulture)??"");row.Add(tool?.overlayPath??"");}
+                                row.Add(_json.Serialize(reply.tools));
                             }
-                            var row=new List<string>{parse.captureDate??"",parse.captureTime??"",record.cellId,position.name,item.Item3,record.workspaceName,record.totalResult};
-                            foreach(string name in names){var tool=record.tools.FirstOrDefault(t=>t.tool.Equals(name,StringComparison.OrdinalIgnoreCase));row.Add(tool?.result??"");row.Add(tool?.score?.ToString("R",CultureInfo.InvariantCulture)??"");row.Add(tool?.overlayPath??"");}
-                            row.Add(_json.Serialize(reply.tools));writer.WriteLine(ResultCsv.WriteRecord(row));store.AppendImportedRecord(session,record);
+                            catch(ImageFailure ex)
+                            {
+                                // Nothing has been written for this image; drop only the CAM files the child made for it.
+                                RemoveCam(camDirectory,item.Item1);
+                                // No streak limit: a later valid image still gets its result however many failed before it.
+                                RecordFailure(position.name,item.Item3,ex);after=item.Item1;
+                                continue;
+                            }
+                            // Storage errors past this point stop the run; the row and record were complete before either write.
+                            writer.WriteLine(ResultCsv.WriteRecord(row));store.AppendImportedRecord(session,record);
                             Interlocked.Increment(ref _processed);after=item.Item1;
+                            foreach(string camWarning in camWarnings)
+                            {
+                                Interlocked.Increment(ref _camWarnings);
+                                AgentDiagnostics.Write("NEUROCLE_CAM_WARNING","Position="+position.name+" | Path="+item.Item3+" | "+camWarning);
+                            }
                         }
                         store.Flush(session);writer.Flush();lock(_sync)_outputs=writer.Paths;
                     }
                 }
-                writer.Dispose();writer=null;store.Complete(session,"completed","");session=null;lock(_sync){_stage="completed";_historyDecision="pending";}
+                long processed=Interlocked.Read(ref _processed),failedTotal=Interlocked.Read(ref _failed);
+                if(processed==0)throw new ImagesFailure("모든 이미지("+failedTotal+"개) 처리에 실패했습니다. 최근 실패 목록과 Agent 진단 로그를 확인하세요.");
+                long camTotal=Interlocked.Read(ref _camWarnings);
+                var notes=new List<string>();
+                if(failedTotal>0)notes.Add("이미지 "+failedTotal+"개는 처리하지 못해 결과에서 제외했습니다 (성공 "+processed+"개).");
+                if(camTotal>0)notes.Add("CAM "+camTotal+"건은 만들지 못해 Overlay 없이 판정 결과만 기록했습니다.");
+                // Also the run message, so a saved history run keeps it.
+                string warning=string.Join(" ",notes);
+                writer.Dispose();writer=null;store.Complete(session,"completed",warning);session=null;lock(_sync){_stage="completed";_warning=warning;_historyDecision="pending";}
             }
             catch(OperationCanceledException){store.Complete(session,"cancelled","사용자 중지");session=null;throw;}
             catch(Exception ex){store.Complete(session,"failed",ex.Message);session=null;throw;}
             finally
             {
+                Child child;lock(_sync)child=_child;
+                long failures=Interlocked.Read(ref _failed);
+                AgentDiagnostics.Write("NEUROCLE_RUN","Device="+config.device+":"+config.deviceIndex+" | Total="+Interlocked.Read(ref _total)+" | Processed="+Interlocked.Read(ref _processed)+" | Failed="+failures+" | CamWarnings="+Interlocked.Read(ref _camWarnings)+
+                    " | WallMs="+run.ElapsedMilliseconds+" | ChildCpuMs="+(child?.CpuMilliseconds()??-1)+" | ProcessorCount="+Environment.ProcessorCount);
                 try{if(writer!=null){writer.Dispose();lock(_sync)_outputs=writer.Paths;}}finally{store.Dispose();}
                 // Only our disposable queue, never user images, logs, models, or result DBs.
                 try{if(File.Exists(queuePath))File.Delete(queuePath);}catch(IOException){}
             }
+        }
+        // One line, bounded: SDK messages can carry native text and line breaks.
+        private static string OneLine(string value)
+        {
+            string message=new string((value??"").Select(c=>char.IsControl(c)?' ':c).ToArray()).Trim();
+            return message.Length>300?message.Substring(0,300)+"…":message;
+        }
+        private void RecordFailure(string position,string path,ImageFailure failure)
+        {
+            string message=OneLine(failure.Message);
+            Interlocked.Increment(ref _failed);
+            lock(_sync)
+            {
+                _failures.Enqueue(new ImageFailureInfo{position=position,fileName=Path.GetFileName(path),kind=failure.Kind,message=message});
+                while(_failures.Count>RecentFailureLimit)_failures.Dequeue();
+            }
+            // Every recoverable failure is logged; AgentDiagnostics rotates the log file by size.
+            AgentDiagnostics.Write("NEUROCLE_IMAGE_FAILED","Kind="+failure.Kind+" | Position="+position+" | Path="+path+" | "+message);
+        }
+        // Only files under this run's managed heatmap folder named for this queue item.
+        private static void RemoveCam(string camDirectory,long id)
+        {
+            try
+            {
+                if(!Directory.Exists(camDirectory))return;
+                foreach(string file in Directory.GetFiles(camDirectory,id.ToString(CultureInfo.InvariantCulture)+"_*.png"))File.Delete(file);
+            }
+            catch(IOException){}
+            catch(UnauthorizedAccessException){}
         }
         private void Validate(Config config,bool simulate)
         {
@@ -405,7 +540,8 @@ namespace VisionQC.LocalAgent.Services
                 foreach(string path in Directory.EnumerateDirectories(directory))pending.Push(path);
             }
         }
-        private void CloseChild() {Child child;lock(_sync){child=_child;_child=null;_ready=false;}_childSafeDispose(child);}
+        // Without a child nothing is loaded: drop models, runtime device and version so status never describes a dead runtime.
+        private void CloseChild() {Child child;lock(_sync){child=_child;_child=null;_ready=false;_metadata=new List<Metadata>();_signature="";_sdk=null;_runtime=null;}_childSafeDispose(child);}
         private static void _childSafeDispose(Child child){try{child?.Dispose();}catch{}}
         public void Dispose(){Task task;lock(_sync){_disposed=true;_cancel?.Cancel();task=_task;}CloseChild();try{task?.Wait(5000);}catch{}if(task==null||task.IsCompleted)_cancel?.Dispose();}
         private sealed class Child : IDisposable
@@ -427,18 +563,43 @@ namespace VisionQC.LocalAgent.Services
                 AgentDiagnostics.Write("NEUROCLE_CHILD","PID="+_process.Id+" | SDK="+library);
             }
             private void Diagnostic(string value){lock(_diagnostics){if(_diagnostics.Length>4000)_diagnostics.Remove(0,_diagnostics.Length-2000);_diagnostics.AppendLine(value.Length>2000?value.Substring(0,2000):value);}}
+            // Cancellation, an image-scoped reply, or a run-setting/storage reply (child idle and in sync) pass through.
+            // Everything else leaves the child unusable or out of step and becomes a WorkerFailure.
             internal Reply Exchange(object request,TimeSpan timeout,CancellationToken token)
             {
-                var json=new JavaScriptSerializer{MaxJsonLength=8*1024*1024};token.ThrowIfCancellationRequested();
-                _process.StandardInput.WriteLine(json.Serialize(request));var watch=Stopwatch.StartNew();
+                token.ThrowIfCancellationRequested();
+                string line;
+                try {line=Receive(request,timeout,token);}
+                catch(OperationCanceledException){throw;}
+                catch(WorkerFailure){throw;}
+                catch(Exception ex){throw new WorkerFailure(ex.Message);}
+                Reply reply;
+                try {reply=new JavaScriptSerializer{MaxJsonLength=8*1024*1024}.Deserialize<Reply>(line);}
+                catch(Exception ex){throw new WorkerFailure("뉴로클 응답을 해석할 수 없습니다: "+ex.Message);}
+                if(reply==null)throw new WorkerFailure("빈 뉴로클 응답");
+                if(reply.ok)return reply;
+                string error=reply.error??"뉴로클 오류";
+                switch(reply.scope)
+                {
+                    case "image": throw new ImageFailure(string.IsNullOrEmpty(reply.kind)?"sdk":reply.kind,error);
+                    case "config": throw new InvalidDataException(error);
+                    case "storage": throw new IOException(error);
+                    default: throw new WorkerFailure(error);
+                }
+            }
+            private string Receive(object request,TimeSpan timeout,CancellationToken token)
+            {
+                _process.StandardInput.WriteLine(new JavaScriptSerializer{MaxJsonLength=8*1024*1024}.Serialize(request));var watch=Stopwatch.StartNew();
                 while(true)
                 {
                     token.ThrowIfCancellationRequested();string line;
-                    if(_replies.TryTake(out line,100)){var reply=json.Deserialize<Reply>(line);if(reply==null||!reply.ok)throw new InvalidOperationException(reply?.error??"빈 뉴로클 응답");return reply;}
-                    if(_process.HasExited){_process.WaitForExit();string detail;lock(_diagnostics)detail=_diagnostics.ToString();throw new InvalidOperationException("Neuro-R SDK 프로세스가 종료되었습니다 (종료 코드 "+_process.ExitCode+"). "+(string.IsNullOrWhiteSpace(detail)?"SDK가 상세 오류를 반환하지 않았습니다. Neuro-R 설치·라이선스·장치 환경을 확인하세요.":detail));}
-                    if(watch.Elapsed>timeout)throw new TimeoutException("Neuro-R SDK 응답 제한 시간 초과: "+timeout.TotalMinutes+"분");
+                    if(_replies.TryTake(out line,100))return line;
+                    if(_process.HasExited){_process.WaitForExit();string detail;lock(_diagnostics)detail=_diagnostics.ToString();throw new WorkerFailure("Neuro-R SDK 프로세스가 종료되었습니다 (종료 코드 "+_process.ExitCode+"). "+(string.IsNullOrWhiteSpace(detail)?"SDK가 상세 오류를 반환하지 않았습니다. Neuro-R 설치·라이선스·장치 환경을 확인하세요.":detail));}
+                    if(watch.Elapsed>timeout)throw new WorkerFailure("Neuro-R SDK 응답 제한 시간 초과: "+timeout.TotalMinutes+"분");
                 }
             }
+            // Native CPU time of the child, for telling CPU inference from GPU inference in the diagnostics log.
+            internal long CpuMilliseconds(){try{return _process.HasExited?-1:(long)_process.TotalProcessorTime.TotalMilliseconds;}catch{return -1;}}
             public void Dispose(){if(_disposed)return;_disposed=true;try{if(!_process.HasExited)_process.Kill();_process.WaitForExit(3000);}catch{} _process.Dispose(); /* Event callbacks finish before their bounded queue can be collected. */}
         }
     }

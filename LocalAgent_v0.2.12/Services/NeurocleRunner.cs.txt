@@ -95,9 +95,14 @@ internal static class NeurocleRunner
                     else if(request.command=="predict")
                     {
                         var output=new List<object>();
+                        // One image per request. A failure confined to this image is reported with its scope; nothing partial is returned.
+                        _phase="worker";
+                        try
+                        {
                         for(int modelIndex=0;modelIndex<request.models.Count;modelIndex++)
                         {
                             var model=request.models[modelIndex];
+                            _phase="worker";
 #if VISIONQC_FLOWCHART_V2
                             ClassificationFlowchart flowchart;
                             if(flowcharts.TryGetValue(model.id,out flowchart))
@@ -109,14 +114,17 @@ internal static class NeurocleRunner
 #endif
                             nrt.Predictor predictor;
                             if(!predictors.TryGetValue(model.id,out predictor))throw new InvalidOperationException("모델을 다시 로드하세요.");
-                            if(model.scoreScale<=0 || double.IsInfinity(model.scoreScale) || double.IsNaN(model.scoreScale))throw new InvalidDataException("Score 배율이 유효하지 않습니다.");
+                            if(model.scoreScale<=0 || double.IsInfinity(model.scoreScale) || double.IsNaN(model.scoreScale))throw new ConfigException("Score 배율이 유효하지 않습니다.");
                             int type=(int)predictor.get_model_type();
+                            _phase="input";
                             using(var input=new nrt.Input())
                             {
                                 Check(input.extend(request.path,request.channels));
+                                _phase="sdk";
                                 using(var result=predictor.predict(input))
                                 {
                                     Check(result.get_status());
+                                    _phase="result";
                                     double raw=0; bool ng=false; int predicted=-1;
                                     var probabilities=new List<double>();
                                     if(type==1)
@@ -146,11 +154,19 @@ internal static class NeurocleRunner
                                         }
                                     }
                                     double score=raw/model.scoreScale;
+                                    // A score scale that does not fit the model is a run setting, not an image defect: stop instead of dropping high scores.
                                     if(double.IsNaN(score)||double.IsInfinity(score)||score<0||score>1)
-                                        throw new InvalidDataException("Score가 0~1 범위를 벗어났습니다. 원시 Score="+raw.ToString("R",CultureInfo.InvariantCulture)+". 모델의 Score 배율을 확인하세요.");
+                                        throw new ConfigException("Score가 0~1 범위를 벗어났습니다. 원시 Score="+raw.ToString("R",CultureInfo.InvariantCulture)+". 모델의 Score 배율을 확인하세요.");
                                     output.Add(new {id=model.id,result=ng?"NG":"OK",score=score,rawScore=raw,predictedClass=predicted,predictedLabel=predicted>=0?predictor.get_class_name(predicted):"",probabilities=probabilities});
                                 }
                             }
+                        }
+                        }
+                        catch(Exception ex)
+                        {
+                            string scope=Scope(ex);
+                            Write(json,new {ok=false,scope,kind=scope=="image"?_phase:scope,error=ex.Message});
+                            continue;
                         }
                         Write(json,new {ok=true,tools=output});
                     }
@@ -220,12 +236,15 @@ internal static class NeurocleRunner
 
         internal object Predict(string id, string path, int channels, string camPrefix, Request request)
         {
+            _phase="input";
             using(var input=new nrt.InputV2())
             {
                 Check(input.extend(path,channels));
+                _phase="sdk";
                 using(var result=_flowchart.predict(input))
                 {
                     Check(result.get_status());
+                    _phase="result";
                     return ReadPrediction(id,result,camPrefix,path,request);
                 }
             }
@@ -257,6 +276,7 @@ internal static class NeurocleRunner
                 if(lastClass==stage.defectIndex)rejected=stage;
                 score=rejected!=null?defectProbability:Math.Max(score,defectProbability);
                 bool hasCam=false;
+                string camError=null;
 #if VISIONQC_NEUROCLE_CAM
                 if(rejected!=null && !string.IsNullOrEmpty(camPrefix))
                 {
@@ -265,11 +285,25 @@ internal static class NeurocleRunner
 #if VISIONQC_NEUROCLE_CAM_ROI
                     roi=StageRoi(stage.modelIndex);
 #endif
-                    hasCam=SaveCam(group,camPath,imagePath,roi,request);
+                    _phase="render";
+                    // The stage verdict and score are already confirmed. A missing or unusable CAM only blanks this overlay;
+                    // destination write failures (storage) and native faults (worker) still stop the run.
+                    try
+                    {
+                        hasCam=SaveCam(group,camPath,imagePath,roi,request);
+                        if(!hasCam)camError="Neuro-R가 이 단계의 CAM을 반환하지 않았습니다.";
+                    }
+                    catch(Exception ex)
+                    {
+                        if(Scope(ex)!="image")throw;
+                        hasCam=false;
+                        camError="Neuro-R CAM을 사용할 수 없습니다: "+ex.Message;
+                    }
+                    _phase="result";
                 }
 #endif
                 observed.Add(new {stage.modelIndex,predictedClass=lastClass,
-                    predictedLabel=rejected!=null?stage.defectLabel:"OK",defectProbability,hasCam});
+                    predictedLabel=rejected!=null?stage.defectLabel:"OK",defectProbability,hasCam,camError});
             }
             if(observed.Count==0 || (rejected==null && observed.Count!=Stages.Count))
                 throw new InvalidDataException("Flowchart가 모든 정상 단계를 완료하지 않았거나 확정된 불량을 반환하지 않았습니다.");
@@ -462,6 +496,21 @@ internal static class NeurocleRunner
         public void Dispose(){_flowchart.Dispose();}
     }
 #endif
+    // Phase of the current image. Set before each step so a failure names where it happened.
+    private static string _phase="worker";
+    private sealed class ConfigException : Exception { internal ConfigException(string message):base(message){} }
+    // image: only this image is affected and the next request is safe.
+    // config: a run setting must change (no reload needed). storage: the output location failed.
+    // worker: this process or its native state is no longer trustworthy.
+    private static string Scope(Exception ex)
+    {
+        if(ex is ConfigException)return "config";
+        if(ex is OutOfMemoryException || ex is SEHException || ex is AccessViolationException || ex is StackOverflowException || ex is InsufficientExecutionStackException)return "worker";
+        if(_phase=="worker")return "worker";
+        // Writing a fully decoded CAM only fails on the destination; skipping those images would drop NG results only.
+        if(_phase=="render" && (ex is IOException || ex is UnauthorizedAccessException || ex is ExternalException))return "storage";
+        return "image";
+    }
     private static void Check(nrt.Status status) {if(status!=nrt.Status.STATUS_SUCCESS)throw new InvalidOperationException("Neuro-R "+status+": "+nrt.nrt.get_last_error_msg());}
     private static void Write(JavaScriptSerializer json,object value) {Console.WriteLine(Prefix+json.Serialize(value));Console.Out.Flush();}
     public sealed class Request

@@ -17,7 +17,7 @@ async function setup(page,remote=true){
    if(method==='misses')response={ok:true,page:{records:[],hasMore:false}};
    if(method==='tool-images'){
     const start=body.previous?Math.max(1,body.afterId-50):body.afterId+1;
-    const records=Array.from({length:Math.min(50,122-start)},(_,i)=>({imageId:start+i,cellId:`P163GG22M21${String(start+i).padStart(5,'0')}`,position:body.position,captureTimestamp:day.date+'T12:00:00',fullPath:`C:\\Exact\\image_${start+i}.jpg`,tools:[{tool:body.tool,result:'NG',score:.9}]}));
+    const records=Array.from({length:Math.min(50,122-start)},(_,i)=>({imageId:start+i,cellId:`P163GG22M21${String(start+i).padStart(5,'0')}`,position:body.position,captureTimestamp:day.date+'T12:00:00',fullPath:`C:\\Exact\\image_${start+i}.jpg`,tools:[{tool:body.tool,result:'NG',score:.9,overlayPath:'heatmap_'+(start+i)+'.jpg'}]}));
     response={ok:true,page:{records,firstId:start,lastId:start+records.length-1,hasMore:start+records.length<=121,hasPrevious:start>1}};
    }
   }
@@ -45,9 +45,14 @@ test('Tool image button precedes copy, pages exact paths and supports keyboard b
  await expect(page.locator('#vq43-modal')).toHaveClass(/open/);await expect(page.locator('.vq43-modal-path span')).toHaveText('C:\\Exact\\image_1.jpg');
  expect(requests.filter(r=>r.path.endsWith('/tool-images'))[0].body).toMatchObject({date:day.date,position:'AN(TOP)',tool:'Crack',pageSize:50,afterId:0});
  await page.keyboard.press('ArrowLeft');await expect(page.locator('#vq43-modal-viewport')).toContainText('첫 이미지');
+ await page.locator('#vq43-modal-viewport').hover();await page.mouse.wheel(0,-120);
+ await expect(page.locator('#vq43-modal-zoom-value')).toHaveText('116%');
+ await page.getByRole('button',{name:'Crack Heatmap'}).click();
  for(let i=0;i<50;i++)await page.keyboard.press('ArrowRight');
- await expect(page.locator('.vq43-modal-path span')).toHaveText('C:\\Exact\\image_51.jpg');
- await page.keyboard.press('ArrowLeft');await expect(page.locator('.vq43-modal-path span')).toHaveText('C:\\Exact\\image_50.jpg');
+ await expect(page.locator('.vq43-modal-path span')).toHaveText('heatmap_51.jpg');
+ await page.keyboard.press('ArrowLeft');await expect(page.locator('.vq43-modal-path span')).toHaveText('heatmap_50.jpg');
+ await expect(page.locator('#vq43-modal-zoom-value')).toHaveText('116%');
+ await page.getByRole('button',{name:'원본',exact:true}).click();
  expect(requests.filter(r=>r.path.endsWith('/tool-images')).at(-1).body).toMatchObject({afterId:51,previous:true,pageSize:50});
  await page.keyboard.press('ArrowRight');await expect(page.locator('.vq43-modal-path span')).toHaveText('C:\\Exact\\image_51.jpg');
  for(let i=0;i<49;i++)await page.keyboard.press('ArrowRight');

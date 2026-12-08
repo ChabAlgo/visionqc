@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.8.27';
+  const VERSION = '4.8.28';
   const DEFAULT_POSITION_DEFS = [
     { key:'CA_TOP', name:'CA(TOP)' },
     { key:'AN_TOP', name:'AN(TOP)' },
@@ -27,9 +27,9 @@
   const NG_POSITION_PREFIX = 'ng-position:';
   const IMG_RE = /\.(png|jpe?g|bmp|gif|webp|tif?f)$/i;
   const LOCAL_AGENT_URL = 'http://127.0.0.1:17891';
-  const EXPECTED_AGENT_VERSION = '1.4.27';
-  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.27.exe';
-  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.27.zip';
+  const EXPECTED_AGENT_VERSION = '1.4.28';
+  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.28.exe';
+  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.28.zip';
   // SQLite에는 사용자가 명시적으로 남기려는 두 종류의 결과만 표시한다.
   // 이전 버전의 단발 검사(single-inspection) 이력은 보존하되 화면 집계에서는 제외한다.
   const PERSISTED_HISTORY_SOURCE_TYPES = ['simulation', 'csv-import', 'csv-file-stream'];
@@ -152,7 +152,7 @@
     historyCellDialogOpen: false,
     historyCellIdDraft: '',
     historyFileImport: null,
-    modalOverlayPath: '', modalImageView: 'source',
+    modalOverlayPath: '', modalOverlayTool: '', modalImageView: 'source', agentViewerRequest: 0,
     simulationMode: safeStorageGet('visionqc-simulation-engine')==='neurocle'?'neurocle':'integrated',
     simulationAgent: { status: 'idle', version: '-', vpdlAvailable: null, vpdl: '-', installedVpdl: '-', activeVpdlApiVersion: '-', availableVpdl: [], license: '-', gpu: '-', message: 'Local Agent 연결 전' },
     simulationAgentPollInFlight: false,
@@ -203,6 +203,7 @@
     modalZoom: 1,
     modalPanX: 0,
     modalPanY: 0,
+    modalPanAnchor: null,
     modalDragging: false,
     modalMovePending: false,
     modalDragStartX: 0,
@@ -3656,6 +3657,7 @@
       if(state.remoteAnalysis!==remote||remote.scores!==view||JSON.stringify({...agentScoreRequest(),revision:remote.revision||0})!==key)return;
       view.offset=Math.max(0,view.offset+(previous?-response.page.records.length:view.page.records.length));
       view.page={...response.page,hasMore:previous?true:response.page.hasMore};adoptAgentScorePage(view.page);
+      return true;
     }catch(error){showToast(error.message,true);}finally{remote.scoresLoading=false;if(state.remoteAnalysis===remote&&state.page==='analysis')renderCurrentPage();}
   }
 
@@ -4160,16 +4162,13 @@
     const sequence = (state.historyData?.items || []).map(historyModalItem).filter(Boolean);
     const index = sequence.findIndex((item) => item.key === `history-${Number(imageId)}`);
     if (index < 0) return showToast('저장된 원본 또는 Overlay 이미지 경로가 없습니다.', true);
+    startModalSession();
     state.modalMissKey = null;
     state.modalSequence = sequence;
     state.modalSequenceIndex = index;
     state.modalSequenceKind = '검사 이력';
     state.modalItem = sequence[index];
     state.modalIndex = 0;
-    state.modalImageView = 'source';
-    const sourceImages = modalImagesForView(state.modalItem, 'source');
-    state.modalOverlayPath = sourceImages.length ? '' : (state.modalItem.overlayImages?.[0]?.fullPath || '');
-    resetModalView();
     renderModal();
   }
 
@@ -6873,10 +6872,32 @@
   function neurocleStageLabel(stage) {
     return ({idle:'대기',compiling:'SDK 연결 모듈 준비',loading:'모델 최적화·로드',loaded:'모델 로드 완료',scanning:'이미지 목록 확인',running:'검사 중',completed:'검사 완료',cancelled:'중지됨',failed:'실패'})[stage]||'연결 확인 중';
   }
+  function neurocleDeviceMatches() {
+    if (!neurocleStatus?.ready) return false;
+    if (!Object.hasOwn(neurocleStatus, 'runtime')) return true;
+    const form = ensureNeurocleForm();
+    return neurocleStatus.runtime?.device === form.device &&
+      (form.device === 'cpu' || Number(neurocleStatus.runtime.deviceIndex) === Number(form.deviceIndex));
+  }
+
+  function neurocleModelState(info) {
+    if (!info.supported) return '-';
+    if (!neurocleStatus?.ready) return '미로드';
+    return neurocleDeviceMatches() ? '로드 완료' : '선택 장치로 다시 로드 필요';
+  }
+
+  function neurocleProgressCounts() {
+    const processed = Number(neurocleStatus?.processed || 0);
+    const failed = Number(neurocleStatus?.failed || 0);
+    const total = Number(neurocleStatus?.total || 0);
+    const attempted = processed + failed;
+    return {processed, failed, total, attempted, rate:total ? Math.min(100, attempted * 100 / total) : 0};
+  }
+
   function neurocleAgentCardHtml() {
     const info=neurocleSdkInfo();
     const sdkLabel=info.detectedVer?`v${info.detectedVer}`:info.detectedDir?'감지됨':info.discoveryFailed?'미감지':'-';
-    const modelState=info.supported?(neurocleStatus?.ready?'로드 완료':'미로드'):'-';
+    const modelState=neurocleModelState(info);
     return `<section id="vq43-neurocle-agent-card" class="vq43-sim-agent-card ${info.statusClass}"><div class="vq43-sim-agent-title"><div><span class="vq43-sim-dot"></span><strong>Local Engine</strong></div><b id="vq43-neuro-agent-badge">${escapeHtml(info.statusText)}</b></div><div class="vq43-sim-agent-grid"><div><span>Agent</span><strong id="vq43-neuro-agent-ver">${escapeHtml(info.agent.version||'-')}</strong></div><div title="${escapeHtml(info.detectedDir||'Neuro-R SDK 자동 감지')}"><span>Neurocle SDK</span><strong id="vq43-neuro-sdk-ver">${escapeHtml(sdkLabel)}</strong></div><div><span>Model State</span><strong id="vq43-neuro-model-state">${escapeHtml(modelState)}</strong></div><div><span>GPU</span><strong id="vq43-neuro-gpu">${escapeHtml(info.agent.gpu||'-')}</strong></div></div><p id="vq43-neurocle-connection" role="status"></p></section>`;
   }
   function neuroclePolicyConfirmed() {
@@ -6892,25 +6913,28 @@
       const badge=$('#vq43-neuro-agent-badge',card);if(badge)badge.textContent=info.statusText;
       const ver=$('#vq43-neuro-agent-ver',card);if(ver)ver.textContent=info.agent.version||'-';
       const sdk=$('#vq43-neuro-sdk-ver',card);if(sdk){sdk.textContent=info.detectedVer?`v${info.detectedVer}`:info.detectedDir?'감지됨':info.discoveryFailed?'미감지':'-';if(sdk.parentElement)sdk.parentElement.title=info.detectedDir||'Neuro-R SDK 자동 감지';}
-      const modelState=$('#vq43-neuro-model-state',card);if(modelState)modelState.textContent=info.supported?(neurocleStatus?.ready?'로드 완료':'미로드'):'-';
+      const modelState=$('#vq43-neuro-model-state',card);if(modelState)modelState.textContent=neurocleModelState(info);
       const gpu=$('#vq43-neuro-gpu',card);if(gpu)gpu.textContent=info.agent.gpu||'-';
     }
     const node=$('#vq43-neurocle-connection');
-    if(node)node.textContent=info.connected?`Local Agent ${info.agent.version} · ${info.updateRequired?'SDK 자동 감지를 지원하는 Agent로 업데이트하세요.':neurocleStatus.ready?'뉴로클 모델 로드 완료':info.discoveryFailed?'SDK 자동 감지 실패 · 우측 Runtime에서 SDK 폴더를 선택하세요.':'뉴로클 지원 · 모델 미로드'}`:'Local Agent 미연결 · 경로를 직접 입력하거나 Agent 연결 후 선택하세요.';
+    if(node)node.textContent=info.connected?`Local Agent ${info.agent.version} · ${info.updateRequired?'SDK 자동 감지를 지원하는 Agent로 업데이트하세요.':neurocleStatus?.ready?('뉴로클 모델 '+neurocleModelState(info)):info.discoveryFailed?'SDK 자동 감지 실패 · 우측 Runtime에서 SDK 폴더를 선택하세요.':'뉴로클 지원 · 모델 미로드'}`:'Local Agent 미연결 · 경로를 직접 입력하거나 Agent 연결 후 선택하세요.';
     const busy=!!neurocleStatus?.busy;
-    const processed=Number(neurocleStatus?.processed||0),total=Number(neurocleStatus?.total||0),rate=total>0?Math.min(100,processed*100/total):0;
-    const countNode=$('#vq43-neurocle-progress-count');if(countNode)countNode.textContent=`${numberText(processed)} / ${numberText(total)}`;
+    const {processed,failed,total,attempted,rate}=neurocleProgressCounts();
+    const countNode=$('#vq43-neurocle-progress-count');if(countNode)countNode.textContent=`${numberText(attempted)} / ${numberText(total)}`;
     const pctNode=$('#vq43-neurocle-progress-pct');if(pctNode)pctNode.textContent=`${rate.toFixed(2)}%`;
     const barNode=$('#vq43-neurocle-progress-bar');if(barNode)barNode.style.width=`${rate}%`;
     const elapsedNode=$('#vq43-neuro-elapsed');if(elapsedNode)elapsedNode.textContent=formatDuration(neurocleStatus?.elapsedSeconds);
     const procNode=$('#vq43-neuro-processed');if(procNode)procNode.textContent=numberText(processed);
+    const failedNode=$('#vq43-neuro-failed');if(failedNode)failedNode.textContent=numberText(failed);
     const totalNode=$('#vq43-neuro-total');if(totalNode)totalNode.textContent=numberText(total);
     const stageNode=$('#vq43-neuro-stage');if(stageNode)stageNode.textContent=neurocleStageLabel(neurocleStatus?.stage);
     const progress=$('#vq43-neurocle-progress');
     if(progress){
-      const tag=neurocleStatus?.error?'[ERROR]':busy?'[RUN]':'[READY]';
-      const msg=neurocleStatus?.error||`${neurocleStageLabel(neurocleStatus?.stage)} · ${numberText(processed)} / ${numberText(total)} · ${Math.floor(neurocleStatus?.elapsedSeconds||0)}초`;
-      progress.innerHTML=`<span>${tag}</span> ${escapeHtml(msg)}`;
+      const tag=neurocleStatus?.error?'[ERROR]':failed?'[WARN]':busy?'[RUN]':'[READY]';
+      const msg=neurocleStatus?.error||`${neurocleStageLabel(neurocleStatus?.stage)} · ${numberText(attempted)} / ${numberText(total)} · ${Math.floor(neurocleStatus?.elapsedSeconds||0)}초`;
+      const lastFailure=neurocleStatus?.failures?.at(-1);
+      const lastError=lastFailure && [lastFailure.position,lastFailure.fileName,lastFailure.message || lastFailure.kind].filter(Boolean).join(' · ');
+      progress.innerHTML=`<span>${tag}</span> ${escapeHtml(msg)}${failed && lastError ? ' · 최근 이미지 오류: '+escapeHtml(lastError) : ''}`;
     }
     const page=$('.vq43-neurocle-page');if(!page)return;
     const actions=$('.vq43-top-actions',page);
@@ -6925,8 +6949,14 @@
     page.querySelectorAll('[data-neuro-field],[data-neuro-enabled],[data-neuro-model-field],[data-neuro-folder-input],[data-neuro-action]').forEach(input=>{
       const action=input.dataset.neuroAction;
       input.disabled=busy||!!state.simulationProgress?.running;
+      if(input.dataset.neuroField==='deviceIndex'){
+        const form=ensureNeurocleForm();
+        input.disabled ||= form.device==='cpu';
+        const index=form.device==='cpu'?'0':String(form.deviceIndex);
+        if(document.activeElement!==input && input.value!==index)input.value=index;
+      }
       if(action==='stop')input.disabled=!busy;
-      if(action==='start')input.disabled=input.disabled||!neurocleStatus?.ready||!neuroclePolicyConfirmed()
+      if(action==='start')input.disabled=input.disabled||!neurocleDeviceMatches()||!neuroclePolicyConfirmed()
         ||state.simulationAgent?.status!=='connected';
       if(action==='load')input.disabled=busy||!neurocleStatus?.apiVersion||!!state.simulationProgress?.running;
       if(action==='results')input.disabled=busy||!neurocleStatus?.runId;
@@ -6950,7 +6980,7 @@
     const runtimeSummaryHtml=loadedModels.length
       ? `<div class="vq43-workspace-card-grid">${loadedModels.map(meta=>{const typeLabel=meta.flowchartStages?.length?'Flowchart':({1:'분류',2:'분할',7:'이상 분류',8:'이상 분할'})[meta.modelType]||meta.modelType;const detail=meta.flowchartStages?.length?meta.flowchartStages.map(stage=>stage.defectLabel).join(' → '):(meta.classes||[]).map(c=>`${c.index}: ${c.name}`).join(' / ');return `<article class="vq43-workspace-position-card ok"><header><strong>${escapeHtml(meta.name||'-')}</strong><span>${escapeHtml(String(typeLabel||'-'))}</span></header><p class="vq43-sim-option-note">${escapeHtml(detail||'클래스 정보 없음')}</p></article>`;}).join('')}</div>`
       : '<p class="vq43-note">감지된 Neuro-R SDK C# API를 사용합니다. Runtime File Load → 정상 클래스·Score 기준 확인 → Simulation Start 순서로 진행하세요. 모델에 저장된 ROI·전처리를 그대로 사용합니다.</p>';
-    const processed=Number(neurocleStatus?.processed||0),total=Number(neurocleStatus?.total||0),rate=total>0?Math.min(100,processed*100/total):0;
+    const {processed,failed,total,attempted,rate}=neurocleProgressCounts();
     const detectedDirDisplay=info.detectedDir||(info.updateRequired?'Agent 업데이트 필요':info.discoveryFailed?'자동 감지 실패':'Agent 연결 후 자동 감지');
     const detectedVerDisplay=info.detectedVer||(info.detectedDir?'모델 로드 후 확인':'-');
     const sdkFallbackHtml=info.connected&&info.supported
@@ -6965,8 +6995,8 @@
           <section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>뉴로클 시뮬레이션</strong><span>Position별 실행용 모델 파일과 검사 이미지 폴더를 설정합니다.</span></div><span class="vq43-sim-local-badge">LOCAL PC</span></div>${simulationPositionToolbar()}<div class="vq43-sim-position-list">${positionRows}</div></section>
           <section class="vq43-sim-panel vq43-sim-output-main"><div class="vq43-sim-panel-head"><div><strong>Output</strong><span>뉴로클 결과의 로컬 저장 위치</span></div></div><div class="vq43-sim-output-row"><input data-neuro-field="outputRoot" value="${escapeHtml(form.outputRoot)}" placeholder="결과 저장 폴더" title="결과 CSV와 Heatmap을 저장할 폴더의 전체 경로입니다."><button type="button" data-neuro-action="output-pick" title="뉴로클 결과 CSV를 저장할 폴더를 지정합니다.">선택</button></div><div class="vq48-output-partition"><label>CSV당 최대 행 수 <input type="number" min="1" max="2147483647" step="1" data-neuro-field="csvMaxRows" value="${form.csvMaxRows}" title="제목 행을 제외한 파일당 최대 데이터 행 수입니다. 기본값은 1,000,000입니다."></label><label class="vq43-sim-check" title="날짜별로 결과 CSV를 나누도록 설정합니다."><input type="checkbox" data-neuro-field="csvSplitByDate" ${form.csvSplitByDate?'checked':''}><span>날짜별로 파일 나누기</span></label><small>제목 행 제외 · 날짜 미확인은 별도 저장</small></div></section>
           <section class="vq43-sim-panel vq43-workspace-panel"><div class="vq43-sim-panel-head"><div><strong>Model Runtime Structure</strong><span>Runtime File Load 완료 후 모델 클래스·Flowchart 구조를 표시합니다.</span></div><button type="button" class="vq43-btn vq43-btn-blue" data-neuro-action="load" title="SDK 연결 모듈을 준비하고 선택 모델의 실제 클래스 정보를 읽습니다.">Runtime File Load</button></div>${runtimeSummaryHtml}</section>
-          <section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>Simulation Status</strong><span>뉴로클 검사 진행 상태 및 결과 작업</span></div><div class="vq43-sim-status-actions"><button type="button" class="vq43-btn" data-neuro-action="results" title="현재 뉴로클 결과를 에이전트에서 집계하여 대시보드에 표시합니다.">결과 보기</button><button type="button" class="vq43-btn" data-neuro-action="history" title="완료된 현재 결과를 검사 이력 DB에 저장합니다.">DB 저장</button><button type="button" class="vq43-btn vq43-btn-red" data-neuro-action="stop" title="진행 중인 뉴로클 작업만 중지합니다.">Stop</button><button type="button" class="vq43-btn vq43-btn-blue" data-neuro-action="start" title="로드된 모델과 확인한 정상 클래스 기준으로 이미지 검사를 시작합니다.">Simulation Start</button></div></div><div class="vq43-sim-progress-head"><strong id="vq43-neurocle-progress-count">${numberText(processed)} / ${numberText(total)}</strong><b id="vq43-neurocle-progress-pct">${rate.toFixed(2)}%</b></div><div class="vq43-sim-progress"><i id="vq43-neurocle-progress-bar" style="width:${rate}%"></i></div><div class="vq43-sim-log" id="vq43-neurocle-progress" role="status"></div></section>
-          <section class="vq43-sim-panel vq43-sim-execution"><div class="vq43-sim-panel-head"><div><strong>Progress Log</strong><span>Local Neurocle 상세 진행상황 · 최대 1,500줄</span></div><div class="vq43-log-controls"><label><input id="vq43-sim-log-autoscroll" type="checkbox" ${state.simulationAutoScroll!==false?'checked':''}> Auto Scroll</label><button type="button" data-vq-action="simulation-log-clear">Clear</button></div></div><div class="vq43-sim-runtime-metrics"><div><span>Elapsed</span><b id="vq43-neuro-elapsed">${formatDuration(neurocleStatus?.elapsedSeconds)}</b></div><div><span>Processed</span><b id="vq43-neuro-processed">${numberText(processed)}</b></div><div><span>Total</span><b id="vq43-neuro-total">${numberText(total)}</b></div><div><span>Stage</span><b id="vq43-neuro-stage">${escapeHtml(neurocleStageLabel(neurocleStatus?.stage))}</b></div></div><div id="vq43-sim-detail-log" class="vq43-sim-detail-log">${state.neurocleLogs.map(simulationLogLineHtml).join('')}</div></section>
+          <section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>Simulation Status</strong><span>뉴로클 검사 진행 상태 및 결과 작업</span></div><div class="vq43-sim-status-actions"><button type="button" class="vq43-btn" data-neuro-action="results" title="현재 뉴로클 결과를 에이전트에서 집계하여 대시보드에 표시합니다.">결과 보기</button><button type="button" class="vq43-btn" data-neuro-action="history" title="완료된 현재 결과를 검사 이력 DB에 저장합니다.">DB 저장</button><button type="button" class="vq43-btn vq43-btn-red" data-neuro-action="stop" title="진행 중인 뉴로클 작업만 중지합니다.">Stop</button><button type="button" class="vq43-btn vq43-btn-blue" data-neuro-action="start" title="로드된 모델과 확인한 정상 클래스 기준으로 이미지 검사를 시작합니다.">Simulation Start</button></div></div><div class="vq43-sim-progress-head"><strong id="vq43-neurocle-progress-count">${numberText(attempted)} / ${numberText(total)}</strong><b id="vq43-neurocle-progress-pct">${rate.toFixed(2)}%</b></div><div class="vq43-sim-progress"><i id="vq43-neurocle-progress-bar" style="width:${rate}%"></i></div><div class="vq43-sim-log" id="vq43-neurocle-progress" role="status"></div></section>
+          <section class="vq43-sim-panel vq43-sim-execution"><div class="vq43-sim-panel-head"><div><strong>Progress Log</strong><span>Local Neurocle 상세 진행상황 · 최대 1,500줄</span></div><div class="vq43-log-controls"><label><input id="vq43-sim-log-autoscroll" type="checkbox" ${state.simulationAutoScroll!==false?'checked':''}> Auto Scroll</label><button type="button" data-vq-action="simulation-log-clear">Clear</button></div></div><div class="vq43-sim-runtime-metrics"><div><span>Elapsed</span><b id="vq43-neuro-elapsed">${formatDuration(neurocleStatus?.elapsedSeconds)}</b></div><div><span>검사 성공</span><b id="vq43-neuro-processed">${numberText(processed)}</b></div><div><span>이미지 오류</span><b id="vq43-neuro-failed">${numberText(failed)}</b></div><div><span>Total</span><b id="vq43-neuro-total">${numberText(total)}</b></div><div><span>Stage</span><b id="vq43-neuro-stage">${escapeHtml(neurocleStageLabel(neurocleStatus?.stage))}</b></div></div><div id="vq43-sim-detail-log" class="vq43-sim-detail-log">${state.neurocleLogs.map(simulationLogLineHtml).join('')}</div></section>
         </main>
         <aside class="vq43-sim-options">
           <div class="vq43-sim-options-head"><div><strong>Simulation Options</strong><span>뉴로클 Runtime 상세 설정</span></div><div><button type="button" data-neuro-action="save" title="뉴로클 설정을 이 브라우저에 저장합니다. VPDL 설정은 변경하지 않습니다.">설정 저장</button></div></div>
@@ -7007,11 +7037,11 @@
   }
   function acceptNeurocleStatus(value) {
     const previous=neurocleStatus;
-    neurocleStatus=value;const key=JSON.stringify({job:value?.jobId||'',models:value?.models||[],apiVersion:value?.apiVersion||'',supportsSdkDiscovery:neurocleSdkInfo().supportsSdkDiscovery,runtimeDirectory:value?.runtimeDirectory||'',sdkVersion:value?.sdkVersion||''}),changed=key!==neurocleStatusRenderKey;neurocleStatusRenderKey=key;
+    neurocleStatus=value;const key=JSON.stringify({job:value?.jobId||'',models:value?.models||[],runtime:value?.runtime,apiVersion:value?.apiVersion||'',supportsSdkDiscovery:neurocleSdkInfo().supportsSdkDiscovery,runtimeDirectory:value?.runtimeDirectory||'',sdkVersion:value?.sdkVersion||''}),changed=key!==neurocleStatusRenderKey;neurocleStatusRenderKey=key;
     if(state.page==='simulation'&&state.simulationMode==='neurocle'&&changed)renderNeurocleSimulation();
     updateNeurocleConnectionDom();
     if(value.stage&&value.stage!=='idle'&&(value.stage!==previous?.stage||value.jobId!==previous?.jobId)){
-      const count=value.total?(' · '+numberText(value.processed||0)+' / '+numberText(value.total)):'';
+      const count=value.total?(' · '+numberText(neurocleProgressCounts().attempted)+' / '+numberText(value.total)):'';
       appendSimulationLog({level:value.error?'ERROR':'INFO',message:value.error||neurocleStageLabel(value.stage)+count},'neurocle');
     }
     if(!value.runId||!['running','completed','cancelled','failed'].includes(value.stage))return;
@@ -7040,6 +7070,7 @@
         if(state.remoteAnalysis?.runId===runId)state.remoteAnalysis.saved=true;state.historyLoaded=false;showToast('뉴로클 결과를 검사 이력 DB에 저장했습니다.');return;
       }
       if(action==='start'){
+        if(!neurocleDeviceMatches())throw new Error('선택 장치로 모델을 다시 로드하세요.');
         if(!neuroclePolicyConfirmed())throw new Error('활성 Position의 모든 모델 판정 기준을 확인하세요.');
         await refreshActualNgFolders(true,false);
       }
@@ -7051,7 +7082,7 @@
         neurocleActiveRunId='';
         neurocleStartJobId=result.jobId||'';
       }
-      acceptNeurocleStatus({...neurocleStatus,...result,stage:action==='load'?'compiling':'scanning',error:''});
+      acceptNeurocleStatus({...neurocleStatus,...result,...(action==='load'?{ready:false,busy:true,models:[]} : {}),stage:action==='load'?'compiling':'scanning',error:''});
       await pollSimulationAgentStatus();
     }catch(error){showToast(`뉴로클: ${error.message}`,true);}
   }
@@ -7451,10 +7482,21 @@
     return `${(bytes/1024**2).toFixed(1)} MB`;
   }
 
+
+  function startModalSession() {
+    state.agentViewerRequest++;
+    state.toolNgViewer = null;
+    state.modalImageView = 'source';
+    state.modalOverlayTool = null;
+    state.modalOverlayPath = '';
+    resetModalView();
+  }
+
   function resetModalView() {
     state.modalZoom = 1;
     state.modalPanX = 0;
     state.modalPanY = 0;
+    state.modalPanAnchor = null;
     state.modalDragging = false;
     applyModalTransform();
   }
@@ -7466,16 +7508,38 @@
     if (indicator) indicator.textContent = `${Math.round(state.modalZoom * 100)}%`;
   }
 
+  function modalImageFitSize(image) {
+    if (!image.naturalWidth || !image.naturalHeight) return null;
+    const fit = Math.min(image.clientWidth / image.naturalWidth, image.clientHeight / image.naturalHeight);
+    if (!fit) return null;
+    return {width:fit * image.naturalWidth, height:fit * image.naturalHeight};
+  }
+
   function bindModalImageControls() {
     const viewport = $('#vq43-modal-viewport');
     const image = $('#vq43-modal-zoom-image');
     if (!viewport || !image) return;
+    // Track the viewport center in fitted-image coordinates across different aspect ratios.
+    function rememberAnchor() {
+      const size = modalImageFitSize(image);
+      if (size) state.modalPanAnchor = {x:state.modalPanX / size.width, y:state.modalPanY / size.height};
+    }
+    const restoreAnchor = () => {
+      if (!image.isConnected || !state.modalPanAnchor) return;
+      const size = modalImageFitSize(image);
+      if (!size) return;
+      state.modalPanX = Math.round(state.modalPanAnchor.x * size.width);
+      state.modalPanY = Math.round(state.modalPanAnchor.y * size.height);
+      applyModalTransform();
+    };
+    image.addEventListener('load', restoreAnchor);
+    if (image.complete) restoreAnchor();
     viewport.addEventListener('wheel', (event) => {
       event.preventDefault();
       const previous = state.modalZoom;
       const factor = event.deltaY < 0 ? 1.16 : 1 / 1.16;
       state.modalZoom = Math.max(1, Math.min(8, previous * factor));
-      if (state.modalZoom === 1) { state.modalPanX = 0; state.modalPanY = 0; }
+      if (state.modalZoom === 1) { state.modalPanX = 0; state.modalPanY = 0; state.modalPanAnchor = null; }
       applyModalTransform();
     }, { passive: false });
     viewport.addEventListener('pointerdown', (event) => {
@@ -7490,6 +7554,7 @@
       if (!state.modalDragging) return;
       state.modalPanX = event.clientX - state.modalDragStartX;
       state.modalPanY = event.clientY - state.modalDragStartY;
+      rememberAnchor();
       applyModalTransform();
     });
     const endDrag = (event) => {
@@ -7509,7 +7574,7 @@
     return {key:`tool-ng:${row.imageId??index}`,cellId:row.cellId,position:viewer.position,
       label:`${viewer.tool} NG · ${viewer.date||'전체 날짜'} · Threshold ${viewer.threshold.toFixed(2)}`,
       record:{cellId:row.cellId,position:viewer.position,tools,sourceRows:[source],totalResult:row.totalResult},
-      images:[{fullPath:path,relativePath:path,name:path.split(/[\\/]/).pop(),agentPath:true}],overlayImages:overlayImagesForRecord({tools})};
+      images:csvImagesForRecord({sourceRows:[source]}),overlayImages:overlayImagesForRecord({tools})};
   }
 
   async function loadToolNgViewerPage(viewer, direction=0) {
@@ -7532,13 +7597,14 @@
       viewer.page=page;
       state.modalSequence=page.records.map((row,index)=>toolNgViewerItem(row,viewer,viewer.offset+index));
       state.modalSequenceKind='Tool NG';state.modalSequenceIndex=direction<0?state.modalSequence.length-1:0;
-      state.modalItem=state.modalSequence[state.modalSequenceIndex];state.modalMissKey=null;state.modalIndex=0;state.modalImageView='source';state.modalOverlayPath='';
-      resetModalView();renderModal();
+      state.modalItem=state.modalSequence[state.modalSequenceIndex];state.modalMissKey=null;state.modalIndex=0;
+      renderModal();
     }catch(error){if(state.toolNgViewer===viewer)showToast(error.message,true);}
     finally{viewer.loading=false;}
   }
 
   async function openToolNgViewer(position,tool) {
+    startModalSession();
     const viewer={position,tool,date:state.dashboardDate||'',threshold:getThreshold(position,tool),remote:state.remoteAnalysis,offset:0,page:null,loading:false,local:[]};
     state.toolNgViewer=viewer;
     if(!viewer.remote){
@@ -7553,27 +7619,48 @@
     await loadToolNgViewerPage(viewer);
   }
 
-  async function openMissModal(key) {
+  async function openMissModal(key, preserveView = false) {
+    if (!preserveView) startModalSession();
     state.toolNgViewer=null;
     const model = state.page === 'main' ? state.dashboardModel : state.model;
     const misses = (model?.misses || []).filter((item) => item.position === state.selectedMissPosition);
     const miss = misses.find((item) => item.key === key);
     if (!miss) return;
+    const request=++state.agentViewerRequest;
     if(state.remoteAnalysis&&!miss.hydrated){
-      const request=state.agentViewerRequest=(state.agentViewerRequest||0)+1;
       try{await hydrateAgentMiss(miss);}catch(error){showToast(error.message,true);return;}
       if(request!==state.agentViewerRequest)return;
     }
     state.modalMissKey = key;
-    state.modalSequence = misses.map((item) => ({ ...item, images:item.images.some(image=>!image.csvOnly) ? item.images.filter(image=>!image.csvOnly) : csvImagesForRecord(item.record), overlayImages:overlayImagesForRecord(item.record), label:'Missed Actual NG' }));
+    state.modalSequence = misses.map((item) => ({ ...item, images:missViewerImages(item), overlayImages:overlayImagesForRecord(item.record), label:'Missed Actual NG' }));
     state.modalSequenceIndex = state.modalSequence.findIndex((item) => item.key === key);
     state.modalSequenceKind = '미검';
     state.modalItem = state.modalSequence[state.modalSequenceIndex];
     state.modalIndex = 0;
-    state.modalImageView = 'source';
-    state.modalOverlayPath = '';
-    resetModalView();
     renderModal();
+  }
+
+  function missViewerImages(item) {
+    const rows = item.record?.sourceRows || [];
+    const actual = item.images.filter(image => !image.csvOnly);
+    const csv = csvImagesForRecord(item.record);
+    const images = actual.length ? [...actual, ...csv.filter(image => image.viewKind === 'crop')] : csv;
+    if (!rows.length) return images;
+    const byPath = new Map(), byName = new Map();
+    const remember = (map, key, row) => {
+      if (key && map.get(key) !== row) map.set(key, map.has(key) ? null : row);
+    };
+    for (const row of rows) {
+      for (const file of csvImagesForRecord({sourceRows:[row]})) {
+        remember(byPath, viewerImagePathKey(file), row);
+        remember(byName, viewerImageBaseName(file), row);
+      }
+    }
+    return images.map(image => {
+      const path = viewerImagePathKey(image);
+      const row = byPath.has(path) ? byPath.get(path) : byName.get(viewerImageBaseName(image));
+      return {...image, observation:row, observationOverlays:row ? overlayImagesForRecord(row) : []};
+    });
   }
 
   function viewerImagePathKey(image) {
@@ -7654,11 +7741,12 @@
   }
 
   async function openScorePointImage(pointKey, options = {}) {
+    if (!options.preserveView) startModalSession();
     state.toolNgViewer=null;
     const point = state.analysisPointMap.get(pointKey);
     if (!point) return;
+    const request=++state.agentViewerRequest;
     if(state.remoteAnalysis&&!point.hydrated){
-      const request=state.agentViewerRequest=(state.agentViewerRequest||0)+1;
       try{await hydrateAgentScorePoint(point);}catch(error){showToast(error.message,true);return;}
       if(request!==state.agentViewerRequest)return;
     }
@@ -7666,22 +7754,16 @@
     if (!media) return;
     const { record, csvImages, images, overlayImages } = media;
     if (!images.length && !overlayImages.length) return showToast('CSV FullPath, 실제 NG 이미지 또는 Heatmap Overlay가 없습니다.', true);
-    const preserveView = !!options.preserveView;
-    const previousView = state.modalImageView;
-    const previousOverlay = state.modalItem?.overlayImages?.find((item) => item.fullPath === state.modalOverlayPath);
     const pointIndex = state.analysisPoints.findIndex((candidate) => candidate.key === point.key);
     const modalKey = `score:${point.key}`;
     state.modalMissKey = null;
+    state.modalSequenceKind = '';
+    state.modalSequenceIndex = -1;
+    state.modalSequence = [];
     state.modalItem = { key:modalKey, scorePointKey:point.key, scorePointIndex:pointIndex, cellId: point.cellId, position: point.position, record, images, overlayImages, label: csvImages.length ? '검사 원본 이미지' : 'Actual NG Image' };
     state.modalIndex = 0;
-    state.modalImageView = preserveView && previousView === 'crop' && images.some((image) => image.viewKind === 'crop') ? 'crop' : 'source';
-    const matchingOverlay = preserveView && previousOverlay
-      ? overlayImages.find((overlay) => overlay.toolName === previousOverlay.toolName)
-      : null;
-    state.modalOverlayPath = matchingOverlay?.fullPath || (images.length ? '' : (overlayImages[0]?.fullPath || ''));
-    if (!preserveView) resetModalView();
     renderModal();
-    if (!overlayImages.length) hydrateModalOverlaysFromHistory(record, modalKey);
+    if (!overlayImages.length) hydrateModalOverlaysFromHistory(record, state.modalItem);
   }
 
   function csvImagesForRecord(record) {
@@ -7744,9 +7826,19 @@
     return `${root}\\${parts.slice(sourceIndex + 1).join('\\')}`;
   }
 
-  function modalImagesForView(miss, view = state.modalImageView) {
+  function modalImagesForView(miss, view) {
+    const preferred = view ?? state.modalImageView;
     const images = Array.isArray(miss?.images) ? miss.images : [];
-    return images.filter((image) => view === 'crop' ? image?.viewKind === 'crop' : image?.viewKind !== 'crop');
+    const filtered = images.filter((image) => preferred === 'crop' ? image?.viewKind === 'crop' : image?.viewKind !== 'crop');
+    if (view !== undefined) return filtered;
+    if (preferred === 'crop' && filtered.some(image => image.observation)) {
+      const sources = images.filter(image => image.viewKind !== 'crop');
+      const crops = new Map(filtered.filter(image => image.observation).map(image => [image.observation,image]));
+      const paired = sources.map(image => crops.get(image.observation) || image);
+      const used = new Set(paired);
+      return paired.concat(filtered.filter(image => !used.has(image)));
+    }
+    return filtered.length ? filtered : images;
   }
 
   function overlayImagesForRecord(record) {
@@ -7760,7 +7852,7 @@
       return { fullPath, relativePath:fullPath, name:`${toolName} Heatmap Overlay`, kind:'Heatmap Overlay', toolName };
     }).filter(Boolean);
   }
-  async function hydrateModalOverlaysFromHistory(record, modalKey) {
+  async function hydrateModalOverlaysFromHistory(record, modalItem) {
     const image = csvImagesForRecord(record)[0];
     const fullPath = image?.historyLookupPath || image?.fullPath || '';
     if (!fullPath) return;
@@ -7771,7 +7863,7 @@
         method:'POST', timeout:30000,
         body:{ positionDefinitions:positionDefinitions(), fullPath, position:record.position || '', workspaceKey:source?.workspaceKey || '', fromDate:captureDate, toDate:captureDate, sourceTypes:PERSISTED_HISTORY_SOURCE_TYPES, page:1, pageSize:10 }
       });
-      if (!data?.ok || state.modalItem?.key !== modalKey) return;
+      if (!data?.ok || state.modalItem !== modalItem) return;
       const item = (data.items || []).find((candidate) => {
         if (String(candidate.fullPath || '').toLowerCase() !== fullPath.toLowerCase()) return false;
         // Same path can have results from several Workspaces/runs. Never attach a different observation's overlay.
@@ -7793,10 +7885,10 @@
   }
 
 
-  function modalImageSwitcherHtml(sourceImages, cropImages, overlayImages, selectedOverlay) {
+  function modalImageSwitcherHtml(sourceImages, cropImages, overlayImages, selectedOverlay, baseImage) {
     if (!sourceImages.length && !cropImages.length && !overlayImages.length) return '';
-    const original = '<button type="button" data-vq-action="modal-original-image" class="' + (!selectedOverlay && state.modalImageView === 'source' ? 'active' : '') + '" ' + (sourceImages.length ? '' : 'disabled') + '>원본</button>';
-    const crop = cropImages.length ? '<button type="button" data-vq-action="modal-crop-image" class="' + (!selectedOverlay && state.modalImageView === 'crop' ? 'active' : '') + '">Crop</button>' : '';
+    const original = '<button type="button" data-vq-action="modal-original-image" class="' + (!selectedOverlay && baseImage && baseImage.viewKind !== 'crop' ? 'active' : '') + '" ' + (sourceImages.length ? '' : 'disabled') + '>원본</button>';
+    const crop = cropImages.length ? '<button type="button" data-vq-action="modal-crop-image" class="' + (!selectedOverlay && baseImage?.viewKind === 'crop' ? 'active' : '') + '">Crop</button>' : '';
     const overlays = overlayImages.map((overlay) => '<button type="button" data-vq-action="modal-overlay-image" data-vq-modal-overlay="' + escapeHtml(overlay.fullPath) + '" class="' + (selectedOverlay?.fullPath === overlay.fullPath ? 'active' : '') + '">' + escapeHtml(overlay.toolName || 'Tool') + ' Heatmap</button>').join('');
     return '<div class="vq43-modal-image-switcher">' + original + crop + overlays + '</div>';
   }
@@ -7806,25 +7898,31 @@
     const miss = state.modalItem;
     if (!miss) return closeModal();
     if (state.modalUrl?.startsWith('blob:')) URL.revokeObjectURL(state.modalUrl);
-    const overlayImages = Array.isArray(miss.overlayImages) ? miss.overlayImages : [];
-    const selectedOverlay = overlayImages.find((candidate) => candidate.fullPath === state.modalOverlayPath);
+    state.modalDragging = false;
+    const baseImages = modalImagesForView(miss);
+    state.modalIndex = Math.max(0, Math.min(Math.max(0, baseImages.length - 1), state.modalIndex));
+    const baseImage = baseImages[state.modalIndex];
+    const overlayImages = (baseImage?.observationOverlays ?? miss.overlayImages ?? []).filter(item => !miss.failedOverlayPaths?.has(item.fullPath));
+    // Only the initial open can choose the first overlay of an overlay-only observation.
+    if (state.modalOverlayTool === null) state.modalOverlayTool = !baseImage && overlayImages[0]?.toolName || '';
+    const selectedOverlay = overlayImages.find(item => item.toolName.toLowerCase() === state.modalOverlayTool.toLowerCase());
+    state.modalOverlayPath = selectedOverlay?.fullPath || '';
     const sourceImages = modalImagesForView(miss, 'source');
     const cropImages = modalImagesForView(miss, 'crop');
-    if (!selectedOverlay && state.modalImageView === 'crop' && !cropImages.length) state.modalImageView = 'source';
-    const displayImages = selectedOverlay ? [selectedOverlay] : modalImagesForView(miss);
-    state.modalIndex = Math.max(0, Math.min(Math.max(0, displayImages.length - 1), state.modalIndex));
-    const image = displayImages[selectedOverlay ? 0 : state.modalIndex];
-    if (!image) return showToast('표시할 이미지가 없습니다.', true);
+    const displayImages = baseImages;
+    const image = selectedOverlay || baseImage;
     const agentImage = !!image?.fullPath && !image?.file;
     const handleImage = !!image?.fileHandle && !image?.file;
     state.modalUrl = image?.file ? URL.createObjectURL(image.file) : '';
     state.modalImageRequestKey = `${Date.now()}-${state.modalIndex}-${Math.random().toString(36).slice(2, 8)}`;
     const modalImageRequestKey = state.modalImageRequestKey;
     const scores = Object.values(miss.record?.tools || {}).map((tool) => `<span class="vq43-score-chip">${escapeHtml(tool.tool)}: <b style="color:${tool.result==='NG'?'#f87171':'#34d399'}">${tool.result}</b> <b>${scoreText(tool.representativeScore ?? tool.score)}</b></span>`).join('');
-    const switcher = modalImageSwitcherHtml(sourceImages, cropImages, overlayImages, selectedOverlay);
+    const availableCrops = baseImage?.observation ? cropImages.filter(crop => crop.observation === baseImage.observation) : cropImages;
+    const switcher = modalImageSwitcherHtml(sourceImages, availableCrops, overlayImages, selectedOverlay, baseImage);
     const heatmapCreate = '';
-    const navigationImages = selectedOverlay ? overlayImages : displayImages;
-    const navigationIndex = selectedOverlay ? Math.max(0, overlayImages.findIndex((candidate) => candidate.fullPath === selectedOverlay.fullPath)) : state.modalIndex;
+    const cycleTools = !!selectedOverlay && !state.modalSequenceKind && !Number.isInteger(miss.scorePointIndex);
+    const navigationImages = cycleTools ? overlayImages : displayImages;
+    const navigationIndex = cycleTools ? Math.max(0, overlayImages.findIndex((candidate) => candidate.fullPath === selectedOverlay.fullPath)) : state.modalIndex;
     const scorePointIndex = Number.isInteger(miss.scorePointIndex) ? miss.scorePointIndex : -1;
     const scorePointCount = scorePointIndex >= 0 ? state.analysisPoints.length : 0;
     const scoreNavigation = scorePointCount > 1 || (scorePointIndex>=0 && state.remoteAnalysis?.scores?.stats.total.count>1);
@@ -7836,18 +7934,25 @@
     const mediaNext = navigationIndex < navigationImages.length - 1;
     const countText = toolViewer ? `${toolViewer.tool} NG 검사 이미지 ${toolViewer.offset+sequenceIndex+1} / ${toolViewer.remote ? toolViewer.offset+sequenceCount+(toolViewer.page.hasMore?"+":String()) : toolViewer.local.length}` : scorePointIndex >= 0
       ? ('Score ' + ((state.remoteAnalysis?.scores?.offset||0) + scorePointIndex + 1) + ' / ' + (state.remoteAnalysis?.scores?.stats.total.count||scorePointCount))
-      : (sequenceNavigation ? `${state.modalSequenceKind} ${sequenceIndex + 1} / ${sequenceCount} · ` : '') + (selectedOverlay ? ('Heatmap ' + (navigationIndex + 1) + ' / ' + overlayImages.length) : ((state.modalIndex+1) + ' / ' + displayImages.length));
+      : (sequenceNavigation ? `${state.modalSequenceKind} ${sequenceIndex + 1} / ${sequenceCount} · ` : '') + (cycleTools ? ('Heatmap ' + (navigationIndex + 1) + ' / ' + overlayImages.length) : (displayImages.length ? ((state.modalIndex+1) + ' / ' + displayImages.length) : (selectedOverlay ? 'Heatmap' : '0 / 0')));
     const showNavigation = scoreNavigation || sequenceNavigation || navigationImages.length > 1;
     const previousDisabled = toolViewer ? (!mediaPrevious && sequenceIndex<=0 && !toolViewer.page.hasPrevious) : scoreNavigation ? scorePointIndex <= 0&&!state.remoteAnalysis?.scores?.offset : (!mediaPrevious && (!sequenceNavigation || sequenceIndex <= 0)&&!state.remoteAnalysis?.missCursors?.length&&!miss.detailCursors?.length);
     const nextDisabled = toolViewer ? (!mediaNext && sequenceIndex>=sequenceCount-1 && !toolViewer.page.hasMore) : scoreNavigation ? scorePointIndex >= scorePointCount - 1&&!state.remoteAnalysis?.scores?.page.hasMore : (!mediaNext && (!sequenceNavigation || sequenceIndex >= sequenceCount - 1)&&!state.remoteAnalysis?.missPage?.hasMore&&!miss.detailPage?.hasMore);
-    const canMoveActualNg = !selectedOverlay && !!image.actualNg && !!image.fileHandle && !!image.rootHandleKey;
+    const canMoveActualNg = !selectedOverlay && !!image?.actualNg && !!image.fileHandle && !!image.rootHandleKey;
     const moveButton = canMoveActualNg ? '<button type="button" class="vq43-modal-delete" data-vq-action="modal-move-delet">이미지 제외</button>' : '';
-    modal.innerHTML = `<div class="vq43-modal-card"><div class="vq43-modal-head"><div><small>${escapeHtml(miss.label || 'Actual NG Image')}</small><strong>${escapeHtml(miss.cellId)} · ${escapeHtml(miss.position)}</strong></div><div class="vq43-modal-head-actions"><button class="vq43-btn" data-vq-action="copy-single-image" title="현재 선택한 이미지 원본 한 장을 저장합니다.">이미지 복사</button>${moveButton}<button class="vq43-close" data-vq-action="close-modal">×</button></div></div>${switcher}${heatmapCreate}<div class="vq43-modal-image" id="vq43-modal-viewport"><div class="vq43-modal-media-layer"><img id="vq43-modal-zoom-image" draggable="false" src="${state.modalUrl}" alt="${escapeHtml(image.file?.name || image.name || image.relativePath)}"></div><div class="vq43-modal-zoom-tools"><span id="vq43-modal-zoom-value">100%</span><button data-vq-action="modal-reset">원위치</button></div><div class="vq43-modal-help">마우스 휠: 확대/축소 · 드래그: 이동 · 더블클릭: 원위치</div></div><div class="vq43-modal-foot"><div class="vq4816-viewer-navigation">${showNavigation?`<button class="vq43-modal-nav prev" data-vq-action="modal-prev" ${previousDisabled?'disabled':''}>‹</button><button class="vq43-modal-nav next" data-vq-action="modal-next" ${nextDisabled?'disabled':''}>›</button>`:''}</div><div class="vq43-modal-path"><span>${escapeHtml(image.relativePath)}</span><b>${countText}</b></div><div class="vq43-modal-scores">${scores}</div></div></div>`;
+    const mediaHtml = image ? `<img id="vq43-modal-zoom-image" draggable="false" ${state.modalUrl ? `src="${state.modalUrl}"` : ''} alt="${escapeHtml(image.file?.name || image.name || image.relativePath)}">` : '<div class="vq43-modal-loading" role="status">선택한 보기로 표시할 이미지가 없습니다.</div>';
+    modal.innerHTML = `<div class="vq43-modal-card"><div class="vq43-modal-head"><div><small>${escapeHtml(miss.label || 'Actual NG Image')}</small><strong>${escapeHtml(miss.cellId)} · ${escapeHtml(miss.position)}</strong></div><div class="vq43-modal-head-actions"><button class="vq43-btn" data-vq-action="copy-single-image" ${image ? '' : 'disabled'} title="현재 선택한 이미지 원본 한 장을 저장합니다.">이미지 복사</button>${moveButton}<button class="vq43-close" data-vq-action="close-modal">×</button></div></div>${switcher}${heatmapCreate}<div class="vq43-modal-image" id="vq43-modal-viewport"><div class="vq43-modal-media-layer">${mediaHtml}</div><div class="vq43-modal-zoom-tools"><span id="vq43-modal-zoom-value">100%</span><button data-vq-action="modal-reset">원위치</button></div><div class="vq43-modal-help">마우스 휠: 확대/축소 · 드래그: 이동 · 더블클릭: 원위치</div></div><div class="vq43-modal-foot"><div class="vq4816-viewer-navigation">${showNavigation?`<button class="vq43-modal-nav prev" data-vq-action="modal-prev" ${previousDisabled?'disabled':''}>‹</button><button class="vq43-modal-nav next" data-vq-action="modal-next" ${nextDisabled?'disabled':''}>›</button>`:''}</div><div class="vq43-modal-path"><span>${escapeHtml(image?.relativePath || '')}</span><b>${countText}</b></div><div class="vq43-modal-scores">${scores}</div></div></div>`;
     modal.querySelector('[data-vq-action="copy-single-image"]')?.addEventListener('click',event=>{event.stopPropagation();copySingleModalImage(image,miss.position,event.currentTarget);});
     modal.classList.add('open');
     applyModalTransform();
     bindModalImageControls();
-    if (agentImage) loadModalImageFromAgent(image, modalImageRequestKey);
+    const fallback = selectedOverlay && (() => {
+      if (state.modalImageRequestKey !== modalImageRequestKey) return;
+      (miss.failedOverlayPaths ||= new Set()).add(selectedOverlay.fullPath);
+      renderModal();
+    });
+    if (fallback) $('#vq43-modal-zoom-image')?.addEventListener('error', fallback, {once:true});
+    if (agentImage) loadModalImageFromAgent(image, modalImageRequestKey, fallback);
     else if (handleImage) loadModalImageFromHandle(image, modalImageRequestKey);
 
     // 모달 버튼은 body 이벤트 위임을 사용하지 않고 직접 연결합니다.
@@ -7890,7 +7995,7 @@
     modal.onclick = (event) => { if (event.target === modal) closeModal(); };
   }
 
-  async function loadModalImageFromAgent(image, requestKey) {
+  async function loadModalImageFromAgent(image, requestKey, fallback) {
     const viewport = $('#vq43-modal-viewport');
     if (!viewport) return;
     const loading = document.createElement('div');
@@ -7909,6 +8014,7 @@
       loading.remove();
     } catch (error) {
       if (state.modalImageRequestKey !== requestKey) return;
+      if (fallback) return fallback();
       loading.classList.add('error');
       loading.textContent = `이미지를 열지 못했습니다: ${error.message || error}`;
     }
@@ -7961,11 +8067,11 @@
       return;
     }
     let movedWithinItem = false;
-    if (state.modalOverlayPath) {
+    if (state.modalOverlayPath && !state.modalSequenceKind) {
       const overlays = Array.isArray(miss.overlayImages) ? miss.overlayImages : [];
       const current = overlays.findIndex((image) => image.fullPath === state.modalOverlayPath);
       const next = Math.max(0, Math.min(overlays.length - 1, current + delta));
-      if (next !== current && overlays[next]?.fullPath) { state.modalOverlayPath = overlays[next].fullPath; movedWithinItem = true; }
+      if (next !== current && overlays[next]?.fullPath) { state.modalOverlayTool = overlays[next].toolName; movedWithinItem = true; }
     } else {
       const images = modalImagesForView(miss);
       const next = Math.max(0, Math.min(images.length - 1, state.modalIndex + delta));
@@ -7990,20 +8096,22 @@
     }
     if(state.remoteAnalysis&&state.modalSequenceKind==='미검'){
       if(state.remoteAnalysis.missLoading)return true;
+      const activeItem=state.modalItem;
       const item=(state.dashboardModel||state.model).misses.find(m=>m.key===state.modalMissKey);
       const cursors=item?.detailCursors||[];
       if(item&&!item.images.some(image=>!image.csvOnly)&&((delta>0&&item.detailPage?.hasMore)||(delta<0&&cursors.length))){
         state.remoteAnalysis.missLoading=true;
         const cursor=delta>0?item.detailPage.nextImageId:cursors.at(-1);
         const nextCursors=delta>0?[...cursors,item.detailCursor]:cursors.slice(0,-1);
-        hydrateAgentMiss(item,cursor).then(async()=>{item.detailCursors=nextCursors;await openMissModal(item.key);if(delta<0){state.modalIndex=Math.max(0,modalImagesForView(state.modalItem).length-1);renderModal();}})
+        hydrateAgentMiss(item,cursor).then(async()=>{if(state.modalItem!==activeItem)return;item.detailCursors=nextCursors;await openMissModal(item.key,true);if(delta<0 && state.modalItem?.key===item.key){state.modalIndex=Math.max(0,modalImagesForView(state.modalItem).length-1);renderModal();}})
           .catch(error=>showToast(error.message,true)).finally(()=>{if(state.remoteAnalysis)state.remoteAnalysis.missLoading=false;});return true;
       }
-      if(next>=0&&next<sequence.length){openMissModal(sequence[next].key);return true;}
+      if(next>=0&&next<sequence.length){openMissModal(sequence[next].key,true);return true;}
       changeAgentMissPage(delta).then(changed=>{
+        if(state.modalItem!==activeItem)return;
         if(!changed){showModalBoundary(delta);return;}
         const rows=(state.dashboardModel||state.model).misses;
-        const item=delta<0?rows.at(-1):rows[0];if(item)openMissModal(item.key);
+        const item=delta<0?rows.at(-1):rows[0];if(item)openMissModal(item.key,true);
       });return true;
     }
     if (!delta || current < 0 || next < 0 || next >= sequence.length) return false;
@@ -8011,10 +8119,6 @@
     state.modalItem = sequence[next];
     state.modalMissKey = state.modalSequenceKind === '미검' ? state.modalItem.key : null;
     state.modalIndex = 0;
-    state.modalImageView = 'source';
-    const sourceImages = modalImagesForView(state.modalItem, 'source');
-    state.modalOverlayPath = sourceImages.length ? '' : (state.modalItem.overlayImages?.[0]?.fullPath || '');
-    resetModalView();
     renderModal();
     return true;
   }
@@ -8033,31 +8137,37 @@
     if(state.remoteAnalysis){
       const remote=state.remoteAnalysis,view=remote.scores;
       if((delta>0&&view?.page.hasMore)||(delta<0&&view?.offset>0)){
-        changeAgentScorePage(delta).then(()=>{const point=delta<0?state.analysisPoints.at(-1):state.analysisPoints[0];if(point)openScorePointImage(point.key,{preserveView:true});});return;
+        const activeItem=state.modalItem;
+        changeAgentScorePage(delta).then(changed=>{if(!changed||state.modalItem!==activeItem)return;const point=delta<0?state.analysisPoints.at(-1):state.analysisPoints[0];if(point)openScorePointImage(point.key,{preserveView:true});});return;
       }
     }
     showModalBoundary(delta);
   }
 
   function selectModalOriginalImage() {
-    if (!modalImagesForView(state.modalItem, 'source').length) return;
-    state.modalOverlayPath = '';
-    state.modalImageView = 'source';
-    state.modalIndex = 0;
-    renderModal();
+    selectModalBaseImage('source');
   }
 
   function selectModalCropImage() {
-    if (!modalImagesForView(state.modalItem, 'crop').length) return;
-    state.modalOverlayPath = '';
-    state.modalImageView = 'crop';
-    state.modalIndex = 0;
+    selectModalBaseImage('crop');
+  }
+
+  function selectModalBaseImage(view) {
+    if (!modalImagesForView(state.modalItem, view).length) return;
+    const previous = modalImagesForView(state.modalItem)[state.modalIndex];
+    state.modalImageView = view;
+    const images = modalImagesForView(state.modalItem);
+    const paired = previous?.observation && images.findIndex(image => image.observation === previous.observation);
+    state.modalIndex = Number.isInteger(paired) && paired >= 0 ? paired : Math.min(state.modalIndex, images.length - 1);
+    state.modalOverlayTool = '';
     renderModal();
   }
 
   function selectModalOverlayImage(path) {
-    if (!path || !state.modalItem?.overlayImages?.some((image) => image.fullPath === path)) return;
-    state.modalOverlayPath = path;
+    const image = modalImagesForView(state.modalItem)[state.modalIndex];
+    const overlay = (image?.observationOverlays ?? state.modalItem?.overlayImages ?? []).find(item => item.fullPath === path);
+    if (!overlay) return;
+    state.modalOverlayTool = overlay.toolName;
     renderModal();
   }
 
@@ -8172,11 +8282,11 @@
         const misses = (model?.misses || []).filter(item=>item.position===priorItem.position);
         const current = misses.find(item=>item.key===priorItem.key);
         const next = current || nextKeys.map(key=>misses.find(item=>item.key===key)).find(Boolean) || misses[Math.min(priorIndex,misses.length-1)];
-        if (next) { state.selectedMissPosition=next.position; await openMissModal(next.key); if (current) { state.modalIndex=Math.max(0,Math.min(priorImageIndex,modalImagesForView(state.modalItem).length-1));renderModal(); } }
+        if (next) { state.selectedMissPosition=next.position; await openMissModal(next.key,true); if (current) { state.modalIndex=Math.max(0,Math.min(priorImageIndex,modalImagesForView(state.modalItem).length-1));renderModal(); } }
         else closeModal();
       } else if (Number.isInteger(scoreIndex)) {
         const point = state.analysisPoints[Math.min(scoreIndex + 1,state.analysisPoints.length-1)];
-        if (point) openScorePointImage(point.key); else closeModal();
+        if (point) openScorePointImage(point.key, { preserveView:true }); else closeModal();
       } else {
         state.modalItem.images = (state.modalItem.images || []).filter(item=>item.key!==removedKey);
         const remaining = modalImagesForView(state.modalItem);
@@ -8192,6 +8302,8 @@
   }
 
   function closeModal() {
+    state.agentViewerRequest++;
+    state.modalOverlayTool = '';
     state.toolNgViewer=null;
     const modal = $('#vq43-modal');
     modal?.classList.remove('open');
@@ -8210,6 +8322,7 @@
     state.modalZoom = 1;
     state.modalPanX = 0;
     state.modalPanY = 0;
+    state.modalPanAnchor = null;
     state.modalDragging = false;
   }
 
@@ -8421,9 +8534,9 @@
         if (!state.model) state.model = { tools: ['Crack'], records: [], misses: [], detectedActual: new Set() };
         state.model.misses = [miss]; openMissModal(key);
       },
-      openMissSequenceRegression() {
+      openMissSequenceRegression(items) {
         const svg = (label) => new File([`<svg xmlns="http://www.w3.org/2000/svg" width="400" height="240"><text x="20" y="120">${label}</text></svg>`], `${label}.svg`, {type:'image/svg+xml'});
-        const misses = ['MISS-CELL-001','MISS-CELL-002','MISS-CELL-003'].map((cellId, index) => ({
+        const misses = items || ['MISS-CELL-001','MISS-CELL-002','MISS-CELL-003'].map((cellId, index) => ({
           key:`CA(TOP)|${cellId}`, cellId, position:'CA(TOP)',
           images:[{ file:svg(cellId), relativePath:`debug/${cellId}.svg`, viewKind:'source' }],
           record:{ tools:{ Crack:{ tool:'Crack', result:index === 1 ? 'NG' : 'OK', representativeScore:.70 + index / 10 } } }
@@ -8433,8 +8546,8 @@
         state.dashboardModel = { misses };
         openMissModal(misses[0].key);
       },
-      openHistorySequenceRegression() {
-        state.historyData = { items:[
+      openHistorySequenceRegression(items) {
+        state.historyData = { items:items || [
           { imageId:101, cellId:'HISTORY-CELL-001', position:'AN(TOP)', fullPath:'C:\\debug\\history-1.png', processedPath:'', tools:[] },
           { imageId:102, cellId:'HISTORY-CELL-002', position:'AN(TOP)', fullPath:'C:\\debug\\history-2.png', processedPath:'', tools:[] },
           { imageId:103, cellId:'HISTORY-CELL-003', position:'AN(TOP)', fullPath:'C:\\debug\\history-3.png', processedPath:'', tools:[] }
@@ -8463,7 +8576,7 @@
           ],
           overlayImages:[{ file:svg('Crack Heatmap','#7f1d1d'), fullPath:'debug/crack-heatmap.svg', relativePath:'debug/crack-heatmap.svg', name:'Crack Heatmap', toolName:'Crack' },{ file:svg('Welding Heatmap','#78350f'), fullPath:'debug/welding-heatmap.svg', relativePath:'debug/welding-heatmap.svg', name:'Welding Heatmap', toolName:'Welding' }]
         };
-        state.modalIndex = 0; state.modalImageView = 'source'; state.modalOverlayPath = ''; resetModalView(); renderModal();
+        state.modalSequenceKind = ''; state.modalIndex = 0; startModalSession(); renderModal();
       },
       openScoreViewerRegression() {
         const svg = (label, color) => new File([`<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="2600"><rect width="100%" height="100%" fill="${color}"/><text x="50%" y="50%" fill="white" font-size="72" text-anchor="middle">${label}</text></svg>`], `${label}.svg`, {type:'image/svg+xml'});

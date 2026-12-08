@@ -45,6 +45,7 @@ test('live analysis refresh waits until an active click completes', async ({ pag
 test('score viewer shows one merged source and follows graph order with heatmap and zoom preserved', async ({ page }) => {
   await page.setViewportSize({ width:1920, height:1080 });
   await open(page);
+  await page.route('**/api/image/preview',route=>route.fulfill({json:{ok:true,dataUrl:'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22400%22 height=%22200%22/%3E'}}));
   const seeded = await page.evaluate(() => window.__VISIONQC_DEBUG__.openScoreViewerRegression());
   expect(seeded.points).toBe(3);
   expect(seeded.images).toBe(1);

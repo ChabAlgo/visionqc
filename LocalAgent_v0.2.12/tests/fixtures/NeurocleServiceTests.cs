@@ -15,11 +15,33 @@ internal static class NeurocleServiceTests
  static Dictionary<string,object> Map(object value){return Json.Deserialize<Dictionary<string,object>>(Json.Serialize(value));}
  static Dictionary<string,object> Wait(){var sw=Stopwatch.StartNew();while(sw.Elapsed.TotalSeconds<60){var status=Map(Call("Status"));if(!(bool)status["busy"])return status;Thread.Sleep(25);}throw new Exception("fixture timed out");}
  static void Assert(bool value,string message){if(!value)throw new Exception(message);}
+ // This process's Agent diagnostics log, redirected into the fixture folder.
+ static string LogPath;
+ static List<string> LogLines(){using(var stream=new FileStream(LogPath,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))using(var reader=new StreamReader(stream,Encoding.UTF8))return reader.ReadToEnd().Split('\n').ToList();}
+ // Reads a saved history value through the SQLite provider the Agent already loaded (no extra test reference).
+ static object Scalar(string database,string sql)
+ {
+  var type=AppDomain.CurrentDomain.GetAssemblies().Select(a=>a.GetType("System.Data.SQLite.SQLiteConnection",false)).First(t=>t!=null);
+  var connectionApi=type.GetInterface("System.Data.IDbConnection");
+  var connection=(IDisposable)Activator.CreateInstance(type,"Data Source="+database+";Version=3;");
+  try
+  {
+   connectionApi.GetMethod("Open").Invoke(connection,null);
+   var command=connectionApi.GetMethod("CreateCommand").Invoke(connection,null);
+   var commandApi=command.GetType().GetInterface("System.Data.IDbCommand");
+   commandApi.GetProperty("CommandText").SetValue(command,sql,null);
+   try{return commandApi.GetMethod("ExecuteScalar").Invoke(command,null);}finally{((IDisposable)command).Dispose();}
+  }
+  finally{connection.Dispose();}
+ }
  static void Main(string[] args)
  {try{Run(args);}catch(Exception ex){Console.WriteLine("FAIL TYPE: "+ex.GetType().FullName);Console.WriteLine("FAIL MESSAGE: "+ex.Message);File.WriteAllText(Path.Combine(args[0],"failure.txt"),ex.GetType().FullName+"\n"+ex.Message+"\n"+ex.StackTrace);Environment.ExitCode=1;}}
  static void Run(string[] args)
  {
   string root=Path.GetFullPath(args[0]);Directory.CreateDirectory(root);var assembly=Assembly.LoadFrom(Path.GetFullPath(args[1]));Type=assembly.GetType("VisionQC.LocalAgent.Services.NeurocleService",true);
+  assembly.GetType("VisionQC.LocalAgent.Services.AgentDiagnostics",true).GetMethod("Initialize",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,new object[]{root,"neurocle-test","fixture"});
+  LogPath=Path.Combine(root,"logs","agent-neurocle-test-"+Process.GetCurrentProcess().Id+".log");
+  Assert(File.Exists(LogPath),"diagnostics log redirected to the fixture folder");
   Service=Activator.CreateInstance(Type,BindingFlags.Instance|BindingFlags.NonPublic,null,new object[]{Path.Combine(root,"data")},null);
   try
   {
@@ -58,6 +80,7 @@ internal static class NeurocleServiceTests
    var invalidStatus=Wait();
    Assert((string)invalidStatus["stage"]=="failed"&&(string)invalidStatus["runtimeDirectory"]==sdk,
        "failed manual SDK does not replace the available autodetected SDK");
+   Assert(LogLines().Any(line=>line.Contains("NEUROCLE_LOAD_FAILED | Device=cpu:0 | FP16=False | Models=4 | Phase=compile")),"load failure before any SDK call is logged with the selected device and phase");
    Assert((bool)Map(Call("Begin",body.Replace(Json.Serialize(sdk),"\u0022\u0022"),false))["ok"]&&(bool)Wait()["ready"],"automatic SDK still loads after manual failure");
    Assert(!(bool)Map(Call("Begin",body.Replace("\"policyConfirmed\":true","\"policyConfirmed\":false"),true))["ok"],"policy must be confirmed");
    Assert((bool)Map(Call("Begin",body,true))["ok"],"simulation accepted");var done=Wait();Assert((string)done["stage"]=="completed","simulation failed: "+done["error"]);
@@ -101,16 +124,24 @@ internal static class NeurocleServiceTests
    Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT","1");
    Assert((bool)Map(Call("Begin",body,false))["ok"],"crash load accepted");var failed=Wait();Assert((string)failed["stage"]=="failed"&&failed["error"].ToString().Contains("255"),"native exit surfaces exit code");
    Assert(!(bool)failed["ready"]&&!(bool)failed["busy"],"Agent survives native exit and can retry");
+   // The selected device is on record before the SDK call, and the failure names the phase it reached.
+   var loadLog=LogLines();int loadStart=loadLog.FindLastIndex(line=>line.Contains("NEUROCLE_LOAD_START"));
+   Assert(loadStart>=0&&loadLog[loadStart].Contains("NEUROCLE_LOAD_START | Device=cpu:0 | FP16=False | Models=4 | Flowchart=False")&&
+    loadLog.Skip(loadStart).Any(line=>line.Contains("NEUROCLE_LOAD_FAILED | Device=cpu:0 | FP16=False | Models=4 | Phase=sdk-load | WorkerFailure:")&&line.Contains("255")),
+    "native load exit is logged with the selected device and the SDK load phase");
    Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT",null);Assert((bool)Map(Call("Begin",body,false))["ok"],"retry after crash");Assert((bool)Wait()["ready"],"retry recovers");
    Assert((bool)Map(Call("Begin",body.Replace(Json.Serialize(model),Json.Serialize(flowchart)),false))["ok"],"partial SDK load request accepted");
    var incompatible=Wait();
    Assert((string)incompatible["stage"]=="failed"&&incompatible["error"].ToString().Contains("FlowchartV2"),"partial SDK reports Flowchart incompatibility");
    Assert((bool)Map(Call("Begin",body,false))["ok"]&&(bool)Wait()["ready"],"standalone model works after incompatible Flowchart");
+   VerifyImageFailures(assembly,root,sdk,model,output);
    File.Copy(args[2],bindingPath,true);
    File.AppendAllText(bindingPath,File.ReadAllText(args[3]));
    // Blank browser path: load and run both resolve the detected SDK on the server.
    VerifyFlowchart(assembly,root,"",output,flowchart);
    VerifyCamRoi(root,output,flowchart,bindingPath,args[2],args[3]);
+   VerifyCamUnavailable(assembly,root,output,flowchart);
+   VerifyMissingCamFile(root);
    if(args.Length>4)
    {
     var actual=new {runtimeDirectory=args[4],device="cpu",deviceIndex=0,channels=3,thresholdFlag=true,positions=new[]{new {key="sample",name="SAMPLE",models=new[]{new {id="sample",name="SDK sample",path=Path.Combine(args[4],"NRT_Example_4","example_data","cls_ex_model.net")}}}}};
@@ -130,6 +161,208 @@ internal static class NeurocleServiceTests
  }
 
  static object Create(Type type,params object[] values){return Activator.CreateInstance(type,BindingFlags.Instance|BindingFlags.NonPublic,null,values,null);}
+
+ static string PredictorConfig(string sdk,string output,string model,string images,double scale)
+ {
+  return Json.Serialize(new {runtimeDirectory=sdk,device="cpu",deviceIndex=0,channels=3,thresholdFlag=true,outputRoot=output,positions=new[]{
+   new {key="img",name="IMG",imageRoots=new[]{images},models=new[]{new {id="img/a",name="A",path=model,okClasses=new[]{0},scoreScale=scale,policyConfirmed=true}}}}});
+ }
+ static string Images(string root,string name,params string[] files)
+ {
+  string folder=Path.Combine(root,"image-failures",name);Directory.CreateDirectory(folder);
+  foreach(string file in files)File.WriteAllText(Path.Combine(folder,file),"SYNTHETIC IMAGE");
+  return folder;
+ }
+ static Dictionary<string,object> Load(string config,string label)
+ {
+  Assert((bool)Map(Call("Begin",config,false))["ok"],label+": load accepted");
+  var status=Wait();Assert((bool)status["ready"],label+": load "+status["error"]);return status;
+ }
+ static Dictionary<string,object> Simulate(string config,string label)
+ {
+  var started=Map(Call("Begin",config,true));Assert((bool)started["ok"],label+": start without reload "+(started.ContainsKey("error")?started["error"]:""));return Wait();
+ }
+ static List<string> Rows(Dictionary<string,object> status)
+ {
+  return ((System.Collections.ArrayList)status["outputFiles"]).Cast<string>().SelectMany(path=>File.ReadLines(path).Skip(1)).ToList();
+ }
+ static List<Dictionary<string,object>> Failures(Dictionary<string,object> status)
+ {
+  return ((System.Collections.ArrayList)status["failures"]).Cast<Dictionary<string,object>>().ToList();
+ }
+ static void Counts(Dictionary<string,object> status,string stage,string kind,long total,long processed,long failed,bool ready,string label)
+ {
+  string seen=status["stage"]+"/"+status["errorKind"]+" total="+status["total"]+" processed="+status["processed"]+" failed="+status["failed"]+" ready="+status["ready"]+" error="+status["error"];
+  Assert((string)status["stage"]==stage&&(string)status["errorKind"]==kind&&Convert.ToInt64(status["total"])==total&&Convert.ToInt64(status["processed"])==processed&&
+   Convert.ToInt64(status["failed"])==failed&&(bool)status["ready"]==ready,label+": "+seen);
+  Assert(Rows(status).Count==processed,label+": CSV rows equal processed images");
+ }
+
+ // Recoverable per-image failures between valid images: first, middle and last positions in the queue.
+ static void VerifyImageFailures(Assembly assembly,string root,string sdk,string model,string output)
+ {
+  string mixed=Images(root,"mixed","a01_first_badinput.png","a02_ok.png","a03_sdkfail.png","a04_ng.png","a05_unconfirmed.png","a06_ok.png","a07_last_badinput.png");
+  string config=PredictorConfig(sdk,output,model,mixed,1);
+  var loaded=Load(config,"image failures");
+  var runtime=(Dictionary<string,object>)loaded["runtime"];
+  Assert(runtime!=null&&(string)runtime["device"]=="cpu"&&Convert.ToInt32(runtime["deviceIndex"])==0&&((System.Collections.ArrayList)runtime["models"]).Count==1,"status reports the loaded runtime device and models");
+  Assert(((System.Collections.ArrayList)loaded["capabilities"]).Contains("imageFailures"),"capability advertised");
+  var done=Simulate(config,"mixed");
+  Counts(done,"completed","",7,3,4,true,"mixed run continues past per-image failures");
+  Assert((string)done["error"]==""&&done["warning"].ToString().Contains("4"),"completed run reports failures as a warning, not an error");
+  var failures=Failures(done);
+  Assert(string.Join(",",failures.Select(f=>f["kind"]))=="input,sdk,result,input","failure kinds by phase: "+string.Join(",",failures.Select(f=>f["kind"])));
+  Assert((string)failures[0]["fileName"]=="a01_first_badinput.png"&&(string)failures[3]["fileName"]=="a07_last_badinput.png"&&failures.All(f=>f["position"].ToString()=="IMG"),"first and last images can fail");
+  Assert(failures.All(f=>!f["message"].ToString().Contains("\n")&&f["message"].ToString().Length>0),"failure messages are single line");
+  var rows=Rows(done);
+  Assert(rows.All(r=>!r.Contains("badinput")&&!r.Contains("sdkfail")&&!r.Contains("unconfirmed")),"failed images have no CSV row and no OK/NG");
+  var storeType=assembly.GetType("VisionQC.LocalAgent.Persistence.SqliteRunStore",true);
+  var history=Create(storeType,Path.Combine(root,"failures-history.sqlite"));
+  try
+  {
+   Simulate(config,"mixed again");
+   Assert((string)Map(Call("SaveHistory",history,Json.Serialize(new {runId=(string)Map(Call("Status"))["runId"],decision="save"})))["historyDecision"]=="saved","completed run with failures can be saved");
+   var stored=StoredTools(storeType,history);
+   Assert(string.Join(",",stored.Keys.OrderBy(k=>k))=="a02_ok,a04_ng,a06_ok"&&stored["a04_ng"]=="SYNTHETIC TEST MODEL=NG"&&stored["a02_ok"]=="SYNTHETIC TEST MODEL=OK","history holds only successful images");
+  }
+  finally{((IDisposable)history).Dispose();}
+  // Valid images keep the exact rows of a run without failures.
+  string clean=Images(root,"clean","a02_ok.png","a04_ng.png","a06_ok.png");
+  var reference=Simulate(PredictorConfig(sdk,output,model,clean,1),"clean reference");
+  Counts(reference,"completed","",3,3,0,true,"clean reference");
+  Assert(Failures(reference).Count==0&&(string)reference["warning"]=="","clean run resets failure state");
+  Assert(string.Join("\n",rows)==string.Join("\n",Rows(reference)).Replace(clean.Replace("\\","\\\\"),mixed.Replace("\\","\\\\")).Replace(clean,mixed),"valid image rows are identical with and without failures");
+  // No streak limit: 40 corrupt files in a row (more than the old 32 stop) are each logged and skipped,
+  // the valid file after them still gets its row, and the runtime stays loaded.
+  var streak=new List<string>{"b00_ok.png","b99_ok.png"};for(int i=1;i<=40;i++)streak.Add("b"+i.ToString("00")+"_badinput.png");
+  string streakImages=Images(root,"streak",streak.ToArray());
+  var continued=Simulate(PredictorConfig(sdk,output,model,streakImages,1),"streak");
+  Counts(continued,"completed","",42,2,40,true,"more than 32 consecutive failures");
+  var streakRows=Rows(continued);
+  Assert(streakRows[0].Contains("b00_ok")&&streakRows[1].Contains("b99_ok"),"results before and after the streak are kept");
+  var recent=Failures(continued);
+  Assert(recent.Count==20&&(string)recent[0]["fileName"]=="b21_badinput.png"&&(string)recent[19]["fileName"]=="b40_badinput.png","status keeps only the most recent failures");
+  Assert(LogLines().Count(line=>line.Contains("NEUROCLE_IMAGE_FAILED")&&line.Contains(streakImages+"\\b"))==40,"every failure in the streak is logged");
+  string warning=(string)continued["warning"];
+  Assert(warning.Contains("40")&&warning.Contains("2"),"warning counts every skipped image: "+warning);
+  string streakDatabase=Path.Combine(root,"streak-history.sqlite");
+  var streakHistory=Create(storeType,streakDatabase);
+  try
+  {
+   string streakRun=(string)continued["runId"];
+   Assert((string)Map(Call("SaveHistory",streakHistory,Json.Serialize(new {runId=streakRun,decision="save"})))["historyDecision"]=="saved","run after a long streak can be saved");
+   Assert((string)Scalar(streakDatabase,"SELECT message FROM runs WHERE run_id='"+streakRun+"'")==warning,"saved history run keeps the failure warning");
+   Assert(string.Join(",",StoredTools(storeType,streakHistory).Keys.OrderBy(k=>k))=="b00_ok,b99_ok","history holds the results before and after the streak");
+  }
+  finally{((IDisposable)streakHistory).Dispose();}
+  // Every image failing on its own is a failed run, but each reply was image-scoped: the healthy runtime stays loaded.
+  string allFail=Images(root,"all-fail","c1_badinput.png","c2_sdkfail.png");
+  Load(PredictorConfig(sdk,output,model,allFail,1),"all fail");
+  var allFailed=Simulate(PredictorConfig(sdk,output,model,allFail,1),"all fail");
+  Counts(allFailed,"failed","images",2,0,2,true,"every image failed");
+  Assert(allFailed["runtime"]!=null&&((System.Collections.ArrayList)allFailed["models"]).Count==1,"runtime stays described as loaded after all images failed");
+  Counts(Simulate(PredictorConfig(sdk,output,model,Images(root,"after-all-fail","c3_ok.png"),1),"after all fail"),"completed","",1,1,0,true,"next run reuses the runtime without reload");
+  // Native death mid-run is terminal: no in-process retry, the in-flight image is named, the earlier row stays.
+  string crash=Images(root,"crash","d1_ok.png","d2_crash.png","d3_ok.png");
+  Load(PredictorConfig(sdk,output,model,crash,1),"crash");
+  var died=Simulate(PredictorConfig(sdk,output,model,crash,1),"crash");
+  Counts(died,"failed","worker",3,1,0,false,"worker exit");
+  Assert(died["error"].ToString().Contains("254")&&died["error"].ToString().Contains("d2_crash"),"worker exit names the exit code and image: "+died["error"]);
+  Load(PredictorConfig(sdk,output,model,crash,1),"reload after crash");
+  // A score scale that does not fit is a setting: stop, keep the runtime, and rerun without reloading.
+  string scale=Images(root,"scale","e1_ok.png","e2_ng.png");
+  Load(PredictorConfig(sdk,output,model,scale,.5),"scale");
+  var misconfigured=Simulate(PredictorConfig(sdk,output,model,scale,.5),"scale");
+  Counts(misconfigured,"failed","config",2,1,0,true,"score scale stops the run");
+  Counts(Simulate(PredictorConfig(sdk,output,model,scale,1),"scale fixed"),"completed","",2,2,0,true,"corrected scale reruns without reload");
+  Assert((bool)Map(Call("Unload"))["ok"],"unload");
+  var unloaded=Map(Call("Status"));
+  Assert(!(bool)unloaded["ready"]&&((System.Collections.ArrayList)unloaded["models"]).Count==0&&unloaded["runtime"]==null,"unload clears loaded models and runtime");
+  Console.WriteLine("PASS: per-image failures (first/middle/last, input/sdk/result), exact valid rows, history, 40-image streak continues and is fully logged, durable warning, all-fail keeps runtime, worker exit, config stop, unload state");
+ }
+
+ // A confirmed stage verdict whose requested CAM is unusable (badcam) or missing (nocam) keeps its row, result and score:
+ // only that overlay is blank, and the run carries a logged, saved CAM warning. A CAM that cannot be written still stops the run.
+ static void VerifyCamUnavailable(Assembly assembly,string root,string output,string flowchart)
+ {
+  string badcam=Path.Combine(root,"badcam.nrfc"),nocam=Path.Combine(root,"nocam.nrfc");File.Copy(flowchart,badcam,true);File.Copy(flowchart,nocam,true);
+  string images=Path.Combine(root,"flowchart-render");Directory.CreateDirectory(images);
+  foreach(string name in new[]{"fixture_all_ok.png","fixture_first_ng.png","fixture_second_ng.png"})File.WriteAllText(Path.Combine(images,name),"SYNTHETIC FLOWCHART IMAGE");
+  string config=Json.Serialize(new {runtimeDirectory="",device="cpu",outputRoot=output,positions=new[]{
+   new {key="tca",name="TCA",imageRoots=new[]{images},models=new[]{new {id="good",name="Good",path=flowchart,policyConfirmed=true},new {id="bad",name="Bad",path=badcam,policyConfirmed=true},new {id="none",name="None",path=nocam,policyConfirmed=true}}}}});
+  string camRoot=Path.Combine(output,"VisionQC_Neurocle_Heatmap");
+  var existing=new HashSet<string>(Directory.EnumerateFiles(camRoot,"*.png",SearchOption.AllDirectories),StringComparer.OrdinalIgnoreCase);
+  Load(config,"CAM unavailable");
+  var done=Simulate(config,"CAM unavailable");
+  Counts(done,"completed","",3,3,0,true,"unavailable CAM keeps every image");
+  Assert(Failures(done).Count==0&&(string)done["error"]=="","unavailable CAM is not an image failure");
+  string warning=(string)done["warning"];
+  Assert(warning.Contains("CAM 4")&&!warning.Contains("이미지"),"warning counts each blank overlay and no skipped image: "+warning);
+  Assert(LogLines().Count(line=>line.Contains("NEUROCLE_CAM_WARNING")&&line.Contains(images+"\\"))==4,"each blank overlay is logged");
+  var written=Directory.EnumerateFiles(camRoot,"*.png",SearchOption.AllDirectories)
+   .Where(path=>!existing.Contains(path)).Select(Path.GetFileName).ToList();
+  Assert(written.Count==2&&written.All(name=>System.Text.RegularExpressions.Regex.IsMatch(name,@"^\d+_0_[01]\.png$")),"only usable CAMs are written: "+string.Join(",",written));
+  var storeType=assembly.GetType("VisionQC.LocalAgent.Persistence.SqliteRunStore",true);
+  string database=Path.Combine(root,"cam-history.sqlite");var history=Create(storeType,database);
+  try
+  {
+   string run=(string)done["runId"];
+   Assert((string)Map(Call("SaveHistory",history,Json.Serialize(new {runId=run,decision="save"})))["historyDecision"]=="saved","run with CAM warnings can be saved");
+   Assert((string)Scalar(database,"SELECT message FROM runs WHERE run_id='"+run+"'")==warning,"saved history run keeps the CAM warning");
+   var found=Map(storeType.GetMethod("Search",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(history,new object[]{null}));
+   var items=((System.Collections.ArrayList)found["items"]).Cast<Dictionary<string,object>>().ToDictionary(item=>Path.GetFileNameWithoutExtension((string)item["fullPath"]),
+    item=>((System.Collections.ArrayList)item["tools"]).Cast<Dictionary<string,object>>().ToDictionary(tool=>(string)tool["tool"]));
+   foreach(var image in new[]{Tuple.Create("fixture_first_ng","Crack"),Tuple.Create("fixture_second_ng","FoilDamage")})
+   foreach(string file in new[]{"fixture","badcam","nocam"})
+   {
+    var tool=items[image.Item1][image.Item2+" ["+file+"]"];
+    Assert((string)tool["result"]=="NG"&&Math.Abs(Convert.ToDouble(tool["score"])-.93)<.000001,image.Item1+"/"+file+": verdict and score kept");
+    Assert(string.IsNullOrEmpty(tool["overlayPath"] as string)==(file!="fixture"),image.Item1+"/"+file+": only the usable CAM has an overlay");
+   }
+  }
+  finally{((IDisposable)history).Dispose();}
+  // A CAM destination that cannot be created is storage, not a CAM warning: the run stops and the runtime stays loaded.
+  string blocked=Path.Combine(root,"blocked-output");Directory.CreateDirectory(blocked);File.WriteAllText(Path.Combine(blocked,"VisionQC_Neurocle_Heatmap"),"not a folder");
+  string single=Json.Serialize(new {runtimeDirectory="",device="cpu",outputRoot=blocked,positions=new[]{
+   new {key="tca",name="TCA",imageRoots=new[]{images},models=new[]{new {id="good",name="Good",path=flowchart,policyConfirmed=true}}}}});
+  Load(single,"CAM storage");
+  var stopped=Simulate(single,"CAM storage");
+  Counts(stopped,"failed","storage",3,1,0,true,"CAM write failure stops the run");
+  Assert(Rows(stopped)[0].Contains("fixture_all_ok")&&(string)stopped["warning"]=="","rows before the write failure stay; no CAM warning is reported");
+  Console.WriteLine("PASS: missing/unusable CAM keeps verdict and score with a blank overlay and durable warning; CAM write failure stays terminal");
+ }
+
+ // A child that reports hasCam=true for a confirmed NG stage but left no file on disk (legacy runner) is the same optional
+ // CAM warning, not an image failure: the Tool row keeps NG and its score, the overlay is blank, and the stage carries the
+ // camError that Simulate logs as NEUROCLE_CAM_WARNING after the write and counts in the saved run warning (see VerifyCamUnavailable).
+ // A CAM reported without being requested is still a protocol (worker) failure.
+ static void VerifyMissingCamFile(string root)
+ {
+  var method=Type.GetMethod("ToolResults",BindingFlags.Static|BindingFlags.NonPublic);
+  Func<string,string,object> nested=(name,value)=>Json.Deserialize(value,Type.GetNestedType(name,BindingFlags.NonPublic));
+  var meta=nested("Metadata",Json.Serialize(new {id="flowchart",name="Sequential",toolNames=new[]{"Crack","FoilDamage"},flowchartStages=new[]{
+   new {modelIndex=0,okIndex=0,defectIndex=1,defectLabel="Crack"},new {modelIndex=1,okIndex=0,defectIndex=1,defectLabel="FoilDamage"}}}));
+  Func<object> prediction=()=>nested("Prediction",Json.Serialize(new {id="flowchart",result="NG",score=.93,rawScore=.93,predictedClass=1,predictedLabel="FoilDamage",flowchartStages=new object[]{
+   new {modelIndex=0,predictedClass=0,predictedLabel="OK",defectProbability=.1,hasCam=false},new {modelIndex=1,predictedClass=1,predictedLabel="FoilDamage",defectProbability=.93,hasCam=true}}}));
+  Func<object,string,List<Dictionary<string,object>>> tools=(value,prefix)=>((System.Collections.IEnumerable)method.Invoke(null,new object[]{meta,value,prefix,0})).Cast<object>().Select(tool=>Map(tool)).ToList();
+  Func<object,Dictionary<string,object>> stage=value=>(Dictionary<string,object>)((System.Collections.ArrayList)Map(value)["flowchartStages"])[1];
+  string folder=Path.Combine(root,"missing-cam");Directory.CreateDirectory(folder);string camPrefix=Path.Combine(folder,"7"),camPath=camPrefix+"_0_1.png";
+  Assert(!File.Exists(camPath),"missing CAM fixture starts without the reported file");
+  var missing=prediction();var rows=tools(missing,camPrefix);
+  Assert(rows.Count==2&&(string)rows[0]["tool"]=="Crack"&&(string)rows[0]["result"]=="OK"&&Math.Abs(Convert.ToDouble(rows[0]["score"])-.1)<.000001,"missing CAM keeps the earlier OK stage");
+  Assert((string)rows[1]["tool"]=="FoilDamage"&&(string)rows[1]["result"]=="NG"&&Math.Abs(Convert.ToDouble(rows[1]["score"])-.93)<.000001,"missing CAM keeps the confirmed NG verdict and score");
+  Assert(rows.All(row=>string.IsNullOrEmpty(row["overlayPath"] as string)),"missing CAM file leaves the overlay blank");
+  var marked=stage(missing);
+  Assert(!(bool)marked["hasCam"]&&!string.IsNullOrEmpty(marked["camError"] as string),"missing CAM file becomes the stage CAM warning: "+Json.Serialize(marked));
+  // Control: the same reply with the file present keeps its overlay and no warning.
+  File.WriteAllText(camPath,"SYNTHETIC CAM");
+  var present=prediction();rows=tools(present,camPrefix);
+  Assert(rows.Count==2&&(string)rows[1]["result"]=="NG"&&(string)rows[1]["overlayPath"]==camPath&&string.IsNullOrEmpty(stage(present)["camError"] as string),"existing CAM file keeps its overlay without a warning");
+  string thrown=null;
+  try{tools(prediction(),null);}catch(Exception ex){thrown=ex.GetType().Name;}
+  Assert(thrown=="WorkerFailure","CAM reported without a request stays a protocol failure: "+thrown);
+  Console.WriteLine("PASS: reported CAM missing on disk keeps NG verdict and score with a blank overlay and a CAM warning; unrequested CAM stays a worker failure");
+ }
 
  // Stored Tool rows per image as "name=result", from the same search used by the history screen.
  static Dictionary<string,string> StoredTools(Type storeType,object store)

@@ -158,3 +158,21 @@ test('running Simulation progress remains fixed while moving between menus', asy
   await page.evaluate(() => window.__VISIONQC_DEBUG__.stopRunningProgress());
   await expect(progress).toBeHidden();
 });
+
+test('classification keeps region overlays ON and OFF through files without regions',async({page})=>{
+  await open(page);
+  await page.locator('input[type="file"][accept="image/*"]').setInputFiles([svgFile(1),svgFile(2),svgFile(3)]);
+  // Existing work sessions may have region suggestions even when the current local model supplies only scores.
+  await page.evaluate(()=>{window.__VISIONQC_LOCAL_AI_SUGGEST__=async()=>({status:'CRACK',confidence:.9,reason:'fixture',regions:[{xmin:100,ymin:120,xmax:160,ymax:180}]});});
+  const suggest=page.getByRole('button',{name:'AI Suggest',exact:true});
+  const region=page.getByText('DEFECT DETECTED',{exact:true});
+  const on=page.getByRole('button',{name:'Heatmap Active',exact:true}),off=page.getByRole('button',{name:'Heatmap Off',exact:true});
+  await suggest.click();await expect(region).toBeVisible();
+  await on.click();await expect(region).toHaveCount(0);
+  await page.getByTitle('다음 이미지',{exact:true}).click();await expect(off).toHaveCount(0);
+  await page.keyboard.press('ArrowRight');await suggest.click();await expect(off).toBeVisible();await expect(region).toHaveCount(0);
+  await off.click();await expect(region).toBeVisible();
+  await page.keyboard.press('ArrowLeft');await expect(region).toHaveCount(0);
+  await page.keyboard.press('ArrowLeft');await expect(on).toBeVisible();await expect(region).toBeVisible();
+  verifyUiControls('BUTTON:submit:Heatmap Active','BUTTON:submit:Heatmap Off');
+});
