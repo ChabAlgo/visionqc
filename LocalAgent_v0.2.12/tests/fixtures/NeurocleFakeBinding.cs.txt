@@ -2,7 +2,9 @@
 using System;
 using System.IO;
 namespace nrt {
- public enum Status {STATUS_SUCCESS=0} public enum DevType {DEVICE_CPU=1,DEVICE_CUDA_GPU=2} public enum ModelType {CLASSIFICATION=1}
+ // Per-image fault injection by file name: _badinput (extend fails), _sdkfail (result status fails),
+ // _unconfirmed (class -1), _crash (native process exits mid-run).
+ public enum Status {STATUS_SUCCESS=0,STATUS_ERROR=1} public enum DevType {DEVICE_CPU=1,DEVICE_CUDA_GPU=2} public enum ModelType {CLASSIFICATION=1}
  public static class nrt {public static string get_last_error_msg(){return "fixture";} public static void cleanup(){}}
  public static class Model {public const int MODELIO_DEFAULT=0;}
  public sealed class Predictor:IDisposable {
@@ -11,32 +13,36 @@ namespace nrt {
   public Status get_status(){return Status.STATUS_SUCCESS;}public ModelType get_model_type(){return ModelType.CLASSIFICATION;}
   public int get_num_classes(){return 2;}public string get_class_name(int index){return index==0?"normal":"defect";}
   public string get_model_name(){return "SYNTHETIC TEST MODEL";}public string get_model_version(){return "fixture";}
-  public Result predict(Input input){if(Environment.GetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW")=="1")System.Threading.Thread.Sleep(3000);return new Result(input.Path);}
+  public Result predict(Input input){if(Environment.GetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW")=="1")System.Threading.Thread.Sleep(3000);if(System.IO.Path.GetFileName(input.Path).Contains("_crash"))Environment.Exit(254);return new Result(input.Path);}
   public void Dispose(){}
  }
- public sealed class Input:IDisposable {internal string Path;public Status extend(string path,int channels){Path=path;return Status.STATUS_SUCCESS;}public void Dispose(){}}
+ public sealed class Input:IDisposable {internal string Path;public Status extend(string path,int channels){Path=path;return System.IO.Path.GetFileName(path).Contains("_badinput")?Status.STATUS_ERROR:Status.STATUS_SUCCESS;}public void Dispose(){}}
  public sealed class Result:IDisposable {
   public Classes classes;public Probs probs;public Blobs blobs=new Blobs();
   public CAMList cams {get;set;}
-  public Result(string path){bool defect=Path.GetFileNameWithoutExtension(path).Contains("_ng");classes=new Classes(defect);probs=new Probs(defect);}
-  public Status get_status(){return Status.STATUS_SUCCESS;}public void Dispose(){}
+  readonly bool _failed;
+  public Result(string path){string name=Path.GetFileNameWithoutExtension(path);bool defect=name.Contains("_ng");classes=new Classes(defect,1,name.Contains("_unconfirmed")?-1:(int?)null);probs=new Probs(defect);_failed=name.Contains("_sdkfail");}
+  public Status get_status(){return _failed?Status.STATUS_ERROR:Status.STATUS_SUCCESS;}public void Dispose(){}
  }
  public sealed class CAMList:IDisposable {
+  readonly bool _malformed;
+  public CAMList(bool malformed=false){_malformed=malformed;}
   public ulong get_count(){return 1;}
-  public CAM get(int index){return new CAM();}
+  public CAM get(int index){return new CAM(_malformed);}
   public void Dispose(){}
  }
  public sealed class CAM:IDisposable {
   readonly IntPtr data=System.Runtime.InteropServices.Marshal.AllocHGlobal(18);
-  public CAM(){System.Runtime.InteropServices.Marshal.Copy(new byte[]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18},0,data,18);}
-  public int get_width(){return 3;}
+  readonly bool _malformed;
+  public CAM(bool malformed=false){_malformed=malformed;System.Runtime.InteropServices.Marshal.Copy(new byte[]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18},0,data,18);}
+  public int get_width(){return _malformed?0:3;}
   public int get_height(){return 2;}
   public ulong get_byte_size(){return 18;}
   public IntPtr get_data_ptr(){return data;}
   public void Dispose(){System.Runtime.InteropServices.Marshal.FreeHGlobal(data);}
  }
  public sealed class Class:IDisposable {public int idx;public void Dispose(){}}
- public sealed class Classes:IDisposable {public void Dispose(){}bool _ng;int _count;public Classes(bool ng,int count=1){_ng=ng;_count=count;}public ulong get_count(){return (ulong)_count;}public Class get(int i){return new Class{idx=_ng?1:0};}}
+ public sealed class Classes:IDisposable {public void Dispose(){}bool _ng;int _count;int? _idx;public Classes(bool ng,int count=1,int? idx=null){_ng=ng;_count=count;_idx=idx;}public ulong get_count(){return (ulong)_count;}public Class get(int i){return new Class{idx=_idx??(_ng?1:0)};}}
  public sealed class Probs:IDisposable {public void Dispose(){}float _defect;public Probs(bool ng,float? defect=null){_defect=defect??(ng?.9f:.1f);}public float get(int b,int c){return c==1?_defect:1-_defect;}}
  public sealed class Blob:IDisposable {public int batch_idx,class_idx;public float prob;public void Dispose(){}}
  public sealed class Blobs:IDisposable {public void Dispose(){}public ulong get_count(){return 0;}public Blob get(int i){throw new Exception("fixture has no blobs");}}

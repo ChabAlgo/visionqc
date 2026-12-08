@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.27-agent-v1.4.27",
-  "webVersion": "4.8.27",
-  "agentVersion": "1.4.27",
-  "minimumAgentVersion": "1.4.27",
+  "releaseTag": "visionqc-v4.8.28-agent-v1.4.28",
+  "webVersion": "4.8.28",
+  "agentVersion": "1.4.28",
+  "minimumAgentVersion": "1.4.28",
   "compatibility": {
-    "web": "4.8.27",
-    "agent": "1.4.27"
+    "web": "4.8.28",
+    "agent": "1.4.28"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.27.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.27.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.28.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.28.zip",
     "sha256": {
-      "agentInstaller": "d5c1cac02021712c3c51b7a66f3cf1237724d839ace68a503c7ac384ffd7bc78",
-      "offlinePackage": "24519106239363f995b8f6d8d48be53a8a17803423426a80259ef7de163c0b5b"
+      "agentInstaller": "bc80321c33a771aa6e3722d25fd176eff26996393e83f467e0a40995990065b2",
+      "offlinePackage": "c5b7cba71f78b0a7ea9acbaf0db37cdf327dea56209eb3c26d9ede633602d49b"
     }
   },
-  "notes": "뉴로클 CAM을 Green처럼 원본 이미지 위 Heatmap 오버레이로 표시. 투명도·Luma Cut 설정은 Simulation Options Heatmap에서 조정."
+  "notes": "뉴로클은 판정할 수 없는 이미지의 오류를 기록하고 다음 이미지를 검사합니다. 치명 오류가 발생하면 검사를 중지합니다. 선택 장치와 로드된 런타임이 다르면 다시 로드하도록 안내합니다. 뷰어의 확대 상태와 Heatmap 선택을 이미지 이동 시 유지합니다."
 }

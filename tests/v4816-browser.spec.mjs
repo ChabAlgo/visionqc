@@ -88,3 +88,78 @@ test('simulation folder addition retains previous paths, deduplicates and preser
  expect(picks).toBe(3);
  verifyUiControls('data-vq-action=simulation-mode','data-vq-action=simulation-browse');
 });
+
+test('miss navigation preserves the zoomed and dragged viewport until reset or close',async({page})=>{
+ await open(page);
+ const start=()=>page.evaluate(()=>window.__VISIONQC_DEBUG__.openMissSequenceRegression());
+ await start();
+ const viewport=page.locator('#vq43-modal-viewport'),image=page.locator('#vq43-modal-zoom-image');
+ await viewport.hover();await page.mouse.wheel(0,-120);
+ await expect(page.locator('#vq43-modal-zoom-value')).toHaveText('116%');
+ const box=await viewport.boundingBox();
+ await page.mouse.move(box.x+80,box.y+80);await page.mouse.down();await page.mouse.move(box.x+124,box.y+111);await page.mouse.up();
+ const transform=()=>image.evaluate(el=>el.style.transform);
+ const before=await transform();expect(before).toContain('44px, 31px');
+ await page.keyboard.press('ArrowDown');
+ await expect(page.locator('.vq43-modal-head strong')).toContainText('MISS-CELL-002');
+ expect(await transform()).toBe(before);
+ await page.locator('[data-vq-action="modal-prev"]').click();expect(await transform()).toBe(before);
+ await page.locator('[data-vq-action="modal-reset"]').click();expect(await transform()).toBe('translate(0px, 0px) scale(1)');
+ await viewport.hover();await page.mouse.wheel(0,-120);await expect(page.locator('#vq43-modal-zoom-value')).toHaveText('116%');
+ await page.keyboard.press('Escape');await start();expect(await transform()).toBe('translate(0px, 0px) scale(1)');
+});
+
+test('history retains the selected tool and crop through gaps, stale responses and explicit OFF',async({page})=>{
+ await open(page);
+ const url=(name)=>'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="420" height="260"><title>'+name+'</title></svg>');
+ let releasePreview;
+ const blocked=new Promise(resolve=>{releasePreview=resolve;});
+ await page.route('**/api/image/preview',async route=>{
+  const path=route.request().postDataJSON().imagePath;
+  if(path==='first-Crack.svg')await blocked;
+  if(path==='unavailable.svg')await route.fulfill({json:{ok:false,error:'fixture file missing'}});
+  else await route.fulfill({json:{ok:true,dataUrl:url(path)}});
+ });
+ const items=['first','second','third','fourth'].map((id,i)=>({
+  imageId:101+i,cellId:id,position:'AN(TOP)',fullPath:id+'.svg',processedPath:i===1?'':id+'-crop.svg',
+  tools:[{tool:'Other',overlayPath:id+'-Other.svg'},...(i===1?[]:[{tool:'Crack',overlayPath:i===2?'unavailable.svg':id+'-Crack.svg'}])]
+ }));
+ const start=()=>page.evaluate(rows=>window.__VISIONQC_DEBUG__.openHistorySequenceRegression(rows),items);
+ const image=page.locator('#vq43-modal-zoom-image');
+ const active=(name)=>page.getByRole('button',{name,exact:true});
+ const displayed=(path)=>expect(image).toHaveAttribute('src',url(path));
+ await start();await active('Crop').click();await displayed('first-crop.svg');
+ await page.locator('#vq43-modal-viewport').hover();await page.mouse.wheel(0,-120);
+ await expect(page.locator('#vq43-modal-zoom-value')).toHaveText('116%');
+ const pending=page.waitForRequest(req=>req.url().endsWith('/api/image/preview')&&req.postDataJSON().imagePath==='first-Crack.svg');
+ await active('Crack Heatmap').click();await pending;
+ await page.keyboard.press('ArrowRight');await displayed('second.svg');
+ releasePreview();await expect(active('Other Heatmap')).not.toHaveClass(/active/);
+ await page.keyboard.press('ArrowDown');await displayed('third-crop.svg');
+ await page.locator('[data-vq-action="modal-next"]').click();await displayed('fourth-Crack.svg');
+ await expect(active('Crack Heatmap')).toHaveClass(/active/);
+ await expect(page.locator('#vq43-modal-zoom-value')).toHaveText('116%');
+ await active('원본').click();await page.keyboard.press('ArrowUp');await displayed('third.svg');
+ await page.keyboard.press('ArrowDown');await displayed('fourth.svg');
+ await page.keyboard.press('Escape');await start();await displayed('first.svg');
+ await expect(page.locator('#vq43-modal-zoom-value')).toHaveText('100%');
+});
+
+test('multiple observations in one missed cell use only that source row’s tool overlay',async({page})=>{
+ await open(page);
+ await page.route('**/api/image/preview',route=>route.fulfill({json:{ok:true,dataUrl:'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22100%22 height=%2270%22/%3E'}}));
+ const rows=['left','middle','right'].map((id,i)=>({fullPath:id+'/original.jpg',processedPath:i===1?'':id+'/crop.jpg',
+  tools:{Crack:{tool:'Crack',result:'NG',score:.8,overlayPath:i===1?'':id+'/crack.jpg'}}}));
+ const item={key:'miss-fixture',position:'CA(TOP)',cellId:'fixture',images:[],record:{sourceRows:rows,tools:rows[0].tools}};
+ await page.evaluate(item=>window.__VISIONQC_DEBUG__.openMissSequenceRegression([item]),item);
+ const path=page.locator('.vq43-modal-path span');
+ await page.getByRole('button',{name:'Crack Heatmap'}).click();await expect(path).toHaveText('left/crack.jpg');
+ await page.keyboard.press('ArrowRight');await expect(path).toHaveText('middle/original.jpg');
+ await page.keyboard.press('ArrowRight');await expect(path).toHaveText('right/crack.jpg');
+ await page.getByRole('button',{name:'Crop',exact:true}).click();await expect(path).toHaveText('right/crop.jpg');
+ await page.keyboard.press('ArrowLeft');await expect(path).toHaveText('middle/original.jpg');
+ await expect(page.getByRole('button',{name:'원본',exact:true})).toHaveClass(/active/);
+ await page.keyboard.press('ArrowLeft');await expect(path).toHaveText('left/crop.jpg');
+ await page.keyboard.press('ArrowRight');
+ await page.getByRole('button',{name:'원본',exact:true}).click();await expect(path).toHaveText('middle/original.jpg');
+});

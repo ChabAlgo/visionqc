@@ -22,7 +22,13 @@ namespace nrt
         public Status get_status() { return Status.STATUS_SUCCESS; }
         public int get_model_count() { return 2; }
         public PredictorV2 get_model(int modelIndex) { return new PredictorV2(_path, modelIndex); }
-        public FlowchartResult predict(InputV2 input) { return new FlowchartResult(input.Path,_withCam); }
+        // A model file named "badcam" returns an unusable CAM for its NG stage, "nocam" returns no CAM for it.
+        // Either way the stage verdict is valid; only that overlay is unavailable.
+        public FlowchartResult predict(InputV2 input)
+        {
+            string name = System.IO.Path.GetFileName(_path);
+            return new FlowchartResult(input.Path, _withCam, name.Contains("badcam"), name.Contains("nocam"));
+        }
         public void Dispose() {}
     }
 
@@ -96,7 +102,9 @@ namespace nrt
     {
         private readonly string _image;
         private readonly bool _withCam;
-        public FlowchartResult(string path, bool withCam) { _image = System.IO.Path.GetFileName(path); _withCam=withCam; }
+        private readonly bool _malformedCam;
+        private readonly bool _missingCam;
+        public FlowchartResult(string path, bool withCam, bool malformedCam, bool missingCam) { _image = System.IO.Path.GetFileName(path); _withCam=withCam; _malformedCam=malformedCam; _missingCam=missingCam; }
         public Status get_status() { return Status.STATUS_SUCCESS; }
         public FlowchartGroups get_result_by_model_idx(int index)
         {
@@ -106,7 +114,7 @@ namespace nrt
                     !_image.Contains("_incomplete") && (!_image.Contains("_first_ng") || _image.Contains("_after_ng")));
             float score = ng ? .93F : (index == 0 ? .1F : .35F);
             if (_image.Contains("_score_invalid")) score = 1.5F;
-            return new FlowchartGroups { new Result(_image) { classes = new Classes(ng, ran ? 1 : 0), probs = new Probs(ng, score), cams = _withCam && ran ? new CAMList() : null } };
+            return new FlowchartGroups { new Result(_image) { classes = new Classes(ng, ran ? 1 : 0), probs = new Probs(ng, score), cams = _withCam && ran && !(_missingCam && ng) ? new CAMList(_malformedCam && ng) : null } };
         }
         public void Dispose() {}
     }

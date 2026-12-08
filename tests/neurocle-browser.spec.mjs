@@ -1,7 +1,7 @@
 import {test,expect,selectWithKeyboard,verifyUiControls} from './ui-regression-fixture.mjs';
 import {readFileSync} from 'node:fs';
 const agentVersion=JSON.parse(readFileSync(new URL('../RELEASE_MANIFEST.json',import.meta.url))).agentVersion;
-async function open(page,neuro=false,{startStatuses=[],modelType=1,flowchartStages=null,runtime=null,failRuntimeDirectory='',legacySdk=false}={}){
+async function open(page,neuro=false,{startStatuses=[],modelType=1,flowchartStages=null,runtime=null,failRuntimeDirectory='',legacySdk=false,reportDevice=false}={}){
  let native={ok:true,apiVersion:1,busy:false,ready:false,stage:"idle",models:[],
   ...(legacySdk?{}:{runtimeDirectory:"",sdkVersion:""}),...runtime};
  let started=false;
@@ -19,7 +19,7 @@ async function open(page,neuro=false,{startStatuses=[],modelType=1,flowchartStag
     native={...native,ready:false,stage:'failed',jobId:'failed-manual-load',error:'Neuro-R SDK 로드 실패',models:[]};
     return route.fulfill({json:{ok:true,jobId:'failed-manual-load'}});
    }
-   native={...native,ready:true,stage:'loaded',jobId:'load-job',models:body.positions.flatMap(p=>p.models.map(m=>({id:m.id,name:'검증된 SDK 모델',modelType,flowchartStages,classes:[{index:0,name:'NORMAL'},{index:1,name:'Crack'}]})))};json={ok:true,jobId:'load-job'};}
+   native={...native,...(reportDevice?{runtime:{device:body.device,deviceIndex:body.deviceIndex}}:{}),ready:true,stage:'loaded',jobId:'load-job',models:body.positions.flatMap(p=>p.models.map(m=>({id:m.id,name:'검증된 SDK 모델',modelType,flowchartStages,classes:[{index:0,name:'NORMAL'},{index:1,name:'Crack'}]})))};json={ok:true,jobId:'load-job'};}
   if(path==='/api/neurocle/start'){started=true;native={...native,busy:true,stage:'scanning',jobId:'start-job'};json={ok:true,jobId:'start-job',busy:true};}
   if(path==='/api/neurocle/stop')native={...native,busy:false,ready:false,stage:'cancelled'};
   if(path==='/api/events')return route.abort();
@@ -355,3 +355,29 @@ for(const [stage,label] of [['failed','실패'],['cancelled','중지됨']]){
   expect(requests.filter(request=>request.path==='/api/neurocle/analysis')).toHaveLength(0);
  });
 }
+
+test('Neurocle requires a matching loaded device and counts image errors separately',async({page})=>{
+ const requests=await open(page,true,{reportDevice:true,startStatuses:[{
+  busy:false,stage:'completed',runId:'fixture-run',processed:3,total:4,failed:1,failures:[{position:'AN(TOP)',fileName:'fixture.svg',kind:'decode',message:'fixture unreadable image'}]
+ }]});
+ await page.locator('[data-vq-mode="neurocle"]').click();
+ await enableFirstNeuroclePosition(page);
+ const field=name=>page.locator('[data-neuro-field="'+name+'"]'),action=name=>page.locator('[data-neuro-action="'+name+'"]');
+ const index=field('deviceIndex'),state=page.locator('#vq43-neuro-model-state'),first=page.locator('.vq43-neuro-position').first();
+ await index.fill('2');await first.locator('[data-neuro-model-field="path"]').fill('C:/fixture/model.net');
+ const confirm=first.locator('[data-neuro-model-field="policyConfirmed"]');
+ await action('load').click();await confirm.check();await expect(action('start')).toBeEnabled();
+ await index.fill('3');await expect(state).toContainText('다시 로드');await expect(action('start')).toBeDisabled();
+ await index.fill('2');await expect(action('start')).toBeEnabled();
+ await field('device').selectOption('cpu');await expect(index).toBeDisabled();await expect(index).toHaveValue('0');
+ await expect(action('start')).toBeDisabled();await expect(state).toContainText('다시 로드');
+ await action('load').click();await expect(state).toHaveText('로드 완료');await confirm.check();await expect(action('start')).toBeEnabled();
+ expect(requests.filter(r=>r.path==='/api/neurocle/load').at(-1).body).toMatchObject({device:'cpu',deviceIndex:0});
+ await field('device').selectOption('gpu');await expect(index).toBeEnabled();await expect(index).toHaveValue('2');
+ await expect(action('start')).toBeDisabled();await field('device').selectOption('cpu');
+ await action('start').click();await expect(page.locator('#vq43-neurocle-progress-count')).toHaveText('4 / 4');
+ await expect(page.locator('#vq43-neurocle-progress-pct')).toHaveText('100.00%');
+ await expect(page.locator('#vq43-neuro-processed')).toHaveText('3');await expect(page.locator('#vq43-neuro-failed')).toHaveText('1');
+ await expect(page.locator('#vq43-neurocle-progress')).toContainText('fixture unreadable image');
+ await expect(action('results')).toBeEnabled();
+});
