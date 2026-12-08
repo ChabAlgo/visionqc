@@ -21,16 +21,48 @@ namespace nrt
         }
         public Status get_status() { return Status.STATUS_SUCCESS; }
         public int get_model_count() { return 2; }
-        public FlowchartPredictor get_model(int modelIndex) { return new FlowchartPredictor(_path, modelIndex); }
+        public PredictorV2 get_model(int modelIndex) { return new PredictorV2(_path, modelIndex); }
         public FlowchartResult predict(InputV2 input) { return new FlowchartResult(input.Path,_withCam); }
         public void Dispose() {}
     }
 
-    public sealed class FlowchartPredictor : System.IDisposable
+    public enum DType { DTYPE_NONE = 0, DTYPE_FLOAT32 = 1, DTYPE_INT32 = 4 }
+
+    // Owns unmanaged bytes like the generated NDBuffer. Live counts undisposed buffers so a leak breaks the next ROI read.
+    public sealed class NDBuffer : System.IDisposable
     {
+        internal static int Live;
+        private System.IntPtr _data;
+        private readonly DType _dtype;
+        private readonly ulong _bytes;
+        internal NDBuffer(DType dtype, int[] values)
+        {
+            _dtype = dtype;
+            _bytes = (ulong)(values.Length * sizeof(int));
+            _data = System.Runtime.InteropServices.Marshal.AllocHGlobal(values.Length * sizeof(int));
+            System.Runtime.InteropServices.Marshal.Copy(values, 0, _data, values.Length);
+            Live++;
+        }
+        public DType get_dtype() { return _dtype; }
+        public ulong get_byte_size() { return _bytes; }
+        public System.IntPtr get_data_ptr() { return _data; }
+        public void Dispose()
+        {
+            if (_data == System.IntPtr.Zero) return;
+            System.Runtime.InteropServices.Marshal.FreeHGlobal(_data);
+            _data = System.IntPtr.Zero;
+            Live--;
+        }
+    }
+
+    public sealed class PredictorV2 : System.IDisposable
+    {
+        // Same native entry point names as the generated binding; the Agent requires them before enabling ROI.
+        private const string IsPatchModeSymbol = "PredictorV2_is_patch_mode";
+        private const string GetRoiInfoSymbol = "PredictorV2_get_roi_info";
         private readonly string _path;
         private readonly int _index;
-        internal FlowchartPredictor(string path, int index) { _path = path; _index = index; }
+        internal PredictorV2(string path, int index) { _path = path; _index = index; }
         public ModelType get_model_type() { return ModelType.CLASSIFICATION; }
         public int get_num_classes() { return 2; }
         public string get_class_name(int classIndex)
@@ -39,6 +71,19 @@ namespace nrt
             return _index == 0 || _path.Contains("duplicates") ? "Crack" : "FoilDamage";
         }
         public string get_model_version() { return "fixture"; }
+        // A patch-mode fixture still reports a valid ROI, so only the is_patch_mode check can force the raw CAM.
+        public bool is_patch_mode() { return _path.Contains("roi_patch"); }
+        // Owned INT32 [original_height, original_width, x, y, roi_height, roi_width]: an 8x6 original with the 3x2 CAM at (4,3).
+        public NDBuffer get_roi_info()
+        {
+            if (NDBuffer.Live != 0) throw new System.InvalidOperationException("fixture: previous ROI NDBuffer was not disposed");
+            int[] value = _path.Contains("roi_none") ? new int[6]
+                : _path.Contains("roi_out") ? new[] { 6, 8, 6, 3, 2, 3 }
+                : _path.Contains("roi_size") ? new[] { 6, 8, 4, 3, 2, 4 }
+                : _path.Contains("roi_short") ? new[] { 6, 8, 4, 3 }
+                : new[] { 6, 8, 4, 3, 2, 3 };
+            return new NDBuffer(_path.Contains("roi_dtype") ? DType.DTYPE_FLOAT32 : DType.DTYPE_INT32, value);
+        }
         public void Dispose() {}
     }
 

@@ -110,6 +110,7 @@ internal static class NeurocleServiceTests
    File.AppendAllText(bindingPath,File.ReadAllText(args[3]));
    // Blank browser path: load and run both resolve the detected SDK on the server.
    VerifyFlowchart(assembly,root,"",output,flowchart);
+   VerifyCamRoi(root,output,flowchart,bindingPath,args[2],args[3]);
    if(args.Length>4)
    {
     var actual=new {runtimeDirectory=args[4],device="cpu",deviceIndex=0,channels=3,thresholdFlag=true,positions=new[]{new {key="sample",name="SAMPLE",models=new[]{new {id="sample",name="SDK sample",path=Path.Combine(args[4],"NRT_Example_4","example_data","cls_ex_model.net")}}}}};
@@ -232,5 +233,124 @@ internal static class NeurocleServiceTests
    Assert((string)Wait()["stage"]=="failed","reject invalid Flowchart metadata "+invalid);
   }
   Console.WriteLine("PASS: Flowchart sequential OK/NG, score, skipped and invalid stages, and disallowed metadata");
+ }
+
+ // Fake CAM: packed BGR bytes 1..18 (3x2). Fake ROI: 8x6 original, 3x2 at (4,3) unless the model name selects a variant.
+ static readonly byte[] Cam=Enumerable.Range(1,18).Select(i=>(byte)i).ToArray();
+
+ static byte[] Pixels(string path,out int width,out int height)
+ {
+  using(var stream=new MemoryStream(File.ReadAllBytes(path)))
+  using(var image=new System.Drawing.Bitmap(stream))
+  {
+   width=image.Width;height=image.Height;
+   var data=image.LockBits(new System.Drawing.Rectangle(0,0,width,height),System.Drawing.Imaging.ImageLockMode.ReadOnly,System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+   try{var pixels=new byte[width*height*3];for(int y=0;y<height;y++)System.Runtime.InteropServices.Marshal.Copy(IntPtr.Add(data.Scan0,y*data.Stride),pixels,y*width*3,width*3);return pixels;}
+   finally{image.UnlockBits(data);}
+  }
+ }
+
+ static void WriteImage(string path,int width,int height,System.Drawing.Imaging.ImageFormat format)
+ {
+  using(var bitmap=new System.Drawing.Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+  {
+   for(int y=0;y<height;y++)for(int x=0;x<width;x++)bitmap.SetPixel(x,y,System.Drawing.Color.FromArgb(40+x*25,30+y*35,220-x*10-y*7));
+   bitmap.Save(path,format);
+  }
+ }
+
+ static string RunCsv(string config,bool reload,string label)
+ {
+  if(reload)Assert((bool)Map(Call("Begin",config,false))["ok"]&&(bool)Wait()["ready"],label+": load");
+  Assert((bool)Map(Call("Begin",config,true))["ok"],label+": start without reload");
+  var done=Wait();Assert((string)done["stage"]=="completed",label+": "+done["error"]);
+  return ((System.Collections.ArrayList)done["outputFiles"]).Cast<string>().Single();
+ }
+
+ static string Overlay(string csv,string image)
+ {
+  string row=File.ReadLines(csv).Single(line=>line.Contains(image));
+  var match=System.Text.RegularExpressions.Regex.Match(row,@"[A-Za-z]:\\[^,""]*?VisionQC_Neurocle_Heatmap\\[^,""]*?\.png");
+  return match.Success?match.Value:null;
+ }
+
+ // CAM handling must never change the verdict or score.
+ static void AssertVerdicts(string csv,string label)
+ {
+  foreach(var item in new[]{Tuple.Create("fixture_first_ng_roi","Crack"),Tuple.Create("fixture_second_ng_roi","FoilDamage"),Tuple.Create("fixture_first_ng_smaller","Crack"),Tuple.Create("fixture_first_ng_text","Crack"),Tuple.Create("fixture_all_ok","OK")})
+  {
+   string row=File.ReadLines(csv).Single(line=>line.Contains(item.Item1));
+   int start=row.IndexOf(",\"[",StringComparison.Ordinal)+2;
+   var tool=Json.Deserialize<List<Dictionary<string,object>>>(row.Substring(start,row.Length-start-1).Replace("\"\"","\"")).Single();
+   Assert(tool["predictedLabel"].ToString()==item.Item2&&Math.Abs(Convert.ToDouble(tool["score"])-(item.Item2=="OK"?.35:.93))<.000001,label+": verdict unchanged for "+item.Item1);
+  }
+ }
+
+ static void AssertRaw(string overlay,string label)
+ {
+  int width,height;var pixels=Pixels(overlay,out width,out height);
+  Assert(width==3&&height==2&&pixels.SequenceEqual(Cam),label+": raw CAM fallback kept");
+ }
+
+ static void AssertComposite(string original,string overlay,int alpha,int cut,string label)
+ {
+  int width,height,ow,oh;var expected=Pixels(original,out ow,out oh);var actual=Pixels(overlay,out width,out height);
+  Assert(ow==8&&oh==6&&width==8&&height==6,label+": composite has the original 8x6 geometry");
+  float scale=alpha/100f;
+  for(int y=0;y<2;y++)for(int x=0;x<3;x++)
+  {
+   int ci=(y*3+x)*3;int b=Cam[ci],g=Cam[ci+1],r=Cam[ci+2];int luma=(int)(0.299f*r+0.587f*g+0.114f*b);
+   if(luma<=cut)continue;int a=Math.Min(255,(int)(luma*scale));
+   int di=((3+y)*8+4+x)*3;for(int k=0;k<3;k++)expected[di+k]=(byte)((Cam[ci+k]*a+expected[di+k]*(255-a)+127)/255);
+  }
+  int diff=expected.Where((value,index)=>value!=actual[index]).Count();
+  Assert(diff==0,label+": composite pixels match one-to-one ROI blend ("+diff+" bytes differ)");
+ }
+
+ static void VerifyCamRoi(string root,string output,string model,string bindingPath,string baseBinding,string flowchartBinding)
+ {
+  string images=Path.Combine(root,"flowchart-roi");Directory.CreateDirectory(images);
+  string png=Path.Combine(images,"fixture_first_ng_roi.png"),jpeg=Path.Combine(images,"fixture_second_ng_roi.jpg");
+  WriteImage(png,8,6,System.Drawing.Imaging.ImageFormat.Png);WriteImage(jpeg,8,6,System.Drawing.Imaging.ImageFormat.Jpeg);
+  WriteImage(Path.Combine(images,"fixture_first_ng_smaller.png"),7,6,System.Drawing.Imaging.ImageFormat.Png);
+  File.WriteAllText(Path.Combine(images,"fixture_first_ng_text.png"),"UNDECODABLE ORIGINAL");
+  using(var transparent=new System.Drawing.Bitmap(8,6,System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+  {transparent.SetPixel(1,1,System.Drawing.Color.FromArgb(10,200,100,50));transparent.Save(Path.Combine(images,"fixture_first_ng_alpha.png"),System.Drawing.Imaging.ImageFormat.Png);}
+  WriteImage(Path.Combine(images,"fixture_all_ok.png"),8,6,System.Drawing.Imaging.ImageFormat.Png);
+  string config=FlowchartConfig("",output,model,images);
+  Func<string,string> visible=value=>value.Insert(1,"\"heatmapAlpha\":100,\"heatmapAlphaCut\":0,");
+  var watch=Stopwatch.StartNew();
+  string csv=RunCsv(visible(config),true,"ROI composite");
+  Console.WriteLine("ROI composite run (6 images): "+watch.ElapsedMilliseconds+" ms");
+  AssertVerdicts(csv,"ROI composite");
+  AssertComposite(png,Overlay(csv,"fixture_first_ng_roi"),100,0,"PNG stage 0");
+  int w,h;Assert(!Pixels(png,out w,out h).SequenceEqual(Pixels(Overlay(csv,"fixture_first_ng_roi"),out w,out h)),"visible settings change ROI pixels");
+  AssertComposite(jpeg,Overlay(csv,"fixture_second_ng_roi"),100,0,"JPEG stage 1");
+  AssertRaw(Overlay(csv,"fixture_first_ng_smaller"),"original size differs from ROI");
+  AssertRaw(Overlay(csv,"fixture_first_ng_text"),"undecodable original");
+  AssertRaw(Overlay(csv,"fixture_first_ng_alpha"),"transparent original");
+  Assert(Overlay(csv,"fixture_all_ok")==null,"OK image has no CAM");
+  // Defaults 55/25 make every fixture CAM pixel (luma<=17) transparent; settings change without a model reload.
+  AssertComposite(png,Overlay(RunCsv(config,false,"defaults"),"fixture_first_ng_roi"),55,25,"default cut");
+  AssertComposite(png,Overlay(RunCsv(config.Insert(1,"\"heatmapAlpha\":0,\"heatmapAlphaCut\":0,"),false,"alpha 0"),"fixture_first_ng_roi"),0,0,"alpha 0 is preserved");
+  AssertComposite(png,Overlay(RunCsv(config.Insert(1,"\"heatmapAlpha\":100,\"heatmapAlphaCut\":10,"),false,"cut 10"),"fixture_first_ng_roi"),100,10,"partial alpha cut");
+  foreach(string invalid in new[]{"\"heatmapAlpha\":101,","\"heatmapAlpha\":-1,","\"heatmapAlphaCut\":256,","\"heatmapAlphaCut\":-1,"})
+   Assert(!(bool)Map(Call("Begin",config.Insert(1,invalid),true))["ok"],"reject out-of-range "+invalid);
+  // Invalid geometry, a non-INT32 or short NDBuffer, and patch-mode models all keep the raw CAM.
+  foreach(string variant in new[]{"roi_none","roi_out","roi_size","roi_dtype","roi_short","roi_patch"})
+  {
+   string variantModel=Path.Combine(root,variant+".nrfc");File.Copy(model,variantModel,true);
+   string variantCsv=RunCsv(visible(FlowchartConfig("",output,variantModel,images)),true,variant);
+   AssertVerdicts(variantCsv,variant);AssertRaw(Overlay(variantCsv,"fixture_first_ng_roi"),variant);AssertRaw(Overlay(variantCsv,"fixture_second_ng_roi"),variant);
+  }
+  // Bindings without the typed get_roi_info() NDBuffer API or the PredictorV2 natives still compile and save the raw CAM.
+  foreach(var legacyCase in new[]{Tuple.Create("get_roi_info(","get_region_unavailable(","no ROI binding"),Tuple.Create("PredictorV2_is_patch_mode","PredictorV2_unavailable","no patch-mode native")})
+  {
+   File.WriteAllText(bindingPath,File.ReadAllText(baseBinding)+File.ReadAllText(flowchartBinding).Replace(legacyCase.Item1,legacyCase.Item2));
+   string legacy=RunCsv(visible(config),true,legacyCase.Item3);
+   AssertVerdicts(legacy,legacyCase.Item3);AssertRaw(Overlay(legacy,"fixture_first_ng_roi"),legacyCase.Item3);
+  }
+  File.WriteAllText(bindingPath,File.ReadAllText(baseBinding)+File.ReadAllText(flowchartBinding));
+  Console.WriteLine("PASS: CAM ROI composite, alpha/cut, live settings, NDBuffer release, and raw fallbacks (missing/out-of-bounds/size/dtype/short/patch mode/original/no-ROI binding)");
  }
 }

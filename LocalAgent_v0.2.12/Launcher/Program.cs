@@ -12,7 +12,7 @@ namespace VisionQC.LocalAgent.Launcher
 {
     internal static class Program
     {
-        private const string LauncherVersion = "1.4.26";
+        private const string LauncherVersion = "1.4.27";
 
         [STAThread]
         private static void Main(string[] args)

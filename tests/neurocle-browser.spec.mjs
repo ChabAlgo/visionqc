@@ -231,6 +231,39 @@ test('Flowchart exposes its real branch labels and requires explicit policy conf
    .toMatchObject({ path: 'C:\\Fixtures\\Graph.nrfc', policyConfirmed: true });
 });
 
+test('Neurocle persists heatmap settings and applies edits at start without reloading models', async ({ page }) => {
+ const requests = await open(page, true);
+ await page.locator('[data-vq-mode="neurocle"]').click();
+ const heatmap = page.locator('.vq43-sim-option-section').filter({ has: page.getByRole('heading', { name: 'Heatmap', exact: true }) });
+ const alpha = heatmap.getByRole('spinbutton', {name: /불투명도/});
+ const cut = heatmap.getByRole('spinbutton', {name: /표시 하한/});
+ await expect(alpha).toHaveValue('55');
+ await expect(cut).toHaveValue('25');
+ await alpha.fill('0');
+ await cut.fill('0');
+ await cut.press('Tab');
+ await page.reload();
+ await page.waitForFunction(() => window.__VISIONQC_DEBUG__?.analysisRestoreReady());
+ await page.evaluate(() => window.__VISIONQC_DEBUG__.setPage('simulation'));
+ await expect(alpha).toHaveValue('0');
+ await expect(cut).toHaveValue('0');
+ await enableFirstNeuroclePosition(page);
+ await page.locator('[data-neuro-model-field="path"]').first().fill('C:\\Fixtures\\heatmap.net');
+ await page.locator('[data-neuro-action="load"]').click();
+ const policy = page.locator('.vq43-neuro-policy').first();
+ await policy.locator('[data-neuro-model-field="okClasses"]').fill('0');
+ await policy.locator('[data-neuro-model-field="policyConfirmed"]').check();
+ await alpha.fill('101');
+ await alpha.press('Tab');
+ await expect(alpha).toHaveValue('100');
+ await cut.fill('87');
+ await page.locator('[data-neuro-action="start"]').click();
+ await expect.poll(() => requests.find(request => request.path === '/api/neurocle/start')?.body)
+   .toMatchObject({heatmapAlpha:100, heatmapAlphaCut:87, saveFlowchartCam:true});
+ expect(requests.filter(request => request.path === '/api/neurocle/load')).toHaveLength(1);
+ verifyUiControls('data-neuro-field=heatmapAlpha', 'data-neuro-field=heatmapAlphaCut');
+});
+
 async function enableFirstNeuroclePosition(page) {
  const cards = page.locator('.vq43-neuro-position');
  for (let index = 1; index < await cards.count(); index++) {

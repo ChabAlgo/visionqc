@@ -103,7 +103,7 @@ internal static class NeurocleRunner
                             if(flowcharts.TryGetValue(model.id,out flowchart))
                             {
                                 string camPrefix=string.IsNullOrEmpty(request.camPrefix)?null:request.camPrefix+"_"+modelIndex.ToString(CultureInfo.InvariantCulture);
-                                output.Add(flowchart.Predict(model.id,request.path,request.channels,camPrefix));
+                                output.Add(flowchart.Predict(model.id,request.path,request.channels,camPrefix,request));
                                 continue;
                             }
 #endif
@@ -218,7 +218,7 @@ internal static class NeurocleRunner
             }
         }
 
-        internal object Predict(string id, string path, int channels, string camPrefix)
+        internal object Predict(string id, string path, int channels, string camPrefix, Request request)
         {
             using(var input=new nrt.InputV2())
             {
@@ -226,12 +226,12 @@ internal static class NeurocleRunner
                 using(var result=_flowchart.predict(input))
                 {
                     Check(result.get_status());
-                    return ReadPrediction(id,result,camPrefix);
+                    return ReadPrediction(id,result,camPrefix,path,request);
                 }
             }
         }
 
-        private object ReadPrediction(string id,nrt.FlowchartResult result,string camPrefix)
+        private object ReadPrediction(string id,nrt.FlowchartResult result,string camPrefix,string imagePath,Request request)
         {
             var observed=new List<object>();
             Stage rejected=null;
@@ -261,7 +261,11 @@ internal static class NeurocleRunner
                 if(rejected!=null && !string.IsNullOrEmpty(camPrefix))
                 {
                     string camPath=camPrefix+"_"+stage.modelIndex.ToString(CultureInfo.InvariantCulture)+".png";
-                    hasCam=SaveCam(group,camPath);
+                    int[] roi=null;
+#if VISIONQC_NEUROCLE_CAM_ROI
+                    roi=StageRoi(stage.modelIndex);
+#endif
+                    hasCam=SaveCam(group,camPath,imagePath,roi,request);
                 }
 #endif
                 observed.Add(new {stage.modelIndex,predictedClass=lastClass,
@@ -273,8 +277,53 @@ internal static class NeurocleRunner
                 predictedLabel=rejected!=null?rejected.defectLabel:"OK",flowchartStages=observed};
         }
 
+#if VISIONQC_NEUROCLE_CAM_ROI
+        // Valid ROI per stage model index. Invalid or missing ROI is re-read next time and never cached.
+        private readonly Dictionary<int,int[]> _roi=new Dictionary<int,int[]>();
+
+        private int[] StageRoi(int modelIndex)
+        {
+            int[] roi;
+            if(_roi.TryGetValue(modelIndex,out roi))return roi;
+            try
+            {
+                using(var predictor=_flowchart.get_model(modelIndex))
+                {
+                    // Patch-mode models infer on several crops, so a single ROI cannot place the CAM.
+                    if(predictor==null || predictor.is_patch_mode())return null;
+                    // get_roi_info returns an owned NDBuffer; it is always released here.
+                    using(var buffer=predictor.get_roi_info())roi=ReadRoi(buffer);
+                }
+            }
+            catch(Exception) {roi=null;}
+            if(!ValidRoi(roi))return null;
+            _roi[modelIndex]=roi;
+            return roi;
+        }
+
+        // PredictorV2.get_roi_info: six INT32 [original_height, original_width, x, y, roi_height, roi_width].
+        // Any other dtype, size or a null pointer keeps the raw CAM.
+        private static int[] ReadRoi(nrt.NDBuffer buffer)
+        {
+            if(buffer==null || buffer.get_dtype()!=nrt.DType.DTYPE_INT32 || (ulong)buffer.get_byte_size()!=6*sizeof(int))return null;
+            IntPtr data=buffer.get_data_ptr();
+            if(data==IntPtr.Zero)return null;
+            var roi=new int[6];
+            Marshal.Copy(data,roi,0,6);
+            return roi;
+        }
+
+        private static bool ValidRoi(int[] roi)
+        {
+            if(roi==null || roi.Length!=6)return false;
+            int originalHeight=roi[0],originalWidth=roi[1],x=roi[2],y=roi[3],height=roi[4],width=roi[5];
+            return originalHeight>0 && originalWidth>0 && x>=0 && y>=0 && height>0 && width>0 &&
+                (long)x+width<=originalWidth && (long)y+height<=originalHeight;
+        }
+#endif
+
 #if VISIONQC_NEUROCLE_CAM
-        private static bool SaveCam(nrt.Result result,string path)
+        private static bool SaveCam(nrt.Result result,string path,string imagePath,int[] roi,Request request)
         {
             using(var cams=result.cams)
             {
@@ -287,6 +336,22 @@ internal static class NeurocleRunner
                     IntPtr data=cam.get_data_ptr();
                     if(width<=0 || height<=0 || bytes!=(ulong)width*(ulong)height*3 || bytes>int.MaxValue || data==IntPtr.Zero)
                         throw new InvalidDataException("Neuro-R CAM 이미지 형식이 올바르지 않습니다.");
+                    Bitmap composite=null;
+                    if(roi!=null)
+                    {
+                        // Any unconfirmed geometry or undecodable original keeps the raw CAM; the verdict never depends on this.
+                        try {composite=Composite(imagePath,roi,width,height,data,request.HeatmapAlphaScale,request.HeatmapAlphaCut);}
+                        catch(Exception) {composite=null;}
+                    }
+                    if(composite!=null)
+                    {
+                        using(composite)
+                        {
+                            Directory.CreateDirectory(Path.GetDirectoryName(path));
+                            composite.Save(path,ImageFormat.Png);
+                        }
+                        return true;
+                    }
                     using(var bitmap=new Bitmap(width,height,PixelFormat.Format24bppRgb))
                     {
                         var pixels=bitmap.LockBits(new Rectangle(0,0,width,height),ImageLockMode.WriteOnly,PixelFormat.Format24bppRgb);
@@ -308,6 +373,90 @@ internal static class NeurocleRunner
                 return true;
             }
         }
+
+        // Returns null unless the decoded original confirms the SDK ROI exactly; geometry is never stretched or guessed.
+        // Pixels outside the ROI are the GDI-decoded original; inside, the CAM is blended one-to-one in its own colors
+        // with Green semantics: luma<=cut is transparent, otherwise alpha=luma*scale composited source-over.
+        private static Bitmap Composite(string imagePath,int[] roi,int camWidth,int camHeight,IntPtr cam,float alphaScale,int alphaCut)
+        {
+            int originalHeight=roi[0],originalWidth=roi[1],left=roi[2],top=roi[3],roiHeight=roi[4],roiWidth=roi[5];
+            if(camWidth!=roiWidth || camHeight!=roiHeight || string.IsNullOrEmpty(imagePath) || !File.Exists(imagePath))return null;
+            using(var stream=new MemoryStream(File.ReadAllBytes(imagePath)))
+            using(var image=Image.FromStream(stream,false,true))
+            {
+                var original=image as Bitmap;
+                if(original==null || original.Width!=originalWidth || original.Height!=originalHeight)return null;
+                // Lossless conversion to 24-bit only: 8-bit channels and fully opaque pixels (checked below).
+                // High-bit-depth or 16-bit packed sources keep the raw CAM.
+                var format=original.PixelFormat;
+                if(format!=PixelFormat.Format24bppRgb && format!=PixelFormat.Format32bppRgb && format!=PixelFormat.Format32bppArgb &&
+                   format!=PixelFormat.Format32bppPArgb && format!=PixelFormat.Format8bppIndexed)return null;
+                // The SDK and GDI could disagree on rotated or multi-page sources.
+                if(Array.IndexOf(original.PropertyIdList,0x0112)>=0)
+                {
+                    var orientation=original.GetPropertyItem(0x0112);
+                    if(orientation.Value==null || orientation.Value.Length<2 || BitConverter.ToUInt16(orientation.Value,0)!=1)return null;
+                }
+                if(Array.IndexOf(original.FrameDimensionsList,FrameDimension.Page.Guid)>=0 && original.GetFrameCount(FrameDimension.Page)>1)return null;
+                float scale=Math.Max(0f,Math.Min(1f,alphaScale));
+                var output=new Bitmap(originalWidth,originalHeight,PixelFormat.Format24bppRgb);
+                bool opaque=true;
+                try
+                {
+                    var rect=new Rectangle(0,0,originalWidth,originalHeight);
+                    var source=original.LockBits(rect,ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        var target=output.LockBits(rect,ImageLockMode.WriteOnly,PixelFormat.Format24bppRgb);
+                        try
+                        {
+                            int rowBytes=originalWidth*3,camRowBytes=camWidth*3;
+                            var row=new byte[rowBytes];var argb=new byte[originalWidth*4];var camRow=new byte[camRowBytes];
+                            for(int y=0;y<originalHeight;y++)
+                            {
+                                Marshal.Copy(IntPtr.Add(source.Scan0,y*source.Stride),argb,0,argb.Length);
+                                for(int x=0,si=0,di=0;x<originalWidth;x++,si+=4,di+=3)
+                                {
+                                    // Transparent originals would need a guessed background.
+                                    if(argb[si+3]!=255){opaque=false;break;}
+                                    row[di]=argb[si];row[di+1]=argb[si+1];row[di+2]=argb[si+2];
+                                }
+                                if(!opaque)break;
+                                if(y>=top && y<top+roiHeight)
+                                {
+                                    Marshal.Copy(IntPtr.Add(cam,(y-top)*camRowBytes),camRow,0,camRowBytes);
+                                    for(int x=0;x<camWidth;x++)
+                                    {
+                                        int ci=x*3;
+                                        byte b=camRow[ci],g=camRow[ci+1],r=camRow[ci+2];
+                                        int luma=(int)(0.299f*r+0.587f*g+0.114f*b);
+                                        if(luma<=alphaCut)continue;
+                                        int a=(int)(luma*scale);
+                                        if(a>255)a=255;
+                                        if(a==0)continue;
+                                        int di=(left+x)*3,inverse=255-a;
+                                        row[di]=(byte)((b*a+row[di]*inverse+127)/255);
+                                        row[di+1]=(byte)((g*a+row[di+1]*inverse+127)/255);
+                                        row[di+2]=(byte)((r*a+row[di+2]*inverse+127)/255);
+                                    }
+                                }
+                                Marshal.Copy(row,0,IntPtr.Add(target.Scan0,y*target.Stride),rowBytes);
+                            }
+                        }
+                        finally {output.UnlockBits(target);}
+                    }
+                    finally {original.UnlockBits(source);}
+                    if(opaque)return output;
+                    output.Dispose();
+                    return null;
+                }
+                catch
+                {
+                    output.Dispose();
+                    throw;
+                }
+            }
+        }
 #endif
 
         public void Dispose(){_flowchart.Dispose();}
@@ -321,6 +470,10 @@ internal static class NeurocleRunner
         public int deviceIndex {get;set;} public bool thresholdFlag {get;set;} public bool fp16 {get;set;}
         public int channels {get;set;} public List<Model> models {get;set;}
         public bool saveFlowchartCam {get;set;} public string camPrefix {get;set;}
+        // Per-predict CAM overlay settings; absent values use the Green defaults (55 %, cut 25). Zero is kept.
+        public int? heatmapAlpha {get;set;} public int? heatmapAlphaCut {get;set;}
+        internal float HeatmapAlphaScale {get {return Math.Max(0,Math.Min(100,heatmapAlpha.HasValue?heatmapAlpha.Value:55))/100f;}}
+        internal int HeatmapAlphaCut {get {return Math.Max(0,Math.Min(255,heatmapAlphaCut.HasValue?heatmapAlphaCut.Value:25));}}
     }
     public sealed class Model
     {
