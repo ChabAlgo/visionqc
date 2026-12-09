@@ -16,7 +16,8 @@ namespace nrt {
   readonly int _id;readonly string _model;readonly DevType _device;
   public Predictor(string path,int flags,int device,int batch,bool fp16,bool threshold,DevType type,int contexts){if(Environment.GetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT")=="1")Environment.Exit(255);_id=System.Threading.Interlocked.Increment(ref NextId);_model=System.IO.Path.GetFileNameWithoutExtension(path);_device=type;}
   public Predictor(int device,string path,bool threshold,int contexts):this(path,0,device,1,false,threshold,DevType.DEVICE_CUDA_GPU,contexts){}
-  public Status get_status(){return Status.STATUS_SUCCESS;}public ModelType get_model_type(){return ModelType.CLASSIFICATION;}
+  // A model named "corrupt" is refused by this V1 Predictor (and by PredictorV2 in the Flowchart fixture).
+  public Status get_status(){return _model.Contains("corrupt")?Status.STATUS_ERROR:Status.STATUS_SUCCESS;}public ModelType get_model_type(){return ModelType.CLASSIFICATION;}
   public int get_num_classes(){return 2;}public string get_class_name(int index){return index==0?"normal":"defect";}
   public string get_model_name(){return "SYNTHETIC TEST MODEL";}public string get_model_version(){return "fixture";}
   public Result predict(Input input){if(Environment.GetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW")=="1")System.Threading.Thread.Sleep(3000);if(System.IO.Path.GetFileName(input.Path).Contains("_crash"))Environment.Exit(254);Observe(input);return new Result(input.Path,_model);}

@@ -8,6 +8,8 @@
 2. CPU 또는 CUDA GPU와 장치 번호를 선택합니다. CPU 번호는 0입니다. 이미지 채널 수는 학습 조건에 맞춰 1 또는 3으로 설정합니다.
 3. Position별 실행용 모델 파일을 지정합니다. 검사 이름은 SDK의 모델 이름 또는 Flowchart 단계의 불량 이름을 사용합니다. 해당 GPU에 최적화된 `.nrpd` Predictor도 선택할 수 있습니다. CPU에서는 `.net`을 사용합니다.
 
+   Neuro-R 5.x SDK는 모델을 만든 Neuro-T 버전에 따라 API가 다릅니다. Neuro-T 5.x(Axion 포함) `.net`·`.nrpd`는 `PredictorV2`와 `InputV2`로만 열리고, Neuro-T 4.x 모델은 `Predictor`와 `Input`을 사용합니다. SDK의 `nrt.cs`에 `PredictorV2`·`ModelV2`·`InputV2`가 있으면 Agent는 `PredictorV2`로 먼저 열고, 실패하면 `Predictor`로 다시 엽니다. 둘 다 실패하면 두 API의 오류를 함께 표시합니다. 각 모델을 연 API는 진단 로그 `NEUROCLE_LOAD`의 `Api=`(예: `Api=PredictorV2:5`)에 기록합니다. V2 API가 없는 SDK에서는 이전처럼 `Predictor`만 사용합니다.
+
    `.nrfc`는 FlowchartV2를 제공하는 SDK에서 실행합니다. 각 단계가 `OK`와 서로 다른 불량 한 종류를 검사하고, `OK`일 때만 다음 단계로 진행하는 순차 이진 분류 Flowchart를 지원합니다.
 4. 검사 이미지 폴더를 추가합니다. 서로 다른 경로의 같은 이름 폴더도 추가할 수 있습니다. 겹치는 폴더를 추가해도 동일 Position의 같은 전체 경로는 한 번만 검사합니다. 설정에 등록된 이미지 제외 폴더와 디렉터리 링크는 건너뜁니다.
 5. **Runtime File Load**를 누릅니다. 초기 최적화에는 몇 분이 걸릴 수 있습니다. 로드 후 실제 Neuro-R 런타임 버전과 모델 이름·유형·클래스를 표시합니다. 선택한 CPU·GPU 장치가 로드된 Runtime과 같으면 준비 상태를 표시하고, 다르면 Runtime File Load를 다시 실행하도록 안내합니다.
@@ -79,5 +81,6 @@ SDK의 DLL이나 생성된 `nrt.cs`를 설치 패키지에 재배포하지 않�
 - 제공된 `.nrfc`로 격리 VisionQC에서 CPU와 RTX 4050 Laptop GPU의 검사 결과를 대조했습니다. GPU에서는 모델 로드에 약 343초가 걸렸고, 지정 이미지 61장의 검사 분기와 OK/NG가 CPU와 일치했습니다. 최대 Score 차이는 약 0.0000064였으며 CSV와 SQLite에 각 61건이 저장됐습니다. 검사 이미지의 기대 라벨 대조, Neuro-T 결과 일치, 대규모 처리 성능은 별도 시험 항목입니다.
 - 별도 SDK 로드 전용 도구에서는 로드 성공을 출력한 뒤 프로세스 종료 코드 `0xC0000409`가 관찰됐습니다. 격리 후보 Agent(버전 표기 1.4.23, 4.8.24와 같은 Flowchart 실행 코드)의 GPU 검사·저장 시험은 종료 코드 0으로 끝났습니다. SDK 단독 종료의 원인은 미확인입니다.
 - 4.8.28 / Agent 1.4.28: 이 PC에서는 Neuro-R SDK 공식 진단이 라이선스 동글을 감지하지 못했고, 실제 SDK 로드는 종료 코드 255로 실패했습니다. 이 버전의 CPU·GPU 실모델 추론은 미검증입니다.
+- 4.8.30 / Agent 1.4.30: 고객 PC(Neuro-R 5.0.4)에서 Neuro-T 5.0.4 분류 `.net` 5개가 V1 `Predictor`에서는 `Invalid model`로 실패하고 `PredictorV2`에서는 모두 로드되며, `InputV2` 추론 확률이 `.nrfc` 결과와 일치함을 별도 시험으로 확인했습니다. 이 PC에서는 5.x 바인딩 컴파일과 모의 SDK 시험(V2 로드·추론, V1 대체, 혼합 순차·병렬, `.nrpd`, 두 API 실패)을 통과했습니다. 실제 SDK 로드는 라이선스 문제로 이전과 같이 종료 코드 255로 실패했습니다.
 
 검증 명령: `tests/neurocle-browser.spec.mjs`, `LocalAgent_v0.2.12/tests/neurocle-native.ps1`. 네이티브 시험은 프로젝트 Temp 안의 독립 폴더를 사용하며, 선택적으로 `-SdkRoot`를 주면 실제 SDK 샘플의 로드 결과도 별도 파일에 기록합니다.

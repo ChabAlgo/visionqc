@@ -1,4 +1,10 @@
-# VisionQC 4.8.29 / Agent 1.4.29
+# VisionQC 4.8.30 / Agent 1.4.30
+
+## 4.8.30 / Agent 1.4.30 (2026-12-09)
+
+- Neuro-T 5.x(Axion 포함) `.net`·`.nrpd` 단독 모델을 Neuro-R 5.x SDK의 `PredictorV2`·`InputV2`로 로드·추론합니다. 이전에는 구버전 `Predictor`만 사용해 `Invalid model`로 실패했습니다.
+- `PredictorV2`가 열지 못하는 Neuro-T 4.x 모델은 기존 `Predictor`로 다시 엽니다. 둘 다 실패하면 두 API의 오류를 함께 표시하고, 사용한 API를 진단 로그 `NEUROCLE_LOAD`의 `Api=`에 기록합니다.
+- 검증 범위: 모의 SDK 시험과 5.x C# 바인딩 컴파일을 통과했습니다. 이 PC는 라이선스가 없어 실제 SDK 로드가 종료 코드 255로 실패하므로, 실제 5.x 모델 추론은 라이선스가 있는 PC에서 확인해야 합니다.
 
 ## 4.8.29 / Agent 1.4.29 (2026-12-09)
 

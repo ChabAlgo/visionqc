@@ -66,7 +66,9 @@ namespace VisionQC.LocalAgent.Services
         internal sealed class Prediction
         {public string id {get;set;} public string result {get;set;} public double score {get;set;} public double rawScore {get;set;} public int predictedClass {get;set;} public string predictedLabel {get;set;} public List<double> probabilities {get;set;} public List<FlowchartPrediction> flowchartStages {get;set;}}
         private sealed class Reply
-        {public bool ok {get;set;} public string error {get;set;} public string scope {get;set;} public string kind {get;set;} public string sdkVersion {get;set;} public List<Metadata> models {get;set;} public List<Prediction> tools {get;set;}}
+        {public bool ok {get;set;} public string error {get;set;} public string scope {get;set;} public string kind {get;set;} public string sdkVersion {get;set;} public List<Metadata> models {get;set;} public List<Prediction> tools {get;set;}
+         // Load reply only: the Neuro-R API that opened each model, in request order (PredictorV2, Predictor or FlowchartV2).
+         public List<string> modelApis {get;set;}}
         // Only this image is affected: no row, no record, no OK/NG; the run continues with the next image.
         private sealed class ImageFailure : Exception {internal readonly string Kind;internal ImageFailure(string kind,string message):base(message){Kind=kind;}}
         // The child died, timed out, broke the protocol, or reported unusable native state. The runtime is unloaded.
@@ -201,7 +203,7 @@ namespace VisionQC.LocalAgent.Services
                 AssignToolNames(config,reply.models);
                 var runtime=new {device=config.device,deviceIndex=config.deviceIndex,fp16=config.fp16,thresholdFlag=config.thresholdFlag,saveFlowchartCam=config.saveFlowchartCam,
                     models=config.positions.SelectMany(p=>p.models).Select(m=>new {id=m.id,path=m.path}).ToArray()};
-                AgentDiagnostics.Write("NEUROCLE_LOAD","Device="+config.device+":"+config.deviceIndex+" | FP16="+config.fp16+" | Models="+reply.models.Count+" | LoadMs="+watch.ElapsedMilliseconds+" | ChildCpuMs="+child.CpuMilliseconds());
+                AgentDiagnostics.Write("NEUROCLE_LOAD","Device="+config.device+":"+config.deviceIndex+" | FP16="+config.fp16+" | Models="+reply.models.Count+ModelApis(reply.modelApis)+" | LoadMs="+watch.ElapsedMilliseconds+" | ChildCpuMs="+child.CpuMilliseconds());
                 lock(_sync){_sdk=NeurocleSdk.Describe(sdk).WithRuntimeVersion(reply.sdkVersion);_metadata=reply.models;_runtime=runtime;_ready=true;_signature=signature;_stage="loaded";_loadMs=watch.ElapsedMilliseconds;}
             }
             catch(OperationCanceledException){throw;}
@@ -211,6 +213,11 @@ namespace VisionQC.LocalAgent.Services
                 AgentDiagnostics.Write("NEUROCLE_LOAD_FAILED",requested+" | Phase="+phase+" | "+ex.GetType().Name+": "+OneLine(ex.Message));
                 throw;
             }
+        }
+        private static string ModelApis(List<string> apis)
+        {
+            if(apis==null||apis.Count==0)return "";
+            return " | Api="+string.Join(",",apis.GroupBy(api=>api,StringComparer.Ordinal).OrderBy(g=>g.Key,StringComparer.Ordinal).Select(g=>g.Key+":"+g.Count()));
         }
         // Tool identity comes from the SDK (stage defect label or model name), never from the editable display name.
         private static void AssignToolNames(Config config,List<Metadata> metadata)
@@ -265,7 +272,9 @@ namespace VisionQC.LocalAgent.Services
             string binding=File.ReadAllText(Path.Combine(sdk,"csharp","nrt.cs")),source;
             using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("VisionQC.NeurocleRunner.cs"))
             {if(stream==null)throw new FileNotFoundException("뉴로클 연결 모듈이 없습니다. Agent를 업데이트하세요.");using(var reader=new StreamReader(stream))source=reader.ReadToEnd();}
-            string variant=requiresFlowchart?"flowchart-v2\n":"predictor\n";
+            bool predictorV2=PredictorV2BindingAvailable(binding);
+            // Compiler symbols are part of the cache key, so a changed SDK API always rebuilds the runner.
+            string variant=(requiresFlowchart?"flowchart-v2":"predictor")+(predictorV2?"|predictor-v2":"")+"\n";
             string key;using(var sha=SHA256.Create())key=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(variant+source+binding))).Replace("-","");
             string directory=Path.Combine(_root,"sdk-cache",key),executable=Path.Combine(directory,"VisionQC.NeurocleRunner.exe");
             if(File.Exists(executable))return executable;
@@ -275,6 +284,8 @@ namespace VisionQC.LocalAgent.Services
                 var options=new CompilerParameters(new[]{"System.dll","System.Core.dll","System.Web.Extensions.dll","System.Drawing.dll"},executable,false)
                     {GenerateExecutable=true,GenerateInMemory=false,CompilerOptions="/platform:x64 /unsafe /optimize+",TempFiles=new TempFileCollection(directory,false)};
                 if(requiresFlowchart)options.CompilerOptions+=" /define:VISIONQC_FLOWCHART_V2";
+                // Neuro-T 5.x .net/.nrpd models open only through PredictorV2; older models keep the V1 Predictor fallback.
+                if(predictorV2)options.CompilerOptions+=" /define:VISIONQC_PREDICTOR_V2";
                 if(requiresFlowchart && binding.Contains("MODELIO_OUT_CAM") && binding.Contains("public CAMList cams"))
                     options.CompilerOptions+=" /define:VISIONQC_NEUROCLE_CAM";
                 // Bindings without the typed PredictorV2 ROI API keep saving the raw CAM.
@@ -294,6 +305,14 @@ namespace VisionQC.LocalAgent.Services
         private static bool FlowchartBindingAvailable(string binding)
         {
             return binding.Contains("public class FlowchartV2") && binding.Contains("get_result_by_model_idx(");
+        }
+        // Standalone V2 API used by the runner: PredictorV2 file and .nrpd constructors, ModelV2 flags and predict(InputV2).
+        private static bool PredictorV2BindingAvailable(string binding)
+        {
+            return binding.Contains("class PredictorV2") && binding.Contains("class ModelV2") && binding.Contains("class InputV2") &&
+                binding.Contains("public PredictorV2(string model_path, int modelio_flag, int device_idx, int batch_size, bool fp16_flag, bool threshold_flag, DevType type)") &&
+                binding.Contains("public PredictorV2(int device_idx, string predictor_path, bool threshold_flag, int context_cnt)") &&
+                binding.Contains("public Result predict(InputV2 input)");
         }
         // Exact generated shape: owned INT32 NDBuffer from get_roi_info() plus is_patch_mode(), both bound to PredictorV2 natives.
         private static bool RoiBindingAvailable(string binding)

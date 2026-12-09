@@ -143,16 +143,66 @@ internal static class NeurocleServiceTests
    VerifyCamRoi(root,output,flowchart,bindingPath,args[2],args[3]);
    VerifyCamUnavailable(assembly,root,output,flowchart);
    VerifyMissingCamFile(root);
+   VerifyPredictorV2(root,sdk,output);
    if(args.Length>4)
    {
-    var actual=new {runtimeDirectory=args[4],device="cpu",deviceIndex=0,channels=3,thresholdFlag=true,positions=new[]{new {key="sample",name="SAMPLE",models=new[]{new {id="sample",name="SDK sample",path=Path.Combine(args[4],"NRT_Example_4","example_data","cls_ex_model.net")}}}}};
-    Assert((bool)Map(Call("Begin",Json.Serialize(actual),false))["ok"],"real SDK load request accepted");var native=Wait();
-    File.WriteAllText(Path.Combine(root,"real-sdk-status.json"),Json.Serialize(native),new UTF8Encoding(false));
-    Console.WriteLine("REAL SDK: "+native["stage"]+" | "+native["error"]);
+    // Neuro-T 4.x (NRT_Example_4) and 5.x (NRT_Example) samples, each when the SDK ships it.
+    foreach(var sample in new[]{Tuple.Create("NRT_Example_4","cls_ex_model.net"),Tuple.Create("NRT_Example","cla_ex_model.net")})
+    {
+     string samplePath=Path.Combine(args[4],sample.Item1,"example_data",sample.Item2);
+     if(!File.Exists(samplePath))continue;
+     var actual=new {runtimeDirectory=args[4],device="cpu",deviceIndex=0,channels=3,thresholdFlag=true,positions=new[]{new {key="sample",name="SAMPLE",models=new[]{new {id="sample",name="SDK sample",path=samplePath}}}}};
+     Assert((bool)Map(Call("Begin",Json.Serialize(actual),false))["ok"],"real SDK load request accepted");var native=Wait();
+     File.WriteAllText(Path.Combine(root,"real-sdk-status-"+sample.Item1+".json"),Json.Serialize(native),new UTF8Encoding(false));
+     string api=LogLines().LastOrDefault(line=>line.Contains("NEUROCLE_LOAD |")||line.Contains("NEUROCLE_LOAD_FAILED"));
+     Console.WriteLine("REAL SDK "+sample.Item1+"/"+sample.Item2+": "+native["stage"]+" | "+native["error"]+" | "+api);
+    }
    }
    File.WriteAllText(Path.Combine(root,"assertions.json"),Json.Serialize(new {passed=true,synthetic=true,runId=run,outputs=outputs}),new UTF8Encoding(false));Console.WriteLine("PASS: Neurocle synthetic native-process integration scenarios");
   }
   finally{((IDisposable)Service).Dispose();Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_SDK",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_TRACE",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT",null);}
+ }
+
+ // SDK with the standalone V2 API (Neuro-R 5.x): .net/.nrpd open through PredictorV2 + InputV2 first; a model that V2 refuses
+ // (status) or rejects (exception) falls back to the V1 Predictor + Input; when both refuse, the load names both errors.
+ static void VerifyPredictorV2(string root,string sdk,string output)
+ {
+  string folder=Path.Combine(root,"predictor-v2");Directory.CreateDirectory(folder);
+  string opened=Path.Combine(folder,"v2-opened.txt");
+  Func<string,string> model=name=>{string path=Path.Combine(folder,name);File.WriteAllText(path,"SYNTHETIC FIXTURE");return path;};
+  string v2=model("v2.net"),legacy=model("legacy4x.net"),thrown=model("throwv2.net"),corrupt=model("corrupt.net"),optimized=model("v2opt.nrpd");
+  string images=Images(root,"predictor-v2","v_ok.png","v_ng.png");
+  Func<string,int,string[],string> config=(device,parallelism,paths)=>Json.Serialize(new {runtimeDirectory=sdk,device,deviceIndex=0,channels=3,thresholdFlag=true,parallelism,outputRoot=output,positions=new[]{
+   new {key="v2",name="V2",imageRoots=new[]{images},models=paths.Select(path=>new {id="v2/"+Path.GetFileNameWithoutExtension(path),name=Path.GetFileName(path),path,okClasses=new[]{0},scoreScale=1.0,policyConfirmed=true}).ToArray()}}});
+  Func<string> lastLoad=()=>LogLines().Last(line=>line.Contains("NEUROCLE_LOAD |")||line.Contains("NEUROCLE_LOAD_FAILED |"));
+  var mixed=new[]{v2,legacy,thrown};
+  Load(config("cpu",1,mixed),"V2 with V1 fallback");
+  Assert(lastLoad().Contains("| Models=3 | Api=Predictor:2,PredictorV2:1 |"),"load log names the API per model: "+lastLoad());
+  Assert(File.ReadAllLines(opened).SequenceEqual(new[]{"v2|DEVICE_CPU","legacy4x|DEVICE_CPU"}),"PredictorV2 tried first on the selected device: "+string.Join(";",File.ReadAllLines(opened)));
+  var serial=Simulate(config("cpu",1,mixed),"V2 serial");
+  Counts(serial,"completed","",2,2,0,true,"V2 serial");
+  string header=File.ReadLines(((System.Collections.ArrayList)serial["outputFiles"]).Cast<string>().First()).First();
+  Assert(header.Contains("SYNTHETIC V2 MODEL")&&header.Contains("SYNTHETIC TEST MODEL"),"V2 and fallback V1 models both report SDK names: "+header);
+  var rows=Rows(serial);
+  Assert(RawTools(rows.Single(r=>r.Contains("v_ng")))=="v2/v2=NG@0.9;v2/legacy4x=NG@0.9;v2/throwv2=NG@0.9"&&
+   RawTools(rows.Single(r=>r.Contains("v_ok")))=="v2/v2=OK@0.1;v2/legacy4x=OK@0.1;v2/throwv2=OK@0.1","V2 InputV2 and V1 Input results read the same way");
+  // Parallel workers use the same mixed V1/V2 Predictors; rows equal the serial run.
+  var parallel=Simulate(config("cpu",3,mixed),"V2 parallel");
+  Counts(parallel,"completed","",2,2,0,true,"V2 parallel");
+  // Raw JSON key order is not part of the result: compare the columns before it and the parsed Tool results.
+  Func<List<string>,string> comparable=list=>string.Join("\n",list.Select(r=>r.Substring(0,r.IndexOf(",\"[",StringComparison.Ordinal))+"|"+RawTools(r)));
+  Assert(comparable(Rows(parallel))==comparable(rows),"parallel mixed V1/V2 rows equal serial");
+  // .nrpd uses the PredictorV2 optimized-predictor constructor on the GPU.
+  File.Delete(opened);
+  Load(config("gpu",1,new[]{optimized}),"V2 nrpd");
+  Assert(lastLoad().Contains("| Api=PredictorV2:1 |")&&File.ReadAllText(opened)=="v2opt|DEVICE_CUDA_GPU\n","nrpd opened through PredictorV2: "+lastLoad());
+  // Both APIs refuse: the load fails in the SDK phase with each API's error.
+  Assert((bool)Map(Call("Begin",config("cpu",1,new[]{v2,corrupt}),false))["ok"],"refused model load accepted");
+  var refused=Wait();string error=refused["error"].ToString();
+  Assert((string)refused["stage"]=="failed"&&!(bool)refused["ready"]&&error.Contains("PredictorV2: STATUS_ERROR")&&error.Contains("Predictor: STATUS_ERROR"),"both API errors reported: "+error);
+  Assert(lastLoad().Contains("NEUROCLE_LOAD_FAILED")&&lastLoad().Contains("Phase=sdk-load"),"refusal logged in the SDK load phase: "+lastLoad());
+  Load(config("cpu",1,new[]{v2}),"V2 reload after refusal");
+  Console.WriteLine("PASS: PredictorV2 + InputV2 for .net/.nrpd, V1 fallback on status and exception, mixed serial/parallel results, both-API failure");
  }
 
  static string FlowchartConfig(string sdk,string output,string model,string images)
