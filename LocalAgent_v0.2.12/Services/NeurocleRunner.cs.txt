@@ -36,7 +36,7 @@ internal static class NeurocleRunner
     private static int Run()
     {
         var json = new JavaScriptSerializer { MaxJsonLength=8*1024*1024 };
-        var predictors = new Dictionary<string,nrt.Predictor>(StringComparer.Ordinal);
+        var predictors = new Dictionary<string,StandalonePredictor>(StringComparer.Ordinal);
 #if VISIONQC_FLOWCHART_V2
         var flowcharts = new Dictionary<string,ClassificationFlowchart>(StringComparer.Ordinal);
 #endif
@@ -54,7 +54,7 @@ internal static class NeurocleRunner
 #if VISIONQC_FLOWCHART_V2
                         foreach(var value in flowcharts.Values)value.Dispose(); flowcharts.Clear();
 #endif
-                        var metadata=new List<object>();
+                        var metadata=new List<object>();var apis=new List<string>();
                         foreach(var model in request.models)
                         {
                             if(string.Equals(Path.GetExtension(model.path),".nrfc",StringComparison.OrdinalIgnoreCase))
@@ -64,33 +64,27 @@ internal static class NeurocleRunner
                                 flowcharts.Add(model.id,flowchart);
                                 metadata.Add(new {id=model.id,name=Path.GetFileNameWithoutExtension(model.path),version=flowchart.Version,
                                     classes=new object[0],flowchartStages=flowchart.Stages});
+                                apis.Add("FlowchartV2");
                                 continue;
 #else
                                 throw new NotSupportedException(".nrfc Flowchart에는 FlowchartV2를 제공하는 Neuro-R SDK가 필요합니다.");
 #endif
                             }
-                            nrt.Predictor predictor;
-                            if(Path.GetExtension(model.path).Equals(".nrpd",StringComparison.OrdinalIgnoreCase))
-                            {
-                                if(request.device!="gpu")throw new InvalidOperationException(".nrpd는 해당 GPU에 최적화된 Predictor입니다. CPU는 .net 모델을 선택하세요.");
-                                predictor=new nrt.Predictor(request.deviceIndex,model.path,request.thresholdFlag,1);
-                            }
-                            else predictor=new nrt.Predictor(model.path,nrt.Model.MODELIO_DEFAULT,request.deviceIndex,1,request.fp16,request.thresholdFlag,
-                                request.device=="gpu"?nrt.DevType.DEVICE_CUDA_GPU:nrt.DevType.DEVICE_CPU,1);
+                            var predictor=StandalonePredictor.Load(model,request);
                             predictors.Add(model.id,predictor);
-                            Check(predictor.get_status());
-                            int type=(int)predictor.get_model_type();
+                            apis.Add(predictor.Api);
+                            int type=predictor.ModelType;
                             if(type!=1 && type!=2 && type!=7 && type!=8)
                                 throw new NotSupportedException("지원하지 않는 모델 형식입니다 (ModelType="+type+"). 현재 분류·분할·이상 분류·이상 분할을 지원합니다.");
                             var classes=new List<object>();
-                            for(int c=0;c<predictor.get_num_classes();c++)classes.Add(new {index=c,name=predictor.get_class_name(c)});
-                            metadata.Add(new {id=model.id,name=predictor.get_model_name(),modelType=type,version=predictor.get_model_version(),classes=classes});
+                            for(int c=0;c<predictor.NumClasses;c++)classes.Add(new {index=c,name=predictor.ClassName(c)});
+                            metadata.Add(new {id=model.id,name=predictor.ModelName,modelType=type,version=predictor.ModelVersion,classes=classes});
                         }
                         string sdkVersion="";
 #if VISIONQC_NEUROCLE_VERSION
                         sdkVersion=nrt.nrt.get_version_str();
 #endif
-                        Write(json,new {ok=true,models=metadata,sdkVersion});
+                        Write(json,new {ok=true,models=metadata,sdkVersion,modelApis=apis});
                     }
                     else if(request.command=="predict")
                     {
@@ -145,23 +139,18 @@ internal static class NeurocleRunner
         }
         return 0;
     }
-    private static nrt.Predictor Lookup(Dictionary<string,nrt.Predictor> predictors,Model model)
+    private static StandalonePredictor Lookup(Dictionary<string,StandalonePredictor> predictors,Model model)
     {
-        nrt.Predictor predictor;
+        StandalonePredictor predictor;
         if(!predictors.TryGetValue(model.id,out predictor))throw new InvalidOperationException("모델을 다시 로드하세요.");
         if(model.scoreScale<=0 || double.IsInfinity(model.scoreScale) || double.IsNaN(model.scoreScale))throw new ConfigException("Score 배율이 유효하지 않습니다.");
         return predictor;
     }
     // One standalone model on one image with its own Input and Result. Sets the calling thread's phase only.
-    private static object PredictNet(Model model,nrt.Predictor predictor,Request request)
+    private static object PredictNet(Model model,StandalonePredictor predictor,Request request)
     {
-        int type=(int)predictor.get_model_type();
-        _phase="input";
-        using(var input=new nrt.Input())
-        {
-            Check(input.extend(request.path,request.channels));
-            _phase="sdk";
-            using(var result=predictor.predict(input))
+        int type=predictor.ModelType;
+        return predictor.Predict(request.path,request.channels,result=>
             {
                 Check(result.get_status());
                 _phase="result";
@@ -174,7 +163,7 @@ internal static class NeurocleRunner
                         if(classes.get_count()!=1)throw new InvalidDataException("분류 결과 수가 입력과 다릅니다.");
                         using(var value=classes.get(0))predicted=value.idx;
                     }
-                    int classCount=predictor.get_num_classes();
+                    int classCount=predictor.NumClasses;
                     if(predicted<0||predicted>=classCount)throw new InvalidDataException("Neuro-R에서 확정하지 못한 분류 클래스입니다: "+predicted);
                     ng=!model.okClasses.Contains(predicted);
                     using(var probs=result.probs)
@@ -197,16 +186,15 @@ internal static class NeurocleRunner
                 // A score scale that does not fit the model is a run setting, not an image defect: stop instead of dropping high scores.
                 if(double.IsNaN(score)||double.IsInfinity(score)||score<0||score>1)
                     throw new ConfigException("Score가 0~1 범위를 벗어났습니다. 원시 Score="+raw.ToString("R",CultureInfo.InvariantCulture)+". 모델의 Score 배율을 확인하세요.");
-                return new {id=model.id,result=ng?"NG":"OK",score=score,rawScore=raw,predictedClass=predicted,predictedLabel=predicted>=0?predictor.get_class_name(predicted):"",probabilities=probabilities};
-            }
-        }
+                return (object)new {id=model.id,result=ng?"NG":"OK",score=score,rawScore=raw,predictedClass=predicted,predictedLabel=predicted>=0?predictor.ClassName(predicted):"",probabilities=probabilities};
+            });
     }
     // Independent .net models of one image at once: a distinct already-loaded Predictor, Input and Result per model, at most
     // width at a time. Every model runs to the end; the reply is the full Tool list in request order or one failure, never partial.
-    private static List<object> PredictParallel(Request request,Dictionary<string,nrt.Predictor> predictors,int width)
+    private static List<object> PredictParallel(Request request,Dictionary<string,StandalonePredictor> predictors,int width)
     {
         int count=request.models.Count;
-        var selected=new nrt.Predictor[count];
+        var selected=new StandalonePredictor[count];
         for(int index=0;index<count;index++)
         {
             var model=request.models[index];
@@ -236,6 +224,144 @@ internal static class NeurocleRunner
             if(errors[index]!=null && (chosen<0 || Severity(scopes[index])<Severity(scopes[chosen])))chosen=index;
         if(chosen>=0)throw new IndexedFailure(scopes[chosen],kinds[chosen],errors[chosen]);
         return new List<object>(results);
+    }
+    // One standalone .net/.nrpd model behind the Neuro-R API that opened it. Neuro-T 5.x models open only through
+    // PredictorV2 + InputV2; Neuro-T 4.x models keep the V1 Predictor + Input. Both return the same nrt.Result shape.
+    private sealed class StandalonePredictor : IDisposable
+    {
+        private nrt.Predictor _v1;
+#if VISIONQC_PREDICTOR_V2
+        private nrt.PredictorV2 _v2;
+#endif
+        internal string Api {get; private set;}
+        internal int ModelType {get; private set;}
+        internal int NumClasses {get; private set;}
+        internal string ModelName {get; private set;}
+        internal string ModelVersion {get; private set;}
+        private string[] _classNames;
+
+        private StandalonePredictor() {}
+
+        internal static StandalonePredictor Load(Model model,Request request)
+        {
+            bool optimized=Path.GetExtension(model.path).Equals(".nrpd",StringComparison.OrdinalIgnoreCase);
+            if(optimized && request.device!="gpu")throw new InvalidOperationException(".nrpd는 해당 GPU에 최적화된 Predictor입니다. CPU는 .net 모델을 선택하세요.");
+#if VISIONQC_PREDICTOR_V2
+            // V2 first: it is the only API that opens Neuro-T 5.x models. A V2 refusal (an older model) falls back to V1.
+            string v2Error=null,v1Error=null;
+            var loaded=TryLoad(()=>LoadV2(model,request,optimized),out v2Error)??TryLoad(()=>LoadV1(model,request,optimized),out v1Error);
+            if(loaded!=null)return loaded;
+            throw new InvalidOperationException("Neuro-R 모델을 열지 못했습니다. PredictorV2: "+v2Error+" / Predictor: "+v1Error);
+#else
+            var predictor=LoadV1(model,request,optimized);
+            try {Check(predictor._v1.get_status());}
+            catch {predictor.Dispose();throw;}
+            return predictor.Describe();
+#endif
+        }
+
+        private static StandalonePredictor LoadV1(Model model,Request request,bool optimized)
+        {
+            var predictor=new StandalonePredictor{Api="Predictor"};
+            predictor._v1=optimized
+                ? new nrt.Predictor(request.deviceIndex,model.path,request.thresholdFlag,1)
+                : new nrt.Predictor(model.path,nrt.Model.MODELIO_DEFAULT,request.deviceIndex,1,request.fp16,request.thresholdFlag,Device(request),1);
+            return predictor;
+        }
+
+#if VISIONQC_PREDICTOR_V2
+        private static StandalonePredictor LoadV2(Model model,Request request,bool optimized)
+        {
+            var predictor=new StandalonePredictor{Api="PredictorV2"};
+            // The 8th file-constructor argument is NDBuffer enh_target in V2, not context_cnt: use the 7-argument overload.
+            predictor._v2=optimized
+                ? new nrt.PredictorV2(request.deviceIndex,model.path,request.thresholdFlag,1)
+                : new nrt.PredictorV2(model.path,nrt.ModelV2.MODELIO_DEFAULT,request.deviceIndex,1,request.fp16,request.thresholdFlag,Device(request));
+            return predictor;
+        }
+
+        // Opens one API and confirms its status. A refusal is released and returned as text for the next attempt;
+        // a fault that leaves this process untrustworthy still ends the worker.
+        private static StandalonePredictor TryLoad(Func<StandalonePredictor> open,out string error)
+        {
+            error=null;
+            StandalonePredictor predictor=null;
+            try
+            {
+                predictor=open();
+                var status=predictor._v2!=null?predictor._v2.get_status():predictor._v1.get_status();
+                if(status==nrt.Status.STATUS_SUCCESS)return predictor.Describe();
+                error=status+": "+nrt.nrt.get_last_error_msg();
+            }
+            catch(Exception ex)
+            {
+                if(Fatal(ex))throw;
+                error=ex.Message;
+            }
+            if(predictor!=null)predictor.Dispose();
+            return null;
+        }
+#endif
+
+        private static bool Fatal(Exception ex)
+        {
+            return ex is OutOfMemoryException || ex is SEHException || ex is AccessViolationException || ex is StackOverflowException || ex is InsufficientExecutionStackException;
+        }
+
+        private static nrt.DevType Device(Request request) {return request.device=="gpu"?nrt.DevType.DEVICE_CUDA_GPU:nrt.DevType.DEVICE_CPU;}
+
+        // Model facts are read once after a successful load; parallel predicts only read these copies.
+        private StandalonePredictor Describe()
+        {
+            try
+            {
+#if VISIONQC_PREDICTOR_V2
+                if(_v2!=null)
+                {
+                    ModelType=(int)_v2.get_model_type();NumClasses=_v2.get_num_classes();ModelName=_v2.get_model_name();ModelVersion=_v2.get_model_version();
+                    _classNames=new string[Math.Max(NumClasses,0)];
+                    for(int c=0;c<_classNames.Length;c++)_classNames[c]=_v2.get_class_name(c);
+                    return this;
+                }
+#endif
+                ModelType=(int)_v1.get_model_type();NumClasses=_v1.get_num_classes();ModelName=_v1.get_model_name();ModelVersion=_v1.get_model_version();
+                _classNames=new string[Math.Max(NumClasses,0)];
+                for(int c=0;c<_classNames.Length;c++)_classNames[c]=_v1.get_class_name(c);
+                return this;
+            }
+            catch {Dispose();throw;}
+        }
+
+        internal string ClassName(int index) {return index>=0&&index<_classNames.Length?_classNames[index]:"";}
+
+        // One image through this model's own Input type. The Input outlives the Result, as with direct SDK use.
+        internal T Predict<T>(string path,int channels,Func<nrt.Result,T> read)
+        {
+            _phase="input";
+#if VISIONQC_PREDICTOR_V2
+            if(_v2!=null)
+            using(var input=new nrt.InputV2())
+            {
+                Check(input.extend(path,channels));
+                _phase="sdk";
+                using(var result=_v2.predict(input))return read(result);
+            }
+#endif
+            using(var input=new nrt.Input())
+            {
+                Check(input.extend(path,channels));
+                _phase="sdk";
+                using(var result=_v1.predict(input))return read(result);
+            }
+        }
+
+        public void Dispose()
+        {
+#if VISIONQC_PREDICTOR_V2
+            if(_v2!=null){_v2.Dispose();_v2=null;}
+#endif
+            if(_v1!=null){_v1.Dispose();_v1=null;}
+        }
     }
     private static int Severity(string scope) {return scope=="worker"?0:scope=="storage"?1:scope=="config"?2:3;}
     private sealed class IndexedFailure : Exception

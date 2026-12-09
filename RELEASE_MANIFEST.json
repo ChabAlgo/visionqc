@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.29-agent-v1.4.29",
-  "webVersion": "4.8.29",
-  "agentVersion": "1.4.29",
-  "minimumAgentVersion": "1.4.29",
+  "releaseTag": "visionqc-v4.8.30-agent-v1.4.30",
+  "webVersion": "4.8.30",
+  "agentVersion": "1.4.30",
+  "minimumAgentVersion": "1.4.30",
   "compatibility": {
-    "web": "4.8.29",
-    "agent": "1.4.29"
+    "web": "4.8.30",
+    "agent": "1.4.30"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.29.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.29.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.30.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.30.zip",
     "sha256": {
-      "agentInstaller": "a34dd6a1afe76ba003513dd26920942068c5162b37ba6b4c76d71acd5a71e3a8",
-      "offlinePackage": "07727c1e2e1231154126a515d01303bb374a35eda7f1d15dde978305ec8a76c6"
+      "agentInstaller": "100e131ab964c680a9e65abf8a737bfaf3eb7e4e4a2545c89da77b7db8805d0b",
+      "offlinePackage": "e57a770eeb5858cb1828edf9c702e645ef3aa83a78c22ecb187a455b05e87961"
     }
   },
-  "notes": "뉴로클 .nrfc는 기존 Flowchart 순서대로 실행합니다. 독립 .net 모델은 CPU·CUDA에서 동시 실행 모델 수 1~5를 선택할 수 있습니다. 각 실행의 시간과 Tool 실행 수를 JSON에 기록합니다. 실측은 라이선스가 있는 지정 PC에서 진행합니다."
+  "notes": "Neuro-T 5.x(Axion 포함) .net·.nrpd 모델을 Neuro-R 5.x SDK의 PredictorV2로 로드합니다. Neuro-T 4.x 모델은 기존 Predictor로 로드합니다. 사용한 API를 진단 로그에 기록합니다."
 }

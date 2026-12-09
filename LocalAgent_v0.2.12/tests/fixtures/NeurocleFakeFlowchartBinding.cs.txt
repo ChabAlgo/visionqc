@@ -61,18 +61,35 @@ namespace nrt
         }
     }
 
-    public sealed class PredictorV2 : System.IDisposable
+    public class PredictorV2 : System.IDisposable
     {
         // Same native entry point names as the generated binding; the Agent requires them before enabling ROI.
         private const string IsPatchModeSymbol = "PredictorV2_is_patch_mode";
         private const string GetRoiInfoSymbol = "PredictorV2_get_roi_info";
         private readonly string _path;
         private readonly int _index;
+        // Standalone .net/.nrpd opened directly (Neuro-T 5.x shape). Like the generated binding, the 8th file-constructor
+        // argument would be NDBuffer enh_target, so only the 7-argument overload exists here.
+        // "legacy4x" models are refused (status), "throwv2" models throw; both must fall back to the V1 Predictor.
+        private readonly bool _standalone;
+        private readonly string _model;
         internal PredictorV2(string path, int index) { _path = path; _index = index; }
+        public PredictorV2(string model_path, int modelio_flag, int device_idx, int batch_size, bool fp16_flag, bool threshold_flag, DevType type)
+        {
+            _path = model_path; _standalone = true; _model = System.IO.Path.GetFileNameWithoutExtension(model_path);
+            if (_model.Contains("throwv2")) throw new System.ApplicationException("fixture: PredictorV2 rejected the model");
+            System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(model_path), "v2-opened.txt"), _model + "|" + type + "\n");
+        }
+        public PredictorV2(int device_idx, string predictor_path, bool threshold_flag, int context_cnt)
+            : this(predictor_path, 0, device_idx, 1, false, threshold_flag, DevType.DEVICE_CUDA_GPU) {}
+        public Status get_status() { return _standalone && (_model.Contains("legacy4x") || _model.Contains("corrupt")) ? Status.STATUS_ERROR : Status.STATUS_SUCCESS; }
+        public string get_model_name() { return "SYNTHETIC V2 MODEL"; }
+        public Result predict(InputV2 input) { return new Result(input.Path, _model); }
         public ModelType get_model_type() { return ModelType.CLASSIFICATION; }
         public int get_num_classes() { return 2; }
         public string get_class_name(int classIndex)
         {
+            if (_standalone) return classIndex == 0 ? "normal" : "defect";
             if (classIndex == 0) return _path.Contains("no_ok") ? "NORMAL" : "OK";
             return _index == 0 || _path.Contains("duplicates") ? "Crack" : "FoilDamage";
         }
