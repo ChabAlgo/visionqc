@@ -99,6 +99,10 @@ internal static class NeurocleRunner
                         _phase="worker";
                         try
                         {
+                        // Opt-in .net parallelism, capped by this Position's model count. 1 keeps the serial loop below unchanged.
+                        int width=Math.Min(Math.Max(request.parallelism,1),request.models.Count);
+                        if(width>1)output=PredictParallel(request,predictors,width);
+                        else
                         for(int modelIndex=0;modelIndex<request.models.Count;modelIndex++)
                         {
                             var model=request.models[modelIndex];
@@ -112,60 +116,16 @@ internal static class NeurocleRunner
                                 continue;
                             }
 #endif
-                            nrt.Predictor predictor;
-                            if(!predictors.TryGetValue(model.id,out predictor))throw new InvalidOperationException("모델을 다시 로드하세요.");
-                            if(model.scoreScale<=0 || double.IsInfinity(model.scoreScale) || double.IsNaN(model.scoreScale))throw new ConfigException("Score 배율이 유효하지 않습니다.");
-                            int type=(int)predictor.get_model_type();
-                            _phase="input";
-                            using(var input=new nrt.Input())
-                            {
-                                Check(input.extend(request.path,request.channels));
-                                _phase="sdk";
-                                using(var result=predictor.predict(input))
-                                {
-                                    Check(result.get_status());
-                                    _phase="result";
-                                    double raw=0; bool ng=false; int predicted=-1;
-                                    var probabilities=new List<double>();
-                                    if(type==1)
-                                    {
-                                        using(var classes=result.classes)
-                                        {
-                                            if(classes.get_count()!=1)throw new InvalidDataException("분류 결과 수가 입력과 다릅니다.");
-                                            using(var value=classes.get(0))predicted=value.idx;
-                                        }
-                                        int classCount=predictor.get_num_classes();
-                                        if(predicted<0||predicted>=classCount)throw new InvalidDataException("Neuro-R에서 확정하지 못한 분류 클래스입니다: "+predicted);
-                                        ng=!model.okClasses.Contains(predicted);
-                                        using(var probs=result.probs)
-                                        for(int c=0;c<classCount;c++)
-                                        { double prob=probs.get(0,c); probabilities.Add(prob); if(!model.okClasses.Contains(c))raw=Math.Max(raw,prob); }
-                                    }
-                                    else if(type==7)
-                                    { using(var probs=result.probs)raw=probs.get(0,0); ng=raw>=model.anomalyThreshold; }
-                                    else
-                                    {
-                                        using(var blobs=result.blobs)
-                                        for(int b=0;b<(int)blobs.get_count();b++)
-                                        using(var blob=blobs.get(b))
-                                        {
-                                            if(blob.batch_idx!=0)throw new InvalidDataException("분할 결과의 Batch 번호가 다릅니다.");
-                                            if(!model.okClasses.Contains(blob.class_idx)) {ng=true;raw=Math.Max(raw,blob.prob);}
-                                        }
-                                    }
-                                    double score=raw/model.scoreScale;
-                                    // A score scale that does not fit the model is a run setting, not an image defect: stop instead of dropping high scores.
-                                    if(double.IsNaN(score)||double.IsInfinity(score)||score<0||score>1)
-                                        throw new ConfigException("Score가 0~1 범위를 벗어났습니다. 원시 Score="+raw.ToString("R",CultureInfo.InvariantCulture)+". 모델의 Score 배율을 확인하세요.");
-                                    output.Add(new {id=model.id,result=ng?"NG":"OK",score=score,rawScore=raw,predictedClass=predicted,predictedLabel=predicted>=0?predictor.get_class_name(predicted):"",probabilities=probabilities});
-                                }
-                            }
+                            output.Add(PredictNet(model,Lookup(predictors,model),request));
                         }
                         }
                         catch(Exception ex)
                         {
-                            string scope=Scope(ex);
-                            Write(json,new {ok=false,scope,kind=scope=="image"?_phase:scope,error=ex.Message});
+                            var indexed=ex as IndexedFailure;
+                            string scope=indexed!=null?indexed.ScopeName:Scope(ex);
+                            string kind=indexed!=null?indexed.Kind:(scope=="image"?_phase:scope);
+                            _phase="worker";
+                            Write(json,new {ok=false,scope,kind,error=ex.Message});
                             continue;
                         }
                         Write(json,new {ok=true,tools=output});
@@ -184,6 +144,104 @@ internal static class NeurocleRunner
             nrt.nrt.cleanup();
         }
         return 0;
+    }
+    private static nrt.Predictor Lookup(Dictionary<string,nrt.Predictor> predictors,Model model)
+    {
+        nrt.Predictor predictor;
+        if(!predictors.TryGetValue(model.id,out predictor))throw new InvalidOperationException("모델을 다시 로드하세요.");
+        if(model.scoreScale<=0 || double.IsInfinity(model.scoreScale) || double.IsNaN(model.scoreScale))throw new ConfigException("Score 배율이 유효하지 않습니다.");
+        return predictor;
+    }
+    // One standalone model on one image with its own Input and Result. Sets the calling thread's phase only.
+    private static object PredictNet(Model model,nrt.Predictor predictor,Request request)
+    {
+        int type=(int)predictor.get_model_type();
+        _phase="input";
+        using(var input=new nrt.Input())
+        {
+            Check(input.extend(request.path,request.channels));
+            _phase="sdk";
+            using(var result=predictor.predict(input))
+            {
+                Check(result.get_status());
+                _phase="result";
+                double raw=0; bool ng=false; int predicted=-1;
+                var probabilities=new List<double>();
+                if(type==1)
+                {
+                    using(var classes=result.classes)
+                    {
+                        if(classes.get_count()!=1)throw new InvalidDataException("분류 결과 수가 입력과 다릅니다.");
+                        using(var value=classes.get(0))predicted=value.idx;
+                    }
+                    int classCount=predictor.get_num_classes();
+                    if(predicted<0||predicted>=classCount)throw new InvalidDataException("Neuro-R에서 확정하지 못한 분류 클래스입니다: "+predicted);
+                    ng=!model.okClasses.Contains(predicted);
+                    using(var probs=result.probs)
+                    for(int c=0;c<classCount;c++)
+                    { double prob=probs.get(0,c); probabilities.Add(prob); if(!model.okClasses.Contains(c))raw=Math.Max(raw,prob); }
+                }
+                else if(type==7)
+                { using(var probs=result.probs)raw=probs.get(0,0); ng=raw>=model.anomalyThreshold; }
+                else
+                {
+                    using(var blobs=result.blobs)
+                    for(int b=0;b<(int)blobs.get_count();b++)
+                    using(var blob=blobs.get(b))
+                    {
+                        if(blob.batch_idx!=0)throw new InvalidDataException("분할 결과의 Batch 번호가 다릅니다.");
+                        if(!model.okClasses.Contains(blob.class_idx)) {ng=true;raw=Math.Max(raw,blob.prob);}
+                    }
+                }
+                double score=raw/model.scoreScale;
+                // A score scale that does not fit the model is a run setting, not an image defect: stop instead of dropping high scores.
+                if(double.IsNaN(score)||double.IsInfinity(score)||score<0||score>1)
+                    throw new ConfigException("Score가 0~1 범위를 벗어났습니다. 원시 Score="+raw.ToString("R",CultureInfo.InvariantCulture)+". 모델의 Score 배율을 확인하세요.");
+                return new {id=model.id,result=ng?"NG":"OK",score=score,rawScore=raw,predictedClass=predicted,predictedLabel=predicted>=0?predictor.get_class_name(predicted):"",probabilities=probabilities};
+            }
+        }
+    }
+    // Independent .net models of one image at once: a distinct already-loaded Predictor, Input and Result per model, at most
+    // width at a time. Every model runs to the end; the reply is the full Tool list in request order or one failure, never partial.
+    private static List<object> PredictParallel(Request request,Dictionary<string,nrt.Predictor> predictors,int width)
+    {
+        int count=request.models.Count;
+        var selected=new nrt.Predictor[count];
+        for(int index=0;index<count;index++)
+        {
+            var model=request.models[index];
+            if(!string.Equals(Path.GetExtension(model.path),".net",StringComparison.OrdinalIgnoreCase))
+                throw new ConfigException("병렬 추론은 모든 모델이 .net일 때만 사용할 수 있습니다.");
+            selected[index]=Lookup(predictors,model);
+        }
+        if(selected.Distinct().Count()!=count)throw new InvalidOperationException("병렬 추론에는 모델마다 별도의 Predictor가 필요합니다.");
+        int workers,ports;ThreadPool.GetMinThreads(out workers,out ports);
+        if(workers<width)ThreadPool.SetMinThreads(width,ports);
+        var results=new object[count];var errors=new string[count];var scopes=new string[count];var kinds=new string[count];
+        try
+        {
+            System.Threading.Tasks.Parallel.For(0,count,new System.Threading.Tasks.ParallelOptions{MaxDegreeOfParallelism=width},index=>
+            {
+                // Pool threads keep thread-static values between uses: start every model from the default phase.
+                _phase="worker";
+                try {results[index]=PredictNet(request.models[index],selected[index],request);}
+                catch(Exception ex) {string scope=Scope(ex);scopes[index]=scope;kinds[index]=scope=="image"?_phase:scope;errors[index]=ex.Message??ex.GetType().Name;}
+                finally {_phase="worker";}
+            });
+        }
+        finally {_phase="worker";}
+        // Deterministic outcome regardless of completion order: the most severe scope wins, then the lowest model index.
+        int chosen=-1;
+        for(int index=0;index<count;index++)
+            if(errors[index]!=null && (chosen<0 || Severity(scopes[index])<Severity(scopes[chosen])))chosen=index;
+        if(chosen>=0)throw new IndexedFailure(scopes[chosen],kinds[chosen],errors[chosen]);
+        return new List<object>(results);
+    }
+    private static int Severity(string scope) {return scope=="worker"?0:scope=="storage"?1:scope=="config"?2:3;}
+    private sealed class IndexedFailure : Exception
+    {
+        internal readonly string ScopeName,Kind;
+        internal IndexedFailure(string scope,string kind,string message):base(message){ScopeName=scope;Kind=kind;}
     }
 #if VISIONQC_FLOWCHART_V2
     private sealed class ClassificationFlowchart : IDisposable
@@ -496,8 +554,9 @@ internal static class NeurocleRunner
         public void Dispose(){_flowchart.Dispose();}
     }
 #endif
-    // Phase of the current image. Set before each step so a failure names where it happened.
-    private static string _phase="worker";
+    // Phase of the current image on this thread. Set before each step so a failure names where it happened.
+    // Thread-static so parallel .net workers never see each other's phase; unset reads as "worker".
+    [ThreadStatic] private static string _phase;
     private sealed class ConfigException : Exception { internal ConfigException(string message):base(message){} }
     // image: only this image is affected and the next request is safe.
     // config: a run setting must change (no reload needed). storage: the output location failed.
@@ -506,7 +565,7 @@ internal static class NeurocleRunner
     {
         if(ex is ConfigException)return "config";
         if(ex is OutOfMemoryException || ex is SEHException || ex is AccessViolationException || ex is StackOverflowException || ex is InsufficientExecutionStackException)return "worker";
-        if(_phase=="worker")return "worker";
+        if(_phase==null || _phase=="worker")return "worker";
         // Writing a fully decoded CAM only fails on the destination; skipping those images would drop NG results only.
         if(_phase=="render" && (ex is IOException || ex is UnauthorizedAccessException || ex is ExternalException))return "storage";
         return "image";
@@ -519,6 +578,8 @@ internal static class NeurocleRunner
         public int deviceIndex {get;set;} public bool thresholdFlag {get;set;} public bool fp16 {get;set;}
         public int channels {get;set;} public List<Model> models {get;set;}
         public bool saveFlowchartCam {get;set;} public string camPrefix {get;set;}
+        // Per-predict: models of this image run at most this many at once (1 = serial). Not part of the load.
+        public int parallelism {get;set;}
         // Per-predict CAM overlay settings; absent values use the Green defaults (55 %, cut 25). Zero is kept.
         public int? heatmapAlpha {get;set;} public int? heatmapAlphaCut {get;set;}
         internal float HeatmapAlphaScale {get {return Math.Max(0,Math.Min(100,heatmapAlpha.HasValue?heatmapAlpha.Value:55))/100f;}}

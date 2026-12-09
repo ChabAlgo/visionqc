@@ -51,10 +51,30 @@ CSV에는 Date, Time, Cell ID, Position, 정확한 입력 FullPath, 모델 파�
 
 SDK의 DLL이나 생성된 `nrt.cs`를 설치 패키지에 재배포하지 않습니다. 고객 PC에 설치된 SDK의 공개 C# 바인딩과 VisionQC 연결 소스를 로컬에서 한 번 빌드하여 사용합니다. SDK 또는 연결 소스가 바뀌면 별도 캐시를 생성합니다.
 
+### .net 독립 모델 병렬 추론과 시간 측정
+
+- **설정:** 실행 설정의 정수 `parallelism`(1~5, 기본 1)입니다. 1이면 기존 순차 실행과 같습니다. 2 이상은 활성 Position의 모든 모델이 `.net`일 때만 허용하며, `.nrfc`·`.nrpd`가 하나라도 있으면 로드와 실행 요청을 모두 거부합니다. 값은 이미지마다 실행 프로세스에 전달하고 모델 로드 서명에 포함하지 않으므로 바꿔도 다시 로드하지 않습니다. 실제 동시 실행 수는 Position의 모델 수를 넘지 않습니다.
+- **실행 방식:** 이미지 한 장의 모델들을 같은 장치(CPU 또는 CUDA GPU)에서 동시에 추론합니다. 모델마다 이미 로드한 별도 Predictor와 별도 Input·Result를 사용하고, 동시에 실행하는 수는 `parallelism` 이하입니다. 응답은 요청한 모델 순서를 유지하며, CSV·DB 기록은 기존처럼 한 스레드에서 이미지 단위로 합니다. 한 번에 처리하는 이미지는 한 장입니다.
+- **오류:** 병렬 실행에서는 한 모델이 실패해도 그 이미지의 나머지 모델까지 끝난 뒤 판정합니다. 실패가 하나라도 있으면 그 이미지는 OK/NG·CSV 행·DB 기록 없이 실패로 처리합니다. 여러 모델이 실패하면 완료 순서와 관계없이 심각도(`worker` > `storage` > `config` > `image`)가 높은 것을, 같으면 앞 모델의 오류를 보고합니다. 그래서 같은 이미지에 이미지 오류와 Score 배율 오류가 함께 있으면 병렬 실행은 항상 `config`로 중지합니다. 순차 실행은 기존처럼 먼저 실패한 모델에서 멈춥니다.
+- **측정 결과:** 정상 완료한 검사의 상태에 `benchmark`가 포함됩니다. 필드는 `mode`(`flowchart`, `net-parallel`, `serial`), `device`, `deviceIndex`, `parallelism`, `effectiveParallelism`, `loadMs`(같은 런타임의 마지막 로드 시간, 재로드 전까지 유지), `elapsedMs`(이미지 검색·추론·CSV/DB 기록, 보고서 저장 전까지), `predictMs`(실패 요청을 포함한 실행 프로세스 추론 요청의 벽시계 시간 합), `processed`, `failed`, `total`, `partial`(실패 이미지가 있으면 true), `toolExecutions`(기록된 행에서 실제 실행한 Tool·단계 수), `plannedToolExecutions`, `earlyExitImages`(Flowchart가 첫 NG에서 멈춘 이미지 수), `imagesPerSecond`(성공 이미지 ÷ `elapsedMs`), `reportFile`, `reportError`입니다. 같은 내용을 결과 CSV 옆에 `<CSV 이름>_benchmark.json`으로 저장하며 FP16·Threshold·채널·CAM 저장 설정, Position별 이미지 수, 모델 파일명과 Tool 이름, SDK·Agent 버전, CSV 파일명을 함께 기록합니다. 이미지 경로는 저장하지 않습니다. 실패·중지한 검사에는 `benchmark`와 보고서가 없습니다. 보고서 저장만 실패하면 결과는 유지하고 `reportError`에 사유를 표시합니다. 기존 CSV 열, 결과 DB와 이력 저장 경로는 바뀌지 않습니다.
+- **해석 주의:** `.nrfc` Flowchart는 첫 NG 단계에서 멈추고 `.net` 독립 모델은 항상 모두 실행하므로, 두 방식의 실행 Tool 수와 판정 근거가 다릅니다. 이 측정은 시간 기록이며 속도 우열이나 결과 동등성을 보증하지 않습니다. 결과 비교는 별도로 합니다.
+
+**4개 조합 측정 절차(라이선스가 있는 PC):** 같은 이미지 폴더와 Output 폴더, 같은 FP16·Threshold·채널 설정을 사용합니다. 네 조합 모두 **NG Heatmap 저장 (CAM)을 끈 다음 Runtime File Load**를 실행합니다. 현재 CAM 저장은 `.nrfc`에서만 PNG를 생성하므로, 이를 끄면 PNG 저장 시간의 영향을 제외할 수 있습니다. 조합마다 한 번 모델을 로드하고, 검사가 `completed`로 끝난 뒤 `_benchmark.json`을 보관합니다.
+
+1. CPU, 기존 `.nrfc` Flowchart, `parallelism=1` → `mode=flowchart`
+2. CPU, 같은 5단계를 대신하는 `.net` 5개, `parallelism=5` → `mode=net-parallel`
+3. GPU(같은 `deviceIndex`), `.nrfc` Flowchart, `parallelism=1`
+4. GPU, `.net` 5개, `parallelism=5`
+
+지정 시험 PC는 i7‑12700, RAM 64GB, RTX 5070 12GB입니다. 네 조합에서 같은 이미지 폴더와 저장 장치를 사용합니다. 초기 로드 비용은 `loadMs`를 따로 기록합니다. 반복 처리 속도를 비교할 때는 조합마다 워밍업 1회 뒤 **재로드 없이** 같은 설정으로 3회 측정하고 `elapsedMs`의 중앙값을 사용합니다. CUDA 드라이버와 SDK 버전도 함께 기록합니다.
+
+같은 장치에서 병렬 방식의 속도비는 `.nrfc elapsedMs ÷ .net 병렬 elapsedMs`로 계산합니다. 같은 방식의 GPU 가속비는 `CPU elapsedMs ÷ GPU elapsedMs`입니다. 각 실행의 `failed`·`partial`과 `toolExecutions`·`earlyExitImages`를 함께 기록합니다. 실패가 있거나 입력이 다른 실행은 별도로 봅니다. 병렬화의 효과만 확인하려면 모든 단계까지 실행되는 입력으로 비교하거나, 같은 `.net` 런타임에서 재로드 없이 `parallelism=1`로 한 번 더 실행해 순차 기준을 얻습니다.
+
 ## 검증 범위와 남은 확인
 
 - Neuro-R 5.0.4 제공 C# 바인딩으로 연결 소스를 실제 컴파일했습니다.
-- 모의 SDK로 모델 로드, 중복 폴더 제거, 제외 폴더, Position별 결과, Tool별 Score, CSV 분할, 중지, 종료 코드 전달, 재시도, 명시적 DB 저장 및 중복 저장 방지를 확인했습니다. 정상 이미지 사이(처음·중간·마지막)의 이미지별 실패, 성공 행의 동일성, 연속 40장 실패 뒤 정상 이미지 기록과 건별 로그, 이력에 저장된 `warning`, 모델을 유지하는 전체 실패, 실행 중 프로세스 종료, 설정 오류 후 재로드 없는 재실행, CAM 누락·형식 오류와 보고된 CAM 파일 누락 시 판정·Score 유지와 빈 CAM 경로, CAM 쓰기 실패 시 `storage` 중지, 로드 실패 로그의 장치·단계도 모의 SDK 시험 항목입니다. 이는 실제 뉴로클 추론 성능 시험과 구분합니다.
+- 모의 SDK로 모델 로드, 중복 폴더 제거, 제외 폴더, Position별 결과, Tool별 Score, CSV 분할, 중지, 종료 코드 전달, 재시도, 명시적 DB 저장 및 중복 저장 방지를 확인했습니다. 정상 이미지 사이(처음·중간·마지막)의 이미지별 실패, 성공 행의 동일성, 연속 40장 실패 뒤 정상 이미지 기록과 건별 로그, 이력에 저장된 `warning`, 모델을 유지하는 전체 실패, 실행 중 프로세스 종료, 설정 오류 후 재로드 없는 재실행, CAM 누락·형식 오류와 보고된 CAM 파일 누락 시 판정·Score 유지와 빈 CAM 경로, CAM 쓰기 실패 시 `storage` 중지, 로드 실패 로그의 장치·단계도 모의 SDK 시험 항목입니다.
+- 4.8.29에서 병렬도 1·3·5, 모델별 Predictor 격리, 재로드 없는 설정 변경, CSV 행·Tool 순서·Score, 오류 처리, 보고서 항목을 다루는 모의 SDK 시험과 화면 회귀 시험을 추가했습니다. 이번 릴리스에서는 이 시험들과 실제 CPU·GPU 추론을 실행하지 않았습니다. SDK 예제와 소스를 대조하고 설치 파일을 빌드했습니다.
 - 공급사 예제 `.net` 모델과 예제 이미지로 CPU OK·NG, CSV, SQLite 저장을 확인했습니다.
 - 제공된 `.nrfc`로 격리 VisionQC에서 CPU와 RTX 4050 Laptop GPU의 검사 결과를 대조했습니다. GPU에서는 모델 로드에 약 343초가 걸렸고, 지정 이미지 61장의 검사 분기와 OK/NG가 CPU와 일치했습니다. 최대 Score 차이는 약 0.0000064였으며 CSV와 SQLite에 각 61건이 저장됐습니다. 검사 이미지의 기대 라벨 대조, Neuro-T 결과 일치, 대규모 처리 성능은 별도 시험 항목입니다.
 - 별도 SDK 로드 전용 도구에서는 로드 성공을 출력한 뒤 프로세스 종료 코드 `0xC0000409`가 관찰됐습니다. 격리 후보 Agent(버전 표기 1.4.23, 4.8.24와 같은 Flowchart 실행 코드)의 GPU 검사·저장 시험은 종료 코드 0으로 끝났습니다. SDK 단독 종료의 원인은 미확인입니다.

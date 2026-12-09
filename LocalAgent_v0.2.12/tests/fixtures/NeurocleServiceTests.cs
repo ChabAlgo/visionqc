@@ -135,6 +135,7 @@ internal static class NeurocleServiceTests
    Assert((string)incompatible["stage"]=="failed"&&incompatible["error"].ToString().Contains("FlowchartV2"),"partial SDK reports Flowchart incompatibility");
    Assert((bool)Map(Call("Begin",body,false))["ok"]&&(bool)Wait()["ready"],"standalone model works after incompatible Flowchart");
    VerifyImageFailures(assembly,root,sdk,model,output);
+   VerifyParallel(root,sdk,output);
    File.Copy(args[2],bindingPath,true);
    File.AppendAllText(bindingPath,File.ReadAllText(args[3]));
    // Blank browser path: load and run both resolve the detected SDK on the server.
@@ -151,7 +152,7 @@ internal static class NeurocleServiceTests
    }
    File.WriteAllText(Path.Combine(root,"assertions.json"),Json.Serialize(new {passed=true,synthetic=true,runId=run,outputs=outputs}),new UTF8Encoding(false));Console.WriteLine("PASS: Neurocle synthetic native-process integration scenarios");
   }
-  finally{((IDisposable)Service).Dispose();Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_SDK",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT",null);}
+  finally{((IDisposable)Service).Dispose();Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_SDK",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_TRACE",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT",null);}
  }
 
  static string FlowchartConfig(string sdk,string output,string model,string images)
@@ -279,6 +280,147 @@ internal static class NeurocleServiceTests
   var unloaded=Map(Call("Status"));
   Assert(!(bool)unloaded["ready"]&&((System.Collections.ArrayList)unloaded["models"]).Count==0&&unloaded["runtime"]==null,"unload clears loaded models and runtime");
   Console.WriteLine("PASS: per-image failures (first/middle/last, input/sdk/result), exact valid rows, history, 40-image streak continues and is fully logged, durable warning, all-fail keeps runtime, worker exit, config stop, unload state");
+ }
+
+ // Fixed benchmark fields of a completed run, its JSON report next to the result CSV, and no input paths in the report.
+ static Dictionary<string,object> AssertBenchmark(Dictionary<string,object> status,string mode,int parallelism,int effective,long processed,long failed,long tools,string label)
+ {
+  var bench=status["benchmark"] as Dictionary<string,object>;
+  Assert(bench!=null,label+": completed run reports a benchmark");
+  foreach(string field in new[]{"mode","device","deviceIndex","parallelism","loadMs","elapsedMs","predictMs","processed","failed","total","toolExecutions","imagesPerSecond","reportFile"})
+   Assert(bench.ContainsKey(field),label+": benchmark field "+field);
+  var runtime=(Dictionary<string,object>)status["runtime"];
+  Assert((string)bench["mode"]==mode&&(string)bench["device"]==(string)runtime["device"]&&Convert.ToInt32(bench["deviceIndex"])==Convert.ToInt32(runtime["deviceIndex"])&&
+   Convert.ToInt32(bench["parallelism"])==parallelism&&Convert.ToInt32(bench["effectiveParallelism"])==effective,label+": mode and device "+Json.Serialize(bench));
+  Assert(Convert.ToInt64(bench["processed"])==processed&&Convert.ToInt64(bench["failed"])==failed&&Convert.ToInt64(bench["total"])==Convert.ToInt64(status["total"])&&
+   (bool)bench["partial"]==(failed>0)&&Convert.ToInt64(bench["toolExecutions"])==tools,label+": counts "+Json.Serialize(bench));
+  long load=Convert.ToInt64(bench["loadMs"]),elapsed=Convert.ToInt64(bench["elapsedMs"]),predict=Convert.ToInt64(bench["predictMs"]);
+  Assert(load>=0&&elapsed>=0&&predict>=0&&predict<=elapsed+1,label+": timings are nonnegative and inference fits in the run "+Json.Serialize(bench));
+  double rate=Convert.ToDouble(bench["imagesPerSecond"]);
+  Assert(Math.Abs(rate-(elapsed>0?Math.Round(processed*1000.0/elapsed,3):0))<1e-9,label+": imagesPerSecond = successful / elapsed");
+  string report=(string)bench["reportFile"],csv=((System.Collections.ArrayList)status["outputFiles"]).Cast<string>().First();
+  Assert(File.Exists(report)&&!File.Exists(report+".tmp")&&Path.GetDirectoryName(report)==Path.GetDirectoryName(csv)&&(string)bench["reportError"]=="",label+": report saved next to the CSV");
+  Assert(Path.GetFileName(report).EndsWith("_benchmark.json")&&Path.GetFileName(csv).StartsWith(Path.GetFileName(report).Replace("_benchmark.json","")),label+": report named after the CSV run");
+  string text=File.ReadAllText(report);var saved=Json.Deserialize<Dictionary<string,object>>(text);
+  foreach(var field in bench)Assert(Json.Serialize(saved[field.Key])==Json.Serialize(field.Value),label+": report matches status for "+field.Key);
+  var settings=(Dictionary<string,object>)saved["settings"];
+  Assert(settings.ContainsKey("fp16")&&settings.ContainsKey("thresholdFlag")&&Convert.ToInt32(settings["channels"])==3&&settings.ContainsKey("saveCam")&&((System.Collections.ArrayList)saved["positions"]).Count>0,label+": report settings and Position summary");
+  foreach(string row in Rows(status))Assert(!text.Contains(Json.Serialize(row.Split(',')[4]).Trim('"')),label+": report holds no input image paths");
+  return bench;
+ }
+ static void Barrier(string trace,int target,int total,string token){File.WriteAllText(Path.Combine(trace,"barrier.txt"),target+" "+total+" "+token);}
+ // trace.txt fields: token|image|model|predictor id|input id|device|concurrent calls seen|met or timeout
+ static List<string[]> Trace(string trace,string token)
+ {
+  string path=Path.Combine(trace,"trace.txt");
+  return File.Exists(path)?File.ReadAllLines(path).Select(line=>line.Split('|')).Where(cells=>cells[0]==token).ToList():new List<string[]>();
+ }
+ // Tool order and scores from the raw evidence column.
+ static string RawTools(string row)
+ {
+  int start=row.IndexOf(",\"[",StringComparison.Ordinal)+2;
+  var tools=Json.Deserialize<List<Dictionary<string,object>>>(row.Substring(start,row.Length-start-1).Replace("\"\"","\""));
+  return string.Join(";",tools.Select(tool=>tool["id"]+"="+tool["result"]+"@"+Math.Round(Convert.ToDouble(tool["score"]),4).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+ }
+
+ // Independent .net models of one image on the same CPU or CUDA device, at most `parallelism` at once, against the serial default.
+ static void VerifyParallel(string root,string sdk,string output)
+ {
+  string folder=Path.Combine(root,"parallel-models");Directory.CreateDirectory(folder);
+  var models=Enumerable.Range(1,5).Select(i=>Path.Combine(folder,"p"+i+".net")).ToList();foreach(string path in models)File.WriteAllText(path,"SYNTHETIC FIXTURE");
+  string trace=Path.Combine(root,"parallel-trace");Directory.CreateDirectory(trace);
+  // Inherited by the child at load: the fake SDK then records each predict and holds it at the barrier.
+  Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_TRACE",trace);
+  Func<string,int,string,double,List<string>,string> config=(device,parallelism,images,lastScale,paths)=>Json.Serialize(new {runtimeDirectory=sdk,device,deviceIndex=0,channels=3,thresholdFlag=true,parallelism,outputRoot=output,positions=new[]{
+   new {key="par",name="PAR",imageRoots=new[]{images},models=paths.Select((path,i)=>new {id="par/"+(i+1),name="P"+(i+1),path,okClasses=new[]{0},scoreScale=i==4?lastScale:1.0,policyConfirmed=true}).ToArray()}}});
+  string images=Images(root,"parallel","f1_ok.png","f2_ng.png","f3_ok.png");
+  // Rejected before any load or run: out of range, or any model that is not a standalone .net.
+  string flowchart=Path.Combine(folder,"p6.nrfc"),optimized=Path.Combine(folder,"p7.nrpd");File.WriteAllText(flowchart,"SYNTHETIC");File.WriteAllText(optimized,"SYNTHETIC");
+  foreach(var invalid in new[]{Tuple.Create(0,models),Tuple.Create(6,models),Tuple.Create(-1,models),Tuple.Create(2,models.Take(4).Concat(new[]{flowchart}).ToList()),Tuple.Create(2,models.Take(4).Concat(new[]{optimized}).ToList())})
+  foreach(bool simulate in new[]{false,true})
+  {
+   var rejected=Map(Call("Begin",config("cpu",invalid.Item1,images,1,invalid.Item2),simulate));
+   Assert(!(bool)rejected["ok"]&&rejected["error"].ToString().Contains("병렬"),"reject parallelism "+invalid.Item1+" with "+string.Join(",",invalid.Item2.Select(Path.GetExtension))+": "+Json.Serialize(rejected));
+   Assert(Call("ValidateLoad",config("cpu",invalid.Item1,images,1,invalid.Item2))!=null,"load validation rejects the same setting");
+  }
+  foreach(string device in new[]{"cpu","gpu"})
+  {
+   string expectedDevice=device=="gpu"?"DEVICE_CUDA_GPU":"DEVICE_CPU";
+   Load(config(device,1,images,1,models),device+" parallel models");
+   var runs=new Dictionary<int,Dictionary<string,object>>();
+   // Same loaded runtime, three per-predict settings: parallelism is not part of the load.
+   foreach(int parallelism in new[]{1,5,3})
+   {
+    string token=device+"-"+parallelism;Barrier(trace,parallelism,5,token);
+    var done=Simulate(config(device,parallelism,images,1,models),token);
+    Counts(done,"completed","",3,3,0,true,token);runs[parallelism]=done;
+    var calls=Trace(trace,token);
+    Assert(calls.Count==15&&calls.All(c=>c[5]==expectedDevice&&c[7]=="met"),token+": every model ran once per image on the selected device without a barrier timeout");
+    foreach(var image in calls.GroupBy(c=>c[1]))
+    {
+     Assert(image.Select(c=>c[2]).OrderBy(m=>m).SequenceEqual(new[]{"p1","p2","p3","p4","p5"})&&image.Select(c=>c[3]).Distinct().Count()==5&&image.Select(c=>c[4]).Distinct().Count()==5,
+      token+": distinct Predictor and Input per model for "+image.Key);
+     int seen=image.Max(c=>int.Parse(c[6]));
+     Assert(seen==parallelism,token+": observed concurrency "+seen+" for "+image.Key);
+    }
+    // Calls are appended as they finish: one image's calls all finish before the next image starts, so one image is in flight.
+    var order=calls.Select(c=>c[1]).ToList();
+    Assert(order.Select((name,index)=>index==0||name==order[index-1]||!order.Skip(index).Contains(order[index-1])).All(x=>x),token+": images never overlap");
+    var bench=AssertBenchmark(done,parallelism>1?"net-parallel":"serial",parallelism,parallelism,3,0,15,token);
+    Assert(Convert.ToInt64(bench["plannedToolExecutions"])==15&&Convert.ToInt64(bench["earlyExitImages"])==0,token+": .net runs every model");
+   }
+   // Same already-loaded Predictor instances in every mode, never one per worker or per run.
+   Assert(Trace(trace,device+"-1").Select(c=>c[2]+"="+c[3]).Distinct().OrderBy(x=>x).SequenceEqual(Trace(trace,device+"-5").Concat(Trace(trace,device+"-3")).Select(c=>c[2]+"="+c[3]).Distinct().OrderBy(x=>x)),device+": parallel reuses the loaded Predictors");
+   var reference=Rows(runs[1]);
+   Assert(string.Join("\n",reference)==string.Join("\n",Rows(runs[5]))&&string.Join("\n",reference)==string.Join("\n",Rows(runs[3])),device+": rows, Tool order and scores identical to serial");
+   Assert(RawTools(reference.Single(r=>r.Contains("f2_ng")))=="par/1=NG@0.91;par/2=NG@0.92;par/3=NG@0.93;par/4=NG@0.94;par/5=NG@0.95"&&
+    RawTools(reference.Single(r=>r.Contains("f1_ok")))=="par/1=OK@0.11;par/2=OK@0.12;par/3=OK@0.13;par/4=OK@0.14;par/5=OK@0.15",device+": request order kept though later models finish first");
+   string header=File.ReadLines(((System.Collections.ArrayList)runs[5]["outputFiles"]).Cast<string>().First()).First();
+   var positions=Enumerable.Range(1,5).Select(i=>header.IndexOf("SYNTHETIC TEST MODEL [p"+i+"]_result",StringComparison.Ordinal)).ToList();
+   Assert(positions.All(p=>p>0)&&positions.SequenceEqual(positions.OrderBy(p=>p))&&header==File.ReadLines(((System.Collections.ArrayList)runs[1]["outputFiles"]).Cast<string>().First()).First(),device+": CSV columns unchanged and in model order");
+   var loads=runs.Values.Select(r=>Convert.ToInt64(((Dictionary<string,object>)r["benchmark"])["loadMs"])).Distinct().ToList();
+   Assert(loads.Count==1,device+": load time of the configured load is kept across runs");
+  }
+  // One model failing on one image fails only that image: every model still ran, no row and no OK/NG for it.
+  string mixed=Images(root,"parallel-fail","g1_ok.png","g2_fail_p3.png","g3_ng.png");
+  Barrier(trace,5,5,"fail");
+  var partial=Simulate(config("gpu",5,mixed,1,models),"parallel image failure");
+  Counts(partial,"completed","",3,2,1,true,"parallel image failure");
+  var failure=Failures(partial).Single();
+  Assert((string)failure["fileName"]=="g2_fail_p3.png"&&(string)failure["kind"]=="sdk","failure names the image and SDK phase: "+Json.Serialize(failure));
+  Assert(Rows(partial).All(r=>!r.Contains("g2_fail"))&&Trace(trace,"fail").Count(c=>c[1]=="g2_fail_p3.png")==5,"failed image has no partial row although all models ran");
+  AssertBenchmark(partial,"net-parallel",5,5,2,1,10,"partial benchmark");
+  // A run setting error and an image error on the same image: parallel always reports the run setting (config) and stops,
+  // whichever finishes first. The serial default keeps its first-model-first behavior.
+  string precedence=Images(root,"parallel-precedence","h1_ok.png","h2_ng_fail_p1.png");
+  var reports=new HashSet<string>(Directory.GetFiles(output,"*_benchmark.json"));
+  for(int attempt=0;attempt<3;attempt++)
+  {
+   Barrier(trace,5,5,"precedence"+attempt);
+   var stopped=Simulate(config("gpu",5,precedence,.5,models),"precedence");
+   Counts(stopped,"failed","config",2,1,0,true,"parallel config error wins over image error");
+   Assert(stopped["benchmark"]==null,"failed run reports no benchmark");
+  }
+  Assert(Directory.GetFiles(output,"*_benchmark.json").All(reports.Contains),"failed runs save no report");
+  Barrier(trace,1,5,"precedence-serial");
+  var serial=Simulate(config("gpu",1,precedence,.5,models),"serial precedence");
+  Counts(serial,"completed","",2,1,1,true,"serial stops at the first failing model");
+  // More workers than models: a single-model Position runs serially.
+  Load(config("cpu",5,images,1,models.Take(1).ToList()),"single model");
+  Barrier(trace,5,1,"single");
+  var single=Simulate(config("cpu",5,images,1,models.Take(1).ToList()),"single model");
+  Counts(single,"completed","",3,3,0,true,"single model");
+  Assert(Trace(trace,"single").All(c=>c[6]=="1"),"one model never runs concurrently with itself");
+  AssertBenchmark(single,"serial",5,1,3,0,3,"single model benchmark");
+  // Native exit in a parallel worker is still terminal for the run, and earlier rows stay.
+  Load(config("cpu",5,images,1,models),"parallel crash");
+  Barrier(trace,5,5,"crash");
+  var died=Simulate(config("cpu",5,Images(root,"parallel-crash","k1_ok.png","k2_crash.png"),1,models),"parallel crash");
+  Counts(died,"failed","worker",2,1,0,false,"parallel worker exit");
+  Assert(died["benchmark"]==null&&died["error"].ToString().Contains("k2_crash"),"worker exit names the image and reports no benchmark");
+  Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_TRACE",null);
+  Load(config("cpu",1,images,1,models),"reload after parallel crash");
+  Console.WriteLine("PASS: .net parallelism on CPU and GPU: rejects, observed bounded concurrency, distinct loaded Predictors and Inputs, request order and scores, one image in flight, image/config/worker precedence, benchmark fields and report");
  }
 
  // A confirmed stage verdict whose requested CAM is unusable (badcam) or missing (nocam) keeps its row, result and score:
@@ -420,6 +562,9 @@ internal static class NeurocleServiceTests
   Assert((string)complete["stage"]=="completed","valid sequential Flowchart completes: "+complete["error"]);
   Assert(Convert.ToInt64(complete["processed"])==3,"generated CAM directories are excluded from image scans");
   string csv=((System.Collections.ArrayList)complete["outputFiles"]).Cast<string>().Single();
+  // Flowchart timing counts only executed stages: all_ok 2, first_ng 1 (early exit), second_ng 2 of 6 configured.
+  var flowBench=AssertBenchmark(complete,"flowchart",1,1,3,0,5,"Flowchart benchmark");
+  Assert(Convert.ToInt64(flowBench["plannedToolExecutions"])==6&&Convert.ToInt64(flowBench["earlyExitImages"])==1,"Flowchart early exit is declared: "+Json.Serialize(flowBench));
   string header=File.ReadLines(csv).First();
   Assert(header.EndsWith(",Total_result,Crack_result,Crack_score,Crack_overlayPath,FoilDamage_result,FoilDamage_score,FoilDamage_overlayPath,NeurocleRawJson"),"CSV Tool columns use SDK defect labels: "+header);
   VerifyTools(assembly,root,(string)complete["runId"],csv);

@@ -381,3 +381,149 @@ test('Neurocle requires a matching loaded device and counts image errors separat
  await expect(page.locator('#vq43-neurocle-progress')).toContainText('fixture unreadable image');
  await expect(action('results')).toBeEnabled();
 });
+
+const parallelAgent = { capabilities: ['netParallelism', 'benchmark'], maxParallelism: 5 };
+
+test('Neurocle bounds .net parallelism, runs .nrfc and mixed models sequentially and keeps the saved .net choice', async ({ page }) => {
+ const requests = await open(page, true, { runtime: parallelAgent });
+ await page.locator('[data-vq-mode="neurocle"]').click();
+ await enableFirstNeuroclePosition(page);
+ const parallelism = page.locator('[data-neuro-field="parallelism"]');
+ const note = page.locator('#vq43-neuro-parallelism-note');
+ const first = page.locator('.vq43-neuro-position').first();
+ const modelPath = first.locator('[data-neuro-model-field="path"]');
+ const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem('visionqc-neurocle-config-v1'))?.parallelism);
+ const loads = () => requests.filter(request => request.path === '/api/neurocle/load');
+ await expect(parallelism).toHaveAttribute('title', /\.nrfc/);
+ // No model selected: safe default 1 and the control stays locked.
+ await expect(parallelism).toBeDisabled();
+ await expect(parallelism).toHaveValue('1');
+ await expect(note).toContainText('1(순차)');
+ // .net only: the value is bounded to 1–5 and persisted.
+ await modelPath.first().fill('C:\\Fixtures\\Crack.net');
+ await expect(parallelism).toBeEnabled();
+ await parallelism.fill('9');
+ await parallelism.press('Tab');
+ await expect(parallelism).toHaveValue('5');
+ await parallelism.fill('3');
+ await parallelism.press('Tab');
+ await expect(parallelism).toHaveValue('3');
+ await expect.poll(saved).toBe(3);
+ // .nrfc forces sequential requests without discarding the saved .net preference.
+ await modelPath.first().fill('C:\\Fixtures\\Graph.nrfc');
+ await expect(parallelism).toBeDisabled();
+ await expect(parallelism).toHaveValue('1');
+ await expect(note).toContainText('.nrfc');
+ await expect(note).toContainText('3');
+ expect(await saved()).toBe(3);
+ await page.locator('[data-neuro-action="load"]').click();
+ await expect.poll(() => loads().at(-1)?.body.parallelism).toBe(1);
+ await modelPath.first().fill('C:\\Fixtures\\Crack.net');
+ await expect(parallelism).toBeEnabled();
+ await expect(parallelism).toHaveValue('3');
+ // Mixed .net + .nrpd is also sequential; removing the .nrpd model restores the saved value.
+ await first.locator('[data-neuro-action="model-add"]').click();
+ await modelPath.last().fill('C:\\Fixtures\\Edge.nrpd');
+ await expect(parallelism).toBeDisabled();
+ await expect(parallelism).toHaveValue('1');
+ await first.locator('[data-neuro-action="model-remove"]').last().click();
+ await expect(parallelism).toBeEnabled();
+ await expect(parallelism).toHaveValue('3');
+ await page.reload();
+ await page.waitForFunction(() => window.__VISIONQC_DEBUG__?.analysisRestoreReady());
+ await page.evaluate(() => window.__VISIONQC_DEBUG__.setPage('simulation'));
+ await expect(parallelism).toHaveValue('3');
+ await expect(parallelism).toBeEnabled();
+ // The load request carries the bounded value with the selected device.
+ await page.locator('[data-neuro-action="load"]').click();
+ await expect.poll(() => loads().at(-1)?.body).toMatchObject({ parallelism: 3, device: 'gpu' });
+ const loadCount = loads().length;
+ const policy = page.locator('.vq43-neuro-policy').first();
+ await policy.locator('[data-neuro-model-field="okClasses"]').fill('0');
+ await policy.locator('[data-neuro-model-field="policyConfirmed"]').check();
+ // Changing the count after loading neither invalidates readiness nor requires another load.
+ await parallelism.fill('2');
+ await parallelism.press('Tab');
+ await expect(page.locator('#vq43-neuro-model-state')).toHaveText('로드 완료');
+ await expect(page.locator('[data-neuro-action="start"]')).toBeEnabled();
+ await page.locator('[data-neuro-action="start"]').click();
+ await expect.poll(() => requests.find(request => request.path === '/api/neurocle/start')?.body)
+   .toMatchObject({ parallelism: 2, device: 'gpu', deviceIndex: 0 });
+ expect(loads()).toHaveLength(loadCount);
+ verifyUiControls('data-neuro-field=parallelism', 'data-neuro-model-field=path',
+   'data-neuro-action=model-add', 'data-neuro-action=model-remove', 'data-neuro-action=load',
+   'data-neuro-action=start');
+});
+
+test('Neurocle keeps an Agent without netParallelism sequential and preserves the saved .net choice', async ({ page }) => {
+ await page.addInitScript(() => localStorage.setItem('visionqc-neurocle-config-v1', JSON.stringify({ parallelism: 3 })));
+ const requests = await open(page, true);
+ await page.locator('[data-vq-mode="neurocle"]').click();
+ await enableFirstNeuroclePosition(page);
+ const parallelism = page.locator('[data-neuro-field="parallelism"]');
+ const note = page.locator('#vq43-neuro-parallelism-note');
+ await page.locator('[data-neuro-model-field="path"]').first().fill('C:\\model.net');
+ await expect(note).toContainText('Agent 업데이트');
+ await expect(note).toContainText('3');
+ await expect(parallelism).toBeDisabled();
+ await expect(parallelism).toHaveValue('1');
+ await page.locator('[data-neuro-action="load"]').click();
+ const policy = page.locator('.vq43-neuro-policy').first();
+ await policy.locator('[data-neuro-model-field="okClasses"]').fill('0');
+ await policy.locator('[data-neuro-model-field="policyConfirmed"]').check();
+ await page.locator('[data-neuro-action="start"]').click();
+ await expect.poll(() => requests.find(request => request.path === '/api/neurocle/start')?.body.parallelism).toBe(1);
+ expect(requests.find(request => request.path === '/api/neurocle/load').body.parallelism).toBe(1);
+ expect(await page.evaluate(() => JSON.parse(localStorage.getItem('visionqc-neurocle-config-v1'))?.parallelism)).toBe(3);
+});
+
+test('Neurocle shows the benchmark summary only after completion and names the report without its local path', async ({ page }) => {
+ const benchmark = { mode: 'parallel', device: 'gpu', deviceIndex: 0, parallelism: 3, effectiveParallelism: 1, loadMs: 1250,
+   elapsedMs: 4000, predictMs: 3200, processed: 3, failed: 1, total: 4, toolExecutions: 9,
+   imagesPerSecond: 0.75, reportFile: 'C:\\Output\\Neurocle\\benchmark-report-bench-run.json' };
+ const statuses = [{ busy: true, stage: 'running', jobId: 'start-job', runId: 'bench-run', processed: 1, total: 4, benchmark }];
+ const requests = await open(page, true, { startStatuses: statuses });
+ await page.route('http://127.0.0.1:*/api/neurocle/analysis', route =>
+   route.fulfill({ json: { ok: true, completed: true, analysisId: 'bench-analysis' } }));
+ await page.route('http://127.0.0.1:*/api/analysis/**', route => route.fulfill({ json: {
+   ok: true, completed: true, result: { rawRowCount: 3, recordCount: 3, tools: [], positionSummaries: [] },
+   page: { records: [] },
+ } }));
+ await startNeurocle(page);
+ const summary = page.locator('#vq43-neuro-benchmark');
+ await expect(page.locator('#vq43-neuro-stage')).toHaveText('검사 중');
+ await expect(summary).toBeHidden();
+ statuses.push({ busy: false, stage: 'completed', jobId: 'start-job', runId: 'bench-run', processed: 3, failed: 1, total: 4, benchmark });
+ await waitForNextStatusPoll(requests);
+ await expect(summary).toBeVisible();
+ for (const text of ['parallel', 'GPU 0', '동시 1 (요청 3)', '로드 1.25s', '검사 4.00s', '추론 요청 3.20s', '0.75 img/s',
+   '성공 3', '오류 1', '전체 4', 'Tool 실행 9', 'benchmark-report-bench-run.json', 'Output 폴더'])
+  await expect(summary).toContainText(text);
+ await expect(summary).not.toContainText('C:\\Output');
+ expect(requests.some(request => /benchmark|report/i.test(request.path))).toBe(false);
+});
+
+for (const [name, report, expected] of [
+ ['a compact report error', { reportError: 'C:\\Output\\Neurocle\\benchmark-report.json 쓰기 거부됨' }, 'benchmark-report.json 쓰기 거부됨'],
+ ['an absent report', {}, '리포트 파일 없음']]) {
+ test(`Neurocle benchmark shows ${name} and labels unconfirmed parallelism as requested`, async ({ page }) => {
+  const benchmark = { parallelism: 2, elapsedMs: 1000, processed: 1, ...report };
+  await open(page, true, { startStatuses: [{ busy: false, stage: 'completed', jobId: 'start-job',
+    runId: 'report-run', processed: 1, total: 1, benchmark }] });
+  await startNeurocle(page);
+  const summary = page.locator('#vq43-neuro-benchmark');
+  await expect(summary).toBeVisible();
+  await expect(summary).toContainText('요청 동시 2');
+  await expect(summary).toContainText(expected);
+  await expect(summary).not.toContainText('C:\\Output');
+ });
+}
+
+test('Neurocle hides a completed benchmark whose values are not usable', async ({ page }) => {
+ const requests = await open(page, true, { startStatuses: [{ busy: false, stage: 'completed', jobId: 'start-job',
+   runId: 'odd-run', processed: 1, total: 1, benchmark: { parallelism: 9, elapsedMs: 'fast', processed: -1 } }] });
+ await startNeurocle(page);
+ await expect(page.locator('#vq43-neuro-stage')).toHaveText('검사 완료');
+ await waitForNextStatusPoll(requests);
+ await expect(page.locator('#vq43-neuro-benchmark')).toBeHidden();
+});

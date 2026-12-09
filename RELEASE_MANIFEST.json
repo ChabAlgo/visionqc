@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.28-agent-v1.4.28",
-  "webVersion": "4.8.28",
-  "agentVersion": "1.4.28",
-  "minimumAgentVersion": "1.4.28",
+  "releaseTag": "visionqc-v4.8.29-agent-v1.4.29",
+  "webVersion": "4.8.29",
+  "agentVersion": "1.4.29",
+  "minimumAgentVersion": "1.4.29",
   "compatibility": {
-    "web": "4.8.28",
-    "agent": "1.4.28"
+    "web": "4.8.29",
+    "agent": "1.4.29"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.28.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.28.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.29.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.29.zip",
     "sha256": {
-      "agentInstaller": "bc80321c33a771aa6e3722d25fd176eff26996393e83f467e0a40995990065b2",
-      "offlinePackage": "c5b7cba71f78b0a7ea9acbaf0db37cdf327dea56209eb3c26d9ede633602d49b"
+      "agentInstaller": "a34dd6a1afe76ba003513dd26920942068c5162b37ba6b4c76d71acd5a71e3a8",
+      "offlinePackage": "07727c1e2e1231154126a515d01303bb374a35eda7f1d15dde978305ec8a76c6"
     }
   },
-  "notes": "뉴로클은 판정할 수 없는 이미지의 오류를 기록하고 다음 이미지를 검사합니다. 치명 오류가 발생하면 검사를 중지합니다. 선택 장치와 로드된 런타임이 다르면 다시 로드하도록 안내합니다. 뷰어의 확대 상태와 Heatmap 선택을 이미지 이동 시 유지합니다."
+  "notes": "뉴로클 .nrfc는 기존 Flowchart 순서대로 실행합니다. 독립 .net 모델은 CPU·CUDA에서 동시 실행 모델 수 1~5를 선택할 수 있습니다. 각 실행의 시간과 Tool 실행 수를 JSON에 기록합니다. 실측은 라이선스가 있는 지정 PC에서 진행합니다."
 }
