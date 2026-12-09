@@ -120,7 +120,23 @@ internal static class NeurocleServiceTests
    File.AppendAllText(model,"changed");Assert(!(bool)Map(Call("Begin",body,true))["ok"],"modified model cannot reuse loaded runtime");
    Assert((bool)Map(Call("Begin",body,false))["ok"],"reload");Wait();
    Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW","1");
-   Assert((bool)Map(Call("Begin",body,false))["ok"],"slow child reload");Wait();Assert((bool)Map(Call("Begin",body,true))["ok"],"slow run start");Thread.Sleep(150);Call("Stop");var cancelled=Wait();Assert((string)cancelled["stage"]=="cancelled"&&!(bool)cancelled["ready"],"cancellation stops only isolated native child");
+   Assert((bool)Map(Call("Begin",body,false))["ok"],"slow child reload");Wait();
+   // Stop during an image (each slow predict takes 3 s, within the stop grace): the in-flight image finishes and is recorded,
+   // the run ends between images, and the loaded models stay usable without a reload.
+   Assert((bool)Map(Call("Begin",body,true))["ok"],"slow run start");Thread.Sleep(1000);Call("Stop");var cancelled=Wait();
+   Assert((string)cancelled["stage"]=="cancelled"&&(bool)cancelled["ready"]&&cancelled["runtime"]!=null,"stop between images keeps the loaded runtime: "+Json.Serialize(cancelled));
+   Assert(Convert.ToInt64(cancelled["processed"])==1&&Rows(cancelled).Count==1,"the in-flight image is completed and recorded before stopping: "+cancelled["processed"]);
+   Assert(LogLines().Any(line=>line.Contains("NEUROCLE_STOP | Models kept loaded")),"kept runtime is logged");
+   Assert(!(bool)Map(Call("SaveHistory",null,Json.Serialize(new {runId=(string)cancelled["runId"],decision="save"})))["ok"],"a stopped run is not saved to history");
+   // The in-flight reply does not arrive within the grace: the child owes a reply, so it is closed and the models unload.
+   var grace=Type.GetField("StopGrace",BindingFlags.Static|BindingFlags.NonPublic);grace.SetValue(null,TimeSpan.FromMilliseconds(500));
+   try
+   {
+    Assert((bool)Map(Call("Begin",body,true))["ok"],"run again after stop without reloading");Thread.Sleep(1000);Call("Stop");var hard=Wait();
+    Assert((string)hard["stage"]=="cancelled"&&!(bool)hard["ready"]&&hard["runtime"]==null,"stop past the grace unloads the native child");
+    Assert(LogLines().Any(line=>line.Contains("NEUROCLE_STOP | Runtime unloaded | Simulate=True")),"unload on stop is logged");
+   }
+   finally{grace.SetValue(null,TimeSpan.FromSeconds(15));}
    Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT","1");
    Assert((bool)Map(Call("Begin",body,false))["ok"],"crash load accepted");var failed=Wait();Assert((string)failed["stage"]=="failed"&&failed["error"].ToString().Contains("255"),"native exit surfaces exit code");
    Assert(!(bool)failed["ready"]&&!(bool)failed["busy"],"Agent survives native exit and can retry");

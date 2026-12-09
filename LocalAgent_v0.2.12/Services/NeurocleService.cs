@@ -90,6 +90,9 @@ namespace VisionQC.LocalAgent.Services
         // Timing summary of the last completed simulation; null otherwise.
         private object _benchmark;
         internal const int MaxParallelism=5;
+        // Stop during a run waits this long for the in-flight image's reply, so the run ends between images with the models loaded.
+        // Past it the child still owes a reply and is closed. Not readonly: tests shorten it.
+        internal static TimeSpan StopGrace=TimeSpan.FromSeconds(15);
         private DateTime _started,_ended;
         private List<Metadata> _metadata=new List<Metadata>();
         private readonly Queue<ImageFailureInfo> _failures=new Queue<ImageFailureInfo>();
@@ -132,7 +135,14 @@ namespace VisionQC.LocalAgent.Services
                 _task=Task.Run(()=>
                 {
                     try {if(simulate)Simulate(config,token);else Load(config,signature,token);}
-                    catch(OperationCanceledException){lock(_sync)_stage="cancelled";CloseChild();}
+                    catch(OperationCanceledException)
+                    {
+                        // A run stopped between images leaves the child idle and in sync: keep the loaded models.
+                        // A load, or a reply still owed by the child, cannot be trusted and unloads.
+                        bool keep;lock(_sync){_stage="cancelled";keep=simulate&&_ready&&_child!=null&&!_child.InFlight;}
+                        if(keep)AgentDiagnostics.Write("NEUROCLE_STOP","Models kept loaded | Processed="+Interlocked.Read(ref _processed));
+                        else{AgentDiagnostics.Write("NEUROCLE_STOP","Runtime unloaded | Simulate="+simulate);CloseChild();}
+                    }
                     catch(Exception ex)
                     {
                         string kind=simulate?ErrorKind(ex):"load";
@@ -391,7 +401,7 @@ namespace VisionQC.LocalAgent.Services
                                 try
                                 {
                                     reply=_child.Exchange(new {command="predict",path=item.Item3,channels=config.channels,models=position.models,camPrefix,
-                                        heatmapAlpha=config.heatmapAlpha,heatmapAlphaCut=config.heatmapAlphaCut,parallelism=Math.Min(config.parallelism,position.models.Count)},TimeSpan.FromMinutes(5),token);
+                                        heatmapAlpha=config.heatmapAlpha,heatmapAlphaCut=config.heatmapAlphaCut,parallelism=Math.Min(config.parallelism,position.models.Count)},TimeSpan.FromMinutes(5),token,StopGrace);
                                 }
                                 catch(WorkerFailure ex)
                                 {
@@ -650,11 +660,15 @@ namespace VisionQC.LocalAgent.Services
             private void Diagnostic(string value){lock(_diagnostics){if(_diagnostics.Length>4000)_diagnostics.Remove(0,_diagnostics.Length-2000);_diagnostics.AppendLine(value.Length>2000?value.Substring(0,2000):value);}}
             // Cancellation, an image-scoped reply, or a run-setting/storage reply (child idle and in sync) pass through.
             // Everything else leaves the child unusable or out of step and becomes a WorkerFailure.
-            internal Reply Exchange(object request,TimeSpan timeout,CancellationToken token)
+            // True from sending a request until its reply is taken: the child is mid-request and out of step if abandoned.
+            private volatile bool _inFlight;
+            internal bool InFlight {get {return _inFlight;}}
+            // stopGrace: after cancellation, keep waiting this long for the reply already owed (zero: stop at once).
+            internal Reply Exchange(object request,TimeSpan timeout,CancellationToken token,TimeSpan stopGrace=default(TimeSpan))
             {
                 token.ThrowIfCancellationRequested();
                 string line;
-                try {line=Receive(request,timeout,token);}
+                try {line=Receive(request,timeout,token,stopGrace);}
                 catch(OperationCanceledException){throw;}
                 catch(WorkerFailure){throw;}
                 catch(Exception ex){throw new WorkerFailure(ex.Message);}
@@ -672,13 +686,20 @@ namespace VisionQC.LocalAgent.Services
                     default: throw new WorkerFailure(error);
                 }
             }
-            private string Receive(object request,TimeSpan timeout,CancellationToken token)
+            private string Receive(object request,TimeSpan timeout,CancellationToken token,TimeSpan stopGrace)
             {
+                _inFlight=true;
                 _process.StandardInput.WriteLine(new JavaScriptSerializer{MaxJsonLength=8*1024*1024}.Serialize(request));var watch=Stopwatch.StartNew();
+                Stopwatch stopping=null;
                 while(true)
                 {
-                    token.ThrowIfCancellationRequested();string line;
-                    if(_replies.TryTake(out line,100))return line;
+                    if(token.IsCancellationRequested)
+                    {
+                        if(stopping==null)stopping=Stopwatch.StartNew();
+                        if(stopping.Elapsed>=stopGrace)throw new OperationCanceledException(token);
+                    }
+                    string line;
+                    if(_replies.TryTake(out line,100)){_inFlight=false;return line;}
                     if(_process.HasExited){_process.WaitForExit();string detail;lock(_diagnostics)detail=_diagnostics.ToString();throw new WorkerFailure("Neuro-R SDK 프로세스가 종료되었습니다 (종료 코드 "+_process.ExitCode+"). "+(string.IsNullOrWhiteSpace(detail)?"SDK가 상세 오류를 반환하지 않았습니다. Neuro-R 설치·라이선스·장치 환경을 확인하세요.":detail));}
                     if(watch.Elapsed>timeout)throw new WorkerFailure("Neuro-R SDK 응답 제한 시간 초과: "+timeout.TotalMinutes+"분");
                 }

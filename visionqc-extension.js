@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.8.30';
+  const VERSION = '4.8.31';
   const DEFAULT_POSITION_DEFS = [
     { key:'CA_TOP', name:'CA(TOP)' },
     { key:'AN_TOP', name:'AN(TOP)' },
@@ -27,9 +27,9 @@
   const NG_POSITION_PREFIX = 'ng-position:';
   const IMG_RE = /\.(png|jpe?g|bmp|gif|webp|tif?f)$/i;
   const LOCAL_AGENT_URL = 'http://127.0.0.1:17891';
-  const EXPECTED_AGENT_VERSION = '1.4.30';
-  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.30.exe';
-  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.30.zip';
+  const EXPECTED_AGENT_VERSION = '1.4.31';
+  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.31.exe';
+  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.31.zip';
   // SQLite에는 사용자가 명시적으로 남기려는 두 종류의 결과만 표시한다.
   // 이전 버전의 단발 검사(single-inspection) 이력은 보존하되 화면 집계에서는 제외한다.
   const PERSISTED_HISTORY_SOURCE_TYPES = ['simulation', 'csv-import', 'csv-file-stream'];
@@ -7007,7 +7007,9 @@
     const progress=$('#vq43-neurocle-progress');
     if(progress){
       const tag=neurocleStatus?.error?'[ERROR]':failed?'[WARN]':busy?'[RUN]':'[READY]';
-      const msg=neurocleStatus?.error||`${neurocleStageLabel(neurocleStatus?.stage)} · ${numberText(attempted)} / ${numberText(total)} · ${Math.floor(neurocleStatus?.elapsedSeconds||0)}초`;
+      // A stop that had to end the SDK process (the in-flight image did not answer in time) leaves no loaded models.
+      const unloadedNote=neurocleStatus?.stage==='cancelled'&&!busy&&!neurocleStatus?.ready?' · 모델 해제됨 (Runtime File Load 필요)':'';
+      const msg=neurocleStatus?.error||`${neurocleStageLabel(neurocleStatus?.stage)}${unloadedNote} · ${numberText(attempted)} / ${numberText(total)} · ${Math.floor(neurocleStatus?.elapsedSeconds||0)}초`;
       const lastFailure=neurocleStatus?.failures?.at(-1);
       const lastError=lastFailure && [lastFailure.position,lastFailure.fileName,lastFailure.message || lastFailure.kind].filter(Boolean).join(' · ');
       progress.innerHTML=`<span>${tag}</span> ${escapeHtml(msg)}${failed && lastError ? ' · 최근 이미지 오류: '+escapeHtml(lastError) : ''}`;

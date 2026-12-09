@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.30-agent-v1.4.30",
-  "webVersion": "4.8.30",
-  "agentVersion": "1.4.30",
-  "minimumAgentVersion": "1.4.30",
+  "releaseTag": "visionqc-v4.8.31-agent-v1.4.31",
+  "webVersion": "4.8.31",
+  "agentVersion": "1.4.31",
+  "minimumAgentVersion": "1.4.31",
   "compatibility": {
-    "web": "4.8.30",
-    "agent": "1.4.30"
+    "web": "4.8.31",
+    "agent": "1.4.31"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.30.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.30.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.31.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.31.zip",
     "sha256": {
-      "agentInstaller": "100e131ab964c680a9e65abf8a737bfaf3eb7e4e4a2545c89da77b7db8805d0b",
-      "offlinePackage": "e57a770eeb5858cb1828edf9c702e645ef3aa83a78c22ecb187a455b05e87961"
+      "agentInstaller": "1bd27405b6815512a1db9663033ac8a98fa3f8d5180ba919afb1b4230013f946",
+      "offlinePackage": "7dbc886647ca357cd57f4d2b711e52bcc522dad6d376ac6dbbe60b2792da888a"
     }
   },
-  "notes": "Neuro-T 5.x(Axion 포함) .net·.nrpd 모델을 Neuro-R 5.x SDK의 PredictorV2로 로드합니다. Neuro-T 4.x 모델은 기존 Predictor로 로드합니다. 사용한 API를 진단 로그에 기록합니다."
+  "notes": "뉴로클 Stop은 진행 중인 이미지를 마치고 멈추며 로드한 모델을 유지합니다. 재로드 없이 다시 시작할 수 있습니다. Neuro-T 5.x .net·.nrpd 모델은 PredictorV2로 로드합니다."
 }
