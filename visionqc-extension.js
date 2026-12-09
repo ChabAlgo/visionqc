@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.8.28';
+  const VERSION = '4.8.29';
   const DEFAULT_POSITION_DEFS = [
     { key:'CA_TOP', name:'CA(TOP)' },
     { key:'AN_TOP', name:'AN(TOP)' },
@@ -27,9 +27,9 @@
   const NG_POSITION_PREFIX = 'ng-position:';
   const IMG_RE = /\.(png|jpe?g|bmp|gif|webp|tif?f)$/i;
   const LOCAL_AGENT_URL = 'http://127.0.0.1:17891';
-  const EXPECTED_AGENT_VERSION = '1.4.28';
-  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.28.exe';
-  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.28.zip';
+  const EXPECTED_AGENT_VERSION = '1.4.29';
+  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.29.exe';
+  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.29.zip';
   // SQLite에는 사용자가 명시적으로 남기려는 두 종류의 결과만 표시한다.
   // 이전 버전의 단발 검사(single-inspection) 이력은 보존하되 화면 집계에서는 제외한다.
   const PERSISTED_HISTORY_SOURCE_TYPES = ['simulation', 'csv-import', 'csv-file-stream'];
@@ -6830,6 +6830,81 @@
     const number = Number(value);
     return Number.isFinite(number) ? Math.min(max, Math.max(0, Math.round(number))) : defaultValue;
   }
+  // 동시 실행 모델 수: .net만 1~5 범위로 병렬 실행한다. .nrfc Flowchart는 단계 순서대로 실행하므로
+  // .nrfc·.nrpd·혼합·모델 미선택이면 요청은 항상 1이다. 저장된 .net 선호값은 덮어쓰지 않는다.
+  const NEUROCLE_MAX_PARALLELISM = 5;
+  function neurocleStoredParallelism(value) {
+    const number = Number(value);
+    return Number.isInteger(number) && number >= 1 && number <= NEUROCLE_MAX_PARALLELISM ? number : 1;
+  }
+  function neurocleParallelismScope() {
+    const form = ensureNeurocleForm();
+    const paths = Object.values(form.positions).filter(position => position.enabled)
+      .flatMap(position => position.models.map(model => String(model.path || '').trim()));
+    if (!paths.some(Boolean)) return 'none';
+    return paths.every(path => /\.net$/i.test(path)) ? 'net' : 'sequential';
+  }
+  // 연결된 Agent의 Native Status가 netParallelism 기능과 maxParallelism을 알릴 때만 2 이상을 허용한다.
+  // 이전 Agent는 값을 받아도 무시하고 순차 실행할 수 있으므로 미연결·미지원·미확인이면 1(순차)로 요청한다.
+  function neurocleAgentParallelismLimit() {
+    if (state.simulationAgent?.status !== 'connected') return 0;
+    const capabilities = Array.isArray(neurocleStatus?.capabilities) ? neurocleStatus.capabilities : [];
+    const max = Number(neurocleStatus?.maxParallelism);
+    return capabilities.includes('netParallelism') && Number.isInteger(max) && max >= 1 ? Math.min(NEUROCLE_MAX_PARALLELISM, max) : 0;
+  }
+  function neurocleParallelismEditable() {
+    return neurocleParallelismScope() === 'net' && neurocleAgentParallelismLimit() > 1;
+  }
+  function neurocleEffectiveParallelism() {
+    const limit = neurocleParallelismScope() === 'net' ? neurocleAgentParallelismLimit() : 0;
+    return limit ? Math.min(limit, neurocleStoredParallelism(ensureNeurocleForm().parallelism)) : 1;
+  }
+  function neurocleParallelismNote() {
+    const scope = neurocleParallelismScope(), saved = neurocleStoredParallelism(ensureNeurocleForm().parallelism);
+    const kept = saved > 1 ? ` 저장한 .net 설정 ${saved}은 유지됩니다.` : '';
+    if (scope === 'none') return '모델 선택 전 · 1(순차)로 요청합니다.';
+    if (scope !== 'net') return `.nrfc Flowchart·.nrpd·혼합 선택 또는 빈 모델 경로 · 1(순차)로 실행합니다.${kept}`;
+    const limit = neurocleAgentParallelismLimit();
+    if (limit) return `.net 모델 · 최대 ${limit}개까지 제한해 동시 실행합니다. 변경해도 모델을 다시 로드하지 않습니다.`;
+    if (state.simulationAgent?.status !== 'connected') return `Agent 연결 확인 전 · 1(순차)로 표시합니다.${kept}`;
+    return `현재 Agent는 .net 동시 실행을 지원하지 않아 1(순차)로 실행합니다. Agent 업데이트 후 사용할 수 있습니다.${kept}`;
+  }
+  function neurocleDurationText(ms) {
+    return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
+  }
+  // Agent가 완료 상태에 함께 보낸 benchmark만 표시한다. 진행 중·중지·실패 상태나 형식이 맞지 않으면
+  // 숨기고, 보고서는 전체 로컬 경로 대신 파일 이름만 보여 준다(파일을 직접 읽지 않는다).
+  function neurocleBenchmarkSummary(status = neurocleStatus) {
+    const bench = status?.benchmark;
+    if (!bench || typeof bench !== 'object' || Array.isArray(bench) || status.busy || status.stage !== 'completed') return null;
+    const metric = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+    const count = value => Number.isInteger(value) && value >= 0 ? value : null;
+    const boundedCount = value => Number.isInteger(value) && value >= 1 && value <= NEUROCLE_MAX_PARALLELISM ? value : null;
+    const parallelism = boundedCount(bench.parallelism), effective = boundedCount(bench.effectiveParallelism);
+    const elapsedMs = metric(bench.elapsedMs), processed = count(bench.processed);
+    if (parallelism == null || elapsedMs == null || processed == null) return null;
+    const loadMs = metric(bench.loadMs), predictMs = metric(bench.predictMs), speed = metric(bench.imagesPerSecond);
+    const failed = count(bench.failed), total = count(bench.total), tools = count(bench.toolExecutions);
+    const deviceIndex = count(bench.deviceIndex);
+    const device = bench.device === 'cpu' ? 'CPU' : bench.device === 'gpu' ? (deviceIndex == null ? 'GPU' : `GPU ${deviceIndex}`) : '';
+    const mode = typeof bench.mode === 'string' ? bench.mode.trim().slice(0, 40) : '';
+    // 요청한 동시 실행 수는 실제 모델 수보다 클 수 있으므로, Agent가 보낸 실제 값이 있을 때만 그것을 동시 수로 표시한다.
+    const concurrency = effective == null ? `요청 동시 ${parallelism}`
+      : effective === parallelism ? `동시 ${effective}` : `동시 ${effective} (요청 ${parallelism})`;
+    const parts = [mode, device, concurrency,
+      loadMs == null ? '' : `로드 ${neurocleDurationText(loadMs)}`,
+      `검사 ${neurocleDurationText(elapsedMs)}`,
+      predictMs == null ? '' : `추론 요청 ${neurocleDurationText(predictMs)}`,
+      speed == null ? '' : `${speed.toFixed(2)} img/s`,
+      `성공 ${numberText(processed)}${failed == null ? '' : ` · 오류 ${numberText(failed)}`}${total == null ? '' : ` / 전체 ${numberText(total)}`}`,
+      tools == null ? '' : `Tool 실행 ${numberText(tools)}`].filter(Boolean);
+    const reportFile = typeof bench.reportFile === 'string' ? bench.reportFile.trim().split(/[\\/]/).pop() : '';
+    // 리포트 오류는 로컬 경로를 파일 이름으로 줄이고 한 줄 120자로 제한한다.
+    const reportError = !reportFile && typeof bench.reportError === 'string'
+      ? bench.reportError.replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\s"'<>|]*/g, path => path.split(/[\\/]/).filter(Boolean).pop() || '')
+        .replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+    return {text:parts.join(' · '), reportFile, reportError};
+  }
   function ensureNeurocleForm() {
     if(!neurocleForm){
       const value=safeJsonParse(safeStorageGet(NEUROCLE_CONFIG_KEY),{}),stored=value&&typeof value==='object'&&!Array.isArray(value)?value:{};
@@ -6837,6 +6912,7 @@
         heatmapAlpha:neurocleHeatmapValue('heatmapAlpha', stored.heatmapAlpha),
         heatmapAlphaCut:neurocleHeatmapValue('heatmapAlphaCut', stored.heatmapAlphaCut),
         fp16:stored.fp16===true,thresholdFlag:stored.thresholdFlag!==false,channels:stored.channels===1?1:3,device:stored.device==='cpu'?'cpu':'gpu',deviceIndex:safePositiveInt(stored.deviceIndex,0,255),
+        parallelism:neurocleStoredParallelism(stored.parallelism),
         outputRoot:String(stored.outputRoot||''),csvMaxRows:safePositiveInt(stored.csvMaxRows,1000000,2147483647),csvSplitByDate:stored.csvSplitByDate===true,
         positions:stored.positions&&typeof stored.positions==='object'&&!Array.isArray(stored.positions)?stored.positions:{}};
     }
@@ -6936,6 +7012,19 @@
       const lastError=lastFailure && [lastFailure.position,lastFailure.fileName,lastFailure.message || lastFailure.kind].filter(Boolean).join(' · ');
       progress.innerHTML=`<span>${tag}</span> ${escapeHtml(msg)}${failed && lastError ? ' · 최근 이미지 오류: '+escapeHtml(lastError) : ''}`;
     }
+    const benchmarkNode=$('#vq43-neuro-benchmark');
+    if(benchmarkNode){
+      const summary=neurocleBenchmarkSummary(),key=summary?JSON.stringify(summary):'';
+      if(benchmarkNode.dataset.benchmarkKey!==key){
+        benchmarkNode.dataset.benchmarkKey=key;
+        benchmarkNode.hidden=!summary;benchmarkNode.style.display=summary?'':'none';
+        benchmarkNode.title=summary?'추론 요청: 모델 추론 호출 시간(통신·대기 포함)의 합계입니다.':'';
+        const report=!summary?'':summary.reportFile?`리포트 파일 <code>${escapeHtml(summary.reportFile)}</code> · 선택한 Output 폴더에서 확인하세요.`
+          :summary.reportError?`리포트 생성 실패 · ${escapeHtml(summary.reportError)}`:'리포트 파일 없음';
+        benchmarkNode.innerHTML=summary?`<strong>Benchmark</strong> ${escapeHtml(summary.text)}<br>${report}`:'';
+      }
+    }
+    const parallelismNote=$('#vq43-neuro-parallelism-note');if(parallelismNote)parallelismNote.textContent=neurocleParallelismNote();
     const page=$('.vq43-neurocle-page');if(!page)return;
     const actions=$('.vq43-top-actions',page);
     const actionKey=JSON.stringify([info.connected,info.agent.version]);
@@ -6954,6 +7043,11 @@
         input.disabled ||= form.device==='cpu';
         const index=form.device==='cpu'?'0':String(form.deviceIndex);
         if(document.activeElement!==input && input.value!==index)input.value=index;
+      }
+      if(input.dataset.neuroField==='parallelism'){
+        input.disabled ||= !neurocleParallelismEditable();
+        const count=String(neurocleEffectiveParallelism());
+        if(document.activeElement!==input && input.value!==count)input.value=count;
       }
       if(action==='stop')input.disabled=!busy;
       if(action==='start')input.disabled=input.disabled||!neurocleDeviceMatches()||!neuroclePolicyConfirmed()
@@ -6995,14 +7089,14 @@
           <section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>뉴로클 시뮬레이션</strong><span>Position별 실행용 모델 파일과 검사 이미지 폴더를 설정합니다.</span></div><span class="vq43-sim-local-badge">LOCAL PC</span></div>${simulationPositionToolbar()}<div class="vq43-sim-position-list">${positionRows}</div></section>
           <section class="vq43-sim-panel vq43-sim-output-main"><div class="vq43-sim-panel-head"><div><strong>Output</strong><span>뉴로클 결과의 로컬 저장 위치</span></div></div><div class="vq43-sim-output-row"><input data-neuro-field="outputRoot" value="${escapeHtml(form.outputRoot)}" placeholder="결과 저장 폴더" title="결과 CSV와 Heatmap을 저장할 폴더의 전체 경로입니다."><button type="button" data-neuro-action="output-pick" title="뉴로클 결과 CSV를 저장할 폴더를 지정합니다.">선택</button></div><div class="vq48-output-partition"><label>CSV당 최대 행 수 <input type="number" min="1" max="2147483647" step="1" data-neuro-field="csvMaxRows" value="${form.csvMaxRows}" title="제목 행을 제외한 파일당 최대 데이터 행 수입니다. 기본값은 1,000,000입니다."></label><label class="vq43-sim-check" title="날짜별로 결과 CSV를 나누도록 설정합니다."><input type="checkbox" data-neuro-field="csvSplitByDate" ${form.csvSplitByDate?'checked':''}><span>날짜별로 파일 나누기</span></label><small>제목 행 제외 · 날짜 미확인은 별도 저장</small></div></section>
           <section class="vq43-sim-panel vq43-workspace-panel"><div class="vq43-sim-panel-head"><div><strong>Model Runtime Structure</strong><span>Runtime File Load 완료 후 모델 클래스·Flowchart 구조를 표시합니다.</span></div><button type="button" class="vq43-btn vq43-btn-blue" data-neuro-action="load" title="SDK 연결 모듈을 준비하고 선택 모델의 실제 클래스 정보를 읽습니다.">Runtime File Load</button></div>${runtimeSummaryHtml}</section>
-          <section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>Simulation Status</strong><span>뉴로클 검사 진행 상태 및 결과 작업</span></div><div class="vq43-sim-status-actions"><button type="button" class="vq43-btn" data-neuro-action="results" title="현재 뉴로클 결과를 에이전트에서 집계하여 대시보드에 표시합니다.">결과 보기</button><button type="button" class="vq43-btn" data-neuro-action="history" title="완료된 현재 결과를 검사 이력 DB에 저장합니다.">DB 저장</button><button type="button" class="vq43-btn vq43-btn-red" data-neuro-action="stop" title="진행 중인 뉴로클 작업만 중지합니다.">Stop</button><button type="button" class="vq43-btn vq43-btn-blue" data-neuro-action="start" title="로드된 모델과 확인한 정상 클래스 기준으로 이미지 검사를 시작합니다.">Simulation Start</button></div></div><div class="vq43-sim-progress-head"><strong id="vq43-neurocle-progress-count">${numberText(attempted)} / ${numberText(total)}</strong><b id="vq43-neurocle-progress-pct">${rate.toFixed(2)}%</b></div><div class="vq43-sim-progress"><i id="vq43-neurocle-progress-bar" style="width:${rate}%"></i></div><div class="vq43-sim-log" id="vq43-neurocle-progress" role="status"></div></section>
+          <section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>Simulation Status</strong><span>뉴로클 검사 진행 상태 및 결과 작업</span></div><div class="vq43-sim-status-actions"><button type="button" class="vq43-btn" data-neuro-action="results" title="현재 뉴로클 결과를 에이전트에서 집계하여 대시보드에 표시합니다.">결과 보기</button><button type="button" class="vq43-btn" data-neuro-action="history" title="완료된 현재 결과를 검사 이력 DB에 저장합니다.">DB 저장</button><button type="button" class="vq43-btn vq43-btn-red" data-neuro-action="stop" title="진행 중인 뉴로클 작업만 중지합니다.">Stop</button><button type="button" class="vq43-btn vq43-btn-blue" data-neuro-action="start" title="로드된 모델과 확인한 정상 클래스 기준으로 이미지 검사를 시작합니다.">Simulation Start</button></div></div><div class="vq43-sim-progress-head"><strong id="vq43-neurocle-progress-count">${numberText(attempted)} / ${numberText(total)}</strong><b id="vq43-neurocle-progress-pct">${rate.toFixed(2)}%</b></div><div class="vq43-sim-progress"><i id="vq43-neurocle-progress-bar" style="width:${rate}%"></i></div><div class="vq43-sim-log" id="vq43-neurocle-progress" role="status"></div><div id="vq43-neuro-benchmark" class="vq43-sim-option-note" role="status" hidden style="display:none"></div></section>
           <section class="vq43-sim-panel vq43-sim-execution"><div class="vq43-sim-panel-head"><div><strong>Progress Log</strong><span>Local Neurocle 상세 진행상황 · 최대 1,500줄</span></div><div class="vq43-log-controls"><label><input id="vq43-sim-log-autoscroll" type="checkbox" ${state.simulationAutoScroll!==false?'checked':''}> Auto Scroll</label><button type="button" data-vq-action="simulation-log-clear">Clear</button></div></div><div class="vq43-sim-runtime-metrics"><div><span>Elapsed</span><b id="vq43-neuro-elapsed">${formatDuration(neurocleStatus?.elapsedSeconds)}</b></div><div><span>검사 성공</span><b id="vq43-neuro-processed">${numberText(processed)}</b></div><div><span>이미지 오류</span><b id="vq43-neuro-failed">${numberText(failed)}</b></div><div><span>Total</span><b id="vq43-neuro-total">${numberText(total)}</b></div><div><span>Stage</span><b id="vq43-neuro-stage">${escapeHtml(neurocleStageLabel(neurocleStatus?.stage))}</b></div></div><div id="vq43-sim-detail-log" class="vq43-sim-detail-log">${state.neurocleLogs.map(simulationLogLineHtml).join('')}</div></section>
         </main>
         <aside class="vq43-sim-options">
           <div class="vq43-sim-options-head"><div><strong>Simulation Options</strong><span>뉴로클 Runtime 상세 설정</span></div><div><button type="button" data-neuro-action="save" title="뉴로클 설정을 이 브라우저에 저장합니다. VPDL 설정은 변경하지 않습니다.">설정 저장</button></div></div>
           <div class="vq43-sim-options-scroll">
             <section class="vq43-sim-option-section"><h3>Neurocle SDK / Runtime</h3><div class="vq43-sim-option-grid"><label class="vq43-sim-option-field"><span>감지된 SDK</span><input value="${escapeHtml(detectedDirDisplay)}" title="${escapeHtml(info.detectedDir||'Neuro-R SDK 자동 감지 경로')}" readonly></label><label class="vq43-sim-option-field"><span>SDK 버전</span><input value="${escapeHtml(detectedVerDisplay)}" title="모델 로드 시 실제로 연결한 Neuro-R Runtime 버전입니다." readonly></label></div>${sdkFallbackHtml}</section>
-            <section class="vq43-sim-option-section"><h3>Execution / Device</h3><div class="vq43-sim-option-grid"><label class="vq43-sim-option-field"><span>실행 장치</span><select data-neuro-field="device" title="뉴로클 모델 실행에 사용할 CPU 또는 GPU를 지정합니다."><option value="gpu" ${form.device==='gpu'?'selected':''}>GPU</option><option value="cpu" ${form.device==='cpu'?'selected':''}>CPU</option></select></label><label class="vq43-sim-option-field"><span>GPU 번호</span><input data-neuro-field="deviceIndex" type="number" min="0" step="1" value="${escapeHtml(String(form.deviceIndex))}" title="GPU 모드에서 사용할 장치 번호입니다. Neuro-R CUDA GPU의 장치 번호입니다. CPU 모드에서는 0을 사용합니다."></label><label class="vq43-sim-option-field"><span>이미지 채널</span><select data-neuro-field="channels" title="SDK Input.extend에 전달할 채널 수입니다. 학습 조건에 맞춰 선택하세요."><option value="3" ${form.channels===3?'selected':''}>3 채널</option><option value="1" ${form.channels===1?'selected':''}>1 채널 (회색조)</option></select></label><label class="vq43-sim-check" title="Neuro-R 모델에 저장된 Threshold를 SDK에서 적용합니다."><input type="checkbox" data-neuro-field="thresholdFlag" ${form.thresholdFlag?'checked':''}><span>모델 Threshold 적용</span></label><label class="vq43-sim-check" title="모델 최적화 시 FP16 사용 여부입니다. 기본은 FP32입니다."><input type="checkbox" data-neuro-field="fp16" ${form.fp16?'checked':''}><span>FP16</span></label></div><p class="vq43-sim-option-note">분류·분할·이상 분류·이상 분할 모델을 지원합니다. 첫 모델 최적화에는 몇 분이 걸릴 수 있습니다.</p></section>
+            <section class="vq43-sim-option-section"><h3>Execution / Device</h3><div class="vq43-sim-option-grid"><label class="vq43-sim-option-field"><span>실행 장치</span><select data-neuro-field="device" title="뉴로클 모델 실행에 사용할 CPU 또는 GPU를 지정합니다."><option value="gpu" ${form.device==='gpu'?'selected':''}>GPU</option><option value="cpu" ${form.device==='cpu'?'selected':''}>CPU</option></select></label><label class="vq43-sim-option-field"><span>GPU 번호</span><input data-neuro-field="deviceIndex" type="number" min="0" step="1" value="${escapeHtml(String(form.deviceIndex))}" title="GPU 모드에서 사용할 장치 번호입니다. Neuro-R CUDA GPU의 장치 번호입니다. CPU 모드에서는 0을 사용합니다."></label><label class="vq43-sim-option-field"><span>동시 실행 모델 수</span><input data-neuro-field="parallelism" type="number" min="1" max="${NEUROCLE_MAX_PARALLELISM}" step="1" value="${neurocleEffectiveParallelism()}" ${neurocleParallelismEditable()?'':'disabled'} aria-describedby="vq43-neuro-parallelism-note" title="동시 실행을 지원하는 Agent에서 활성 Position의 모델이 모두 .net일 때만 1~${NEUROCLE_MAX_PARALLELISM}개를 제한해 동시에 실행합니다. .nrfc Flowchart는 단계 순서대로 실행하므로 .nrfc·.nrpd·혼합 선택이나 모델 미선택 시 1(순차)로 실행하며, 저장한 .net 값은 유지됩니다. 변경해도 모델을 다시 로드하지 않습니다."></label><label class="vq43-sim-option-field"><span>이미지 채널</span><select data-neuro-field="channels" title="SDK Input.extend에 전달할 채널 수입니다. 학습 조건에 맞춰 선택하세요."><option value="3" ${form.channels===3?'selected':''}>3 채널</option><option value="1" ${form.channels===1?'selected':''}>1 채널 (회색조)</option></select></label><label class="vq43-sim-check" title="Neuro-R 모델에 저장된 Threshold를 SDK에서 적용합니다."><input type="checkbox" data-neuro-field="thresholdFlag" ${form.thresholdFlag?'checked':''}><span>모델 Threshold 적용</span></label><label class="vq43-sim-check" title="모델 최적화 시 FP16 사용 여부입니다. 기본은 FP32입니다."><input type="checkbox" data-neuro-field="fp16" ${form.fp16?'checked':''}><span>FP16</span></label></div><p id="vq43-neuro-parallelism-note" class="vq43-sim-option-note">${escapeHtml(neurocleParallelismNote())}</p><p class="vq43-sim-option-note">분류·분할·이상 분류·이상 분할 모델을 지원합니다. 첫 모델 최적화에는 몇 분이 걸릴 수 있습니다.</p></section>
             <section class="vq43-sim-option-section"><h3>Heatmap</h3><label class="vq43-sim-check" title="뉴로클 Flowchart에서 불량이 확정된 단계의 CAM을 저장합니다. 적용하려면 Runtime File Load를 다시 실행합니다."><input type="checkbox" data-neuro-field="saveFlowchartCam" ${form.saveFlowchartCam?'checked':''}><span>NG Heatmap 저장 (CAM)</span></label>
               <div class="vq43-sim-option-grid">
                 <label class="vq43-sim-option-field"><span>HeatMap Alpha % (불투명도)</span><input data-neuro-field="heatmapAlpha" type="number" min="0" max="100" step="1" value="${form.heatmapAlpha}" title="다음 검사에서 저장할 히트맵의 불투명도입니다. 0%이면 원본만 보이고 100%이면 히트맵 색상이 가장 진합니다."></label>
@@ -7033,7 +7127,7 @@
     </div>`;
   }
   function neurocleRequest() {
-    const form=ensureNeurocleForm();return {...form,positions:simulationPositionDefs().filter(p=>form.positions[p.key].enabled).map(p=>{const position=form.positions[p.key];return {...position,key:p.key,name:p.label,models:position.models.map(model=>({...model,name:neurocleModelDisplayLabel(model)}))};}),deviceIndex:form.device==='cpu'?0:form.deviceIndex,namingProfile:state.namingProfile,exclusionFolderNames:exclusionSettings().names,webVersion:VERSION};
+    const form=ensureNeurocleForm();return {...form,positions:simulationPositionDefs().filter(p=>form.positions[p.key].enabled).map(p=>{const position=form.positions[p.key];return {...position,key:p.key,name:p.label,models:position.models.map(model=>({...model,name:neurocleModelDisplayLabel(model)}))};}),deviceIndex:form.device==='cpu'?0:form.deviceIndex,parallelism:neurocleEffectiveParallelism(),namingProfile:state.namingProfile,exclusionFolderNames:exclusionSettings().names,webVersion:VERSION};
   }
   function acceptNeurocleStatus(value) {
     const previous=neurocleStatus;
@@ -7095,6 +7189,12 @@
           const field=input.dataset.neuroField;
           form[field]=neurocleHeatmapValue(field,input.value);
           if(event.type==='change')input.value=String(form[field]);
+        }
+        else if(input.dataset.neuroField==='parallelism'){
+          if(!neurocleParallelismEditable())return;
+          const number=Number(input.value);
+          if(input.value.trim()&&Number.isFinite(number))form.parallelism=Math.min(NEUROCLE_MAX_PARALLELISM,Math.max(1,Math.round(number)));
+          if(event.type==='change')input.value=String(neurocleEffectiveParallelism());
         }
         else {const field=input.dataset.neuroField;form[field]=input.type==='checkbox'?input.checked:input.type==='number'?safePositiveInt(input.value,field==='csvMaxRows'?1000000:0,field==='csvMaxRows'?2147483647:255):field==='channels'?Number(input.value):input.value;}
         saveNeurocleForm();updateNeurocleConnectionDom();};input.oninput=sync;input.onchange=sync;

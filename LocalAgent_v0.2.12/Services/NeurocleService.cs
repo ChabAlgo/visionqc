@@ -30,6 +30,8 @@ namespace VisionQC.LocalAgent.Services
             // CAM overlay blend (Green semantics). Sent per predict and excluded from the load signature.
             public int heatmapAlpha {get;set;} = 55; public int heatmapAlphaCut {get;set;} = 25;
             public bool csvSplitByDate {get;set;} public string webVersion {get;set;}
+            // Standalone .net models of one image run at most this many at once (1..5, 1 = serial). Sent per predict, not part of the load signature.
+            public int parallelism {get;set;} = 1;
             public NamingProfile namingProfile {get;set;} public List<string> exclusionFolderNames {get;set;}
             public List<Position> positions {get;set;} = new List<Position>();
         }
@@ -82,7 +84,10 @@ namespace VisionQC.LocalAgent.Services
         private Child _child;
         private bool _busy,_ready,_disposed,_savingHistory;
         private string _stage="idle",_error="",_signature="",_jobId="",_runId="",_database="",_historyDecision="",_warning="",_errorKind="";
-        private long _processed,_total,_failed,_camWarnings;
+        private long _processed,_total,_failed,_camWarnings,_loadMs;
+        // Timing summary of the last completed simulation; null otherwise.
+        private object _benchmark;
+        internal const int MaxParallelism=5;
         private DateTime _started,_ended;
         private List<Metadata> _metadata=new List<Metadata>();
         private readonly Queue<ImageFailureInfo> _failures=new Queue<ImageFailureInfo>();
@@ -98,7 +103,7 @@ namespace VisionQC.LocalAgent.Services
         {
             NeurocleSdk sdk;lock(_sync)sdk=_sdk;
             if(sdk==null)sdk=NeurocleSdk.Discover();
-            lock(_sync)return new {ok=true,apiVersion=1,capabilities=new[]{"imageFailures","runtimeInfo"},busy=_busy||_savingHistory,ready=_ready,stage=_stage,error=_error,errorKind=_errorKind,warning=_warning,jobId=_jobId,runId=_runId,
+            lock(_sync)return new {ok=true,apiVersion=1,capabilities=new[]{"imageFailures","runtimeInfo","netParallelism","benchmark"},maxParallelism=MaxParallelism,benchmark=_benchmark,busy=_busy||_savingHistory,ready=_ready,stage=_stage,error=_error,errorKind=_errorKind,warning=_warning,jobId=_jobId,runId=_runId,
                 // processed = images with a recorded result (CSV row and run record). failed = images skipped with no result.
                 processed=_processed,failed=_failed,total=_total,failures=_failures.ToArray(),models=_metadata,runtime=_runtime,outputFiles=_outputs,historyDecision=_historyDecision,
                 runtimeDirectory=sdk?.Directory??"",sdkVersion=sdk?.Version??"",
@@ -118,7 +123,7 @@ namespace VisionQC.LocalAgent.Services
                 try {signature=Signature(config);}catch(Exception ex){return new {ok=false,error=ex.Message};}
                 if(simulate && (!_ready||_child==null||signature!=_signature))return new {ok=false,error="현재 설정의 뉴로클 모델을 먼저 로드하세요."};
                 if(!simulate){_ready=false;_metadata=new List<Metadata>();_signature="";_sdk=null;_runtime=null;}
-                _busy=true;_error="";_errorKind="";_warning="";_jobId=Guid.NewGuid().ToString("N");_processed=0;_failed=0;_camWarnings=0;_failures.Clear();_total=0;_started=DateTime.UtcNow;_ended=_started;
+                _busy=true;_error="";_errorKind="";_warning="";_jobId=Guid.NewGuid().ToString("N");_processed=0;_failed=0;_camWarnings=0;_failures.Clear();_total=0;_benchmark=null;_started=DateTime.UtcNow;_ended=_started;
                 if(simulate){_runId="";_database="";_historyDecision="";}
                 _stage=simulate?"scanning":"compiling";
                 _cancel?.Dispose();_cancel=new CancellationTokenSource();var token=_cancel.Token;
@@ -197,7 +202,7 @@ namespace VisionQC.LocalAgent.Services
                 var runtime=new {device=config.device,deviceIndex=config.deviceIndex,fp16=config.fp16,thresholdFlag=config.thresholdFlag,saveFlowchartCam=config.saveFlowchartCam,
                     models=config.positions.SelectMany(p=>p.models).Select(m=>new {id=m.id,path=m.path}).ToArray()};
                 AgentDiagnostics.Write("NEUROCLE_LOAD","Device="+config.device+":"+config.deviceIndex+" | FP16="+config.fp16+" | Models="+reply.models.Count+" | LoadMs="+watch.ElapsedMilliseconds+" | ChildCpuMs="+child.CpuMilliseconds());
-                lock(_sync){_sdk=NeurocleSdk.Describe(sdk).WithRuntimeVersion(reply.sdkVersion);_metadata=reply.models;_runtime=runtime;_ready=true;_signature=signature;_stage="loaded";}
+                lock(_sync){_sdk=NeurocleSdk.Describe(sdk).WithRuntimeVersion(reply.sdkVersion);_metadata=reply.models;_runtime=runtime;_ready=true;_signature=signature;_stage="loaded";_loadMs=watch.ElapsedMilliseconds;}
             }
             catch(OperationCanceledException){throw;}
             catch(Exception ex)
@@ -308,6 +313,10 @@ namespace VisionQC.LocalAgent.Services
             SqliteRunStore.RunStoreSession session=null;
             PartitionedCsvWriter writer=null;
             var run=Stopwatch.StartNew();
+            // Benchmark counters, all on this single writer thread. predict = wall time of child predict requests, failed ones included.
+            long predictTicks=0,toolExecutions=0,plannedTools=0,earlyExit=0;
+            var queued=config.positions.ToDictionary(p=>p.key,p=>0L,StringComparer.OrdinalIgnoreCase);
+            string csvPath=null;
             try
             {
                 using(var queue=new SQLiteConnection("Data Source="+queuePath+";Version=3;"))
@@ -325,12 +334,12 @@ namespace VisionQC.LocalAgent.Services
                         foreach(string path in Images(root,excluded,token))
                         {
                             command.Parameters["@position"].Value=position.key;command.Parameters["@path"].Value=path;
-                            if(command.ExecuteNonQuery()>0)Interlocked.Increment(ref _total);
+                            if(command.ExecuteNonQuery()>0){Interlocked.Increment(ref _total);queued[position.key]++;}
                         }
                         transaction.Commit();
                     }
                     token.ThrowIfCancellationRequested();if(_total==0)throw new InvalidDataException("검사할 이미지가 없습니다.");
-                    string csvPath=Path.Combine(config.outputRoot,"results_"+DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")+"_neurocle_"+Guid.NewGuid().ToString("N").Substring(0,6)+".csv");
+                    csvPath=Path.Combine(config.outputRoot,"results_"+DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")+"_neurocle_"+Guid.NewGuid().ToString("N").Substring(0,6)+".csv");
                     writer=new PartitionedCsvWriter(csvPath,config.csvMaxRows,config.csvSplitByDate);
                     string camDirectory=Path.Combine(config.outputRoot,"VisionQC_Neurocle_Heatmap",Path.GetFileNameWithoutExtension(csvPath));
                     var metadata=_metadata.ToDictionary(m=>m.id,StringComparer.Ordinal);
@@ -359,10 +368,11 @@ namespace VisionQC.LocalAgent.Services
                             try
                             {
                                 Reply reply;
+                                var exchange=Stopwatch.StartNew();
                                 try
                                 {
                                     reply=_child.Exchange(new {command="predict",path=item.Item3,channels=config.channels,models=position.models,camPrefix,
-                                        heatmapAlpha=config.heatmapAlpha,heatmapAlphaCut=config.heatmapAlphaCut},TimeSpan.FromMinutes(5),token);
+                                        heatmapAlpha=config.heatmapAlpha,heatmapAlphaCut=config.heatmapAlphaCut,parallelism=Math.Min(config.parallelism,position.models.Count)},TimeSpan.FromMinutes(5),token);
                                 }
                                 catch(WorkerFailure ex)
                                 {
@@ -370,6 +380,7 @@ namespace VisionQC.LocalAgent.Services
                                     AgentDiagnostics.Write("NEUROCLE_WORKER_FAILED","Position="+position.name+" | Path="+item.Item3+" | "+ex.Message);
                                     throw new WorkerFailure(ex.Message+" (처리 중 이미지: "+Path.GetFileName(item.Item3)+")");
                                 }
+                                finally {predictTicks+=exchange.Elapsed.Ticks;}
                                 // Shape mismatches mean the child no longer follows the protocol, not that the image is bad.
                                 if(reply.tools==null||reply.tools.Count!=position.models.Count||reply.tools.Select(t=>t.id).Distinct().Count()!=position.models.Count)throw new WorkerFailure("뉴로클 Tool 결과가 누락되거나 중복되었습니다.");
                                 var parse=NamingProfileParser.Parse(config.namingProfile??new NamingProfile(),item.Item3);
@@ -402,6 +413,9 @@ namespace VisionQC.LocalAgent.Services
                             // Storage errors past this point stop the run; the row and record were complete before either write.
                             writer.WriteLine(ResultCsv.WriteRecord(row));store.AppendImportedRecord(session,record);
                             Interlocked.Increment(ref _processed);after=item.Item1;
+                            // Tools actually executed for this written row versus configured: a Flowchart that stops at its first NG runs fewer.
+                            int planned=position.models.Sum(model=>metadata[model.id].toolNames.Count);
+                            toolExecutions+=record.tools.Count;plannedTools+=planned;if(record.tools.Count<planned)earlyExit++;
                             foreach(string camWarning in camWarnings)
                             {
                                 Interlocked.Increment(ref _camWarnings);
@@ -419,7 +433,9 @@ namespace VisionQC.LocalAgent.Services
                 if(camTotal>0)notes.Add("CAM "+camTotal+"건은 만들지 못해 Overlay 없이 판정 결과만 기록했습니다.");
                 // Also the run message, so a saved history run keeps it.
                 string warning=string.Join(" ",notes);
-                writer.Dispose();writer=null;store.Complete(session,"completed",warning);session=null;lock(_sync){_stage="completed";_warning=warning;_historyDecision="pending";}
+                writer.Dispose();writer=null;
+                var benchmark=Benchmark(config,csvPath,run.ElapsedMilliseconds,TimeSpan.FromTicks(predictTicks).TotalMilliseconds,processed,failedTotal,toolExecutions,plannedTools,earlyExit,queued);
+                store.Complete(session,"completed",warning);session=null;lock(_sync){_stage="completed";_warning=warning;_historyDecision="pending";_benchmark=benchmark;}
             }
             catch(OperationCanceledException){store.Complete(session,"cancelled","사용자 중지");session=null;throw;}
             catch(Exception ex){store.Complete(session,"failed",ex.Message);session=null;throw;}
@@ -428,7 +444,8 @@ namespace VisionQC.LocalAgent.Services
                 Child child;lock(_sync)child=_child;
                 long failures=Interlocked.Read(ref _failed);
                 AgentDiagnostics.Write("NEUROCLE_RUN","Device="+config.device+":"+config.deviceIndex+" | Total="+Interlocked.Read(ref _total)+" | Processed="+Interlocked.Read(ref _processed)+" | Failed="+failures+" | CamWarnings="+Interlocked.Read(ref _camWarnings)+
-                    " | WallMs="+run.ElapsedMilliseconds+" | ChildCpuMs="+(child?.CpuMilliseconds()??-1)+" | ProcessorCount="+Environment.ProcessorCount);
+                    " | WallMs="+run.ElapsedMilliseconds+" | ChildCpuMs="+(child?.CpuMilliseconds()??-1)+" | ProcessorCount="+Environment.ProcessorCount+
+                    " | Parallelism="+config.parallelism+" | PredictMs="+(long)TimeSpan.FromTicks(predictTicks).TotalMilliseconds);
                 try{if(writer!=null){writer.Dispose();lock(_sync)_outputs=writer.Paths;}}finally{store.Dispose();}
                 // Only our disposable queue, never user images, logs, models, or result DBs.
                 try{if(File.Exists(queuePath))File.Delete(queuePath);}catch(IOException){}
@@ -439,6 +456,50 @@ namespace VisionQC.LocalAgent.Services
         {
             string message=new string((value??"").Select(c=>char.IsControl(c)?' ':c).ToArray()).Trim();
             return message.Length>300?message.Substring(0,300)+"…":message;
+        }
+        // Timing summary of a completed run, returned in status and saved as JSON next to the result CSV. Timing only:
+        // a Flowchart stops at its first NG while independent .net models all run, so neither speed nor results are claimed equivalent.
+        private Dictionary<string,object> Benchmark(Config config,string csvPath,long elapsedMs,double predictMs,long processed,long failed,long toolExecutions,long plannedTools,long earlyExit,Dictionary<string,long> queued)
+        {
+            var models=config.positions.SelectMany(p=>p.models).ToList();
+            long loadMs;string sdkVersion;string[] outputs;Dictionary<string,Metadata> metadata;
+            lock(_sync){loadMs=_loadMs;sdkVersion=_sdk?.Version??"";outputs=_outputs;metadata=_metadata.ToDictionary(m=>m.id,StringComparer.Ordinal);}
+            string reportPath=Path.Combine(config.outputRoot,Path.GetFileNameWithoutExtension(csvPath)+"_benchmark.json"),reportError="";
+            int effective=config.positions.Max(p=>Math.Min(config.parallelism,p.models.Count));
+            var summary=new Dictionary<string,object>
+            {
+                {"mode",models.Any(m=>IsFlowchart(m.path))?"flowchart":effective>1?"net-parallel":"serial"},
+                {"device",config.device},{"deviceIndex",config.deviceIndex},{"parallelism",config.parallelism},{"effectiveParallelism",effective},
+                {"loadMs",loadMs},{"elapsedMs",elapsedMs},{"predictMs",(long)Math.Round(predictMs)},
+                {"processed",processed},{"failed",failed},{"total",Interlocked.Read(ref _total)},{"partial",failed>0},
+                {"toolExecutions",toolExecutions},{"plannedToolExecutions",plannedTools},{"earlyExitImages",earlyExit},
+                {"imagesPerSecond",elapsedMs>0?Math.Round(processed*1000.0/elapsedMs,3):0},{"reportFile",reportPath},{"reportError",""}
+            };
+            var report=new Dictionary<string,object>(summary)
+            {
+                {"schema","visionqc-neurocle-benchmark/1"},{"createdUtc",DateTime.UtcNow.ToString("o",CultureInfo.InvariantCulture)},
+                {"agentVersion",Program.AgentVersion},{"sdkVersion",sdkVersion},
+                {"settings",new {config.fp16,config.thresholdFlag,config.channels,saveCam=config.saveFlowchartCam}},
+                {"positions",config.positions.Select(p=>new {p.name,images=queued[p.key],models=p.models.Select(m=>new {file=Path.GetFileName(m.path),format=Path.GetExtension(m.path).ToLowerInvariant(),tools=metadata[m.id].toolNames}).ToArray()}).ToArray()},
+                {"resultFiles",outputs.Select(Path.GetFileName).ToArray()},
+                {"note","Timing summary only. Flowchart stops at the first NG stage; independent .net models all run. Compare results separately."}
+            };
+            string temporary=reportPath+".tmp";
+            try
+            {
+                File.WriteAllText(temporary,_json.Serialize(report),new UTF8Encoding(false));
+                File.Move(temporary,reportPath);
+            }
+            catch(Exception ex) when(ex is IOException||ex is UnauthorizedAccessException)
+            {
+                // The results are complete and kept; only the timing file is missing, and the status says so.
+                try{File.Delete(temporary);}catch(IOException){}catch(UnauthorizedAccessException){}
+                reportError=OneLine(ex.Message);summary["reportFile"]="";summary["reportError"]=reportError;
+                AgentDiagnostics.Write("NEUROCLE_BENCHMARK_FAILED","Path="+reportPath+" | "+reportError);
+            }
+            AgentDiagnostics.Write("NEUROCLE_BENCHMARK","Mode="+summary["mode"]+" | Device="+config.device+":"+config.deviceIndex+" | Parallelism="+config.parallelism+" | LoadMs="+loadMs+
+                " | ElapsedMs="+elapsedMs+" | PredictMs="+summary["predictMs"]+" | Processed="+processed+" | Failed="+failed+" | ToolExecutions="+toolExecutions);
+            return summary;
         }
         private void RecordFailure(string position,string path,ImageFailure failure)
         {
@@ -480,7 +541,12 @@ namespace VisionQC.LocalAgent.Services
             if(config.deviceIndex<0||config.deviceIndex>255||(config.device=="cpu"&&config.deviceIndex!=0))throw new InvalidDataException("CPU 장치 번호는 0, GPU는 유효한 번호를 사용하세요.");
             if(config.channels!=1&&config.channels!=3)throw new InvalidDataException("이미지 채널은 1 또는 3입니다.");
             if(config.heatmapAlpha<0||config.heatmapAlpha>100||config.heatmapAlphaCut<0||config.heatmapAlphaCut>255)throw new InvalidDataException("HeatMap Alpha는 0~100, Alpha Cut은 0~255입니다.");
+            if(config.parallelism<1||config.parallelism>MaxParallelism)throw new InvalidDataException("병렬 추론 수는 1~"+MaxParallelism+"입니다.");
             if(config.positions==null||config.positions.Count==0||config.positions.Count>64)throw new InvalidDataException("검사할 Position을 선택하세요.");
+            // Each parallel worker needs its own independent standalone Predictor; Flowchart and .nrpd stay serial.
+            if(config.parallelism>1)
+                foreach(var model in config.positions.Where(p=>p?.models!=null).SelectMany(p=>p.models).Where(m=>!string.IsNullOrWhiteSpace(m?.path)))
+                    if(!string.Equals(Path.GetExtension(model.path),".net",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("병렬 추론은 모든 모델이 .net일 때만 사용할 수 있습니다: "+(model.name??Path.GetFileName(model.path)));
             var ids=new HashSet<string>(StringComparer.Ordinal);var keys=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var posNames=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach(var p in config.positions)
             {
@@ -541,7 +607,7 @@ namespace VisionQC.LocalAgent.Services
             }
         }
         // Without a child nothing is loaded: drop models, runtime device and version so status never describes a dead runtime.
-        private void CloseChild() {Child child;lock(_sync){child=_child;_child=null;_ready=false;_metadata=new List<Metadata>();_signature="";_sdk=null;_runtime=null;}_childSafeDispose(child);}
+        private void CloseChild() {Child child;lock(_sync){child=_child;_child=null;_ready=false;_metadata=new List<Metadata>();_signature="";_sdk=null;_runtime=null;_loadMs=0;}_childSafeDispose(child);}
         private static void _childSafeDispose(Child child){try{child?.Dispose();}catch{}}
         public void Dispose(){Task task;lock(_sync){_disposed=true;_cancel?.Cancel();task=_task;}CloseChild();try{task?.Wait(5000);}catch{}if(task==null||task.IsCompleted)_cancel?.Dispose();}
         private sealed class Child : IDisposable
