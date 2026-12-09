@@ -104,7 +104,7 @@ test('VPDL Worker selection survives status polling and switches to the selected
   await page.route('http://127.0.0.1:*/api/**', route => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/status') return route.fulfill({ json: {
-      ok: true, vpdlAvailable: true, agentVersion: '1.4.30', activeVpdlApiVersion: selected,
+      ok: true, vpdlAvailable: true, agentVersion: '1.4.31', activeVpdlApiVersion: selected,
       availableVpdlVersions: workerVersions,
     } });
     if (path === '/api/vpdl/select') {
