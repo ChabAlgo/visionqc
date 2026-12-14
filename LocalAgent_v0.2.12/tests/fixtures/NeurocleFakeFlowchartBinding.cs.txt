@@ -18,6 +18,8 @@ namespace nrt
         {
             _path = path;
             _withCam = (flags & ModelV2.MODELIO_OUT_CAM) != 0;
+            // The DevType the runner selected, so the test can see the OpenVINO CPU mapping (and that it is never DEVICE_CPU).
+            System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(path), "flowchart-opened.txt"), System.IO.Path.GetFileNameWithoutExtension(path) + "|" + device + "|" + index + "\n");
         }
         public Status get_status() { return Status.STATUS_SUCCESS; }
         public int get_model_count() { return 2; }
@@ -71,18 +73,26 @@ namespace nrt
         // Standalone .net/.nrpd opened directly (Neuro-T 5.x shape). Like the generated binding, the 8th file-constructor
         // argument would be NDBuffer enh_target, so only the 7-argument overload exists here.
         // "legacy4x" models are refused (status), "throwv2" models throw; both must fall back to the V1 Predictor.
+        // "exportoff" models are refused only on DEVICE_OPEN_VINO_CPU (added by the test next to the deprecated DEVICE_OPEN_VINO,
+        // so compared by exact name through ToString()).
         private readonly bool _standalone;
         private readonly string _model;
+        private readonly DevType _type;
         internal PredictorV2(string path, int index) { _path = path; _index = index; }
         public PredictorV2(string model_path, int modelio_flag, int device_idx, int batch_size, bool fp16_flag, bool threshold_flag, DevType type)
         {
-            _path = model_path; _standalone = true; _model = System.IO.Path.GetFileNameWithoutExtension(model_path);
+            _path = model_path; _standalone = true; _model = System.IO.Path.GetFileNameWithoutExtension(model_path); _type = type;
             if (_model.Contains("throwv2")) throw new System.ApplicationException("fixture: PredictorV2 rejected the model");
             System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(model_path), "v2-opened.txt"), _model + "|" + type + "\n");
         }
         public PredictorV2(int device_idx, string predictor_path, bool threshold_flag, int context_cnt)
             : this(predictor_path, 0, device_idx, 1, false, threshold_flag, DevType.DEVICE_CUDA_GPU) {}
-        public Status get_status() { return _standalone && (_model.Contains("legacy4x") || _model.Contains("corrupt")) ? Status.STATUS_ERROR : Status.STATUS_SUCCESS; }
+        public Status get_status()
+        {
+            if (!_standalone) return Status.STATUS_SUCCESS;
+            bool refused = _model.Contains("legacy4x") || _model.Contains("corrupt") || (_model.Contains("exportoff") && _type.ToString() == "DEVICE_OPEN_VINO_CPU");
+            return refused ? Status.STATUS_ERROR : Status.STATUS_SUCCESS;
+        }
         public string get_model_name() { return "SYNTHETIC V2 MODEL"; }
         public Result predict(InputV2 input) { return new Result(input.Path, _model); }
         public ModelType get_model_type() { return ModelType.CLASSIFICATION; }

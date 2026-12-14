@@ -247,12 +247,22 @@ internal static class NeurocleRunner
             bool optimized=Path.GetExtension(model.path).Equals(".nrpd",StringComparison.OrdinalIgnoreCase);
             if(optimized && request.device!="gpu")throw new InvalidOperationException(".nrpd는 해당 GPU에 최적화된 Predictor입니다. CPU는 .net 모델을 선택하세요.");
 #if VISIONQC_PREDICTOR_V2
+            if(request.device==OpenVinoCpu)
+            {
+                // OpenVINO CPU opens only through PredictorV2 on that device: a refusal is reported as is, with no V1
+                // fallback and no other device, so the logged outcome is the SDK's own answer for this model.
+                string openVinoError;
+                var opened=TryLoad(()=>LoadV2(model,request,optimized),out openVinoError);
+                if(opened!=null)return opened;
+                throw new InvalidOperationException("OpenVINO CPU에서 모델을 열지 못했습니다 ("+Path.GetFileName(model.path)+"). PredictorV2: "+openVinoError);
+            }
             // V2 first: it is the only API that opens Neuro-T 5.x models. A V2 refusal (an older model) falls back to V1.
             string v2Error=null,v1Error=null;
             var loaded=TryLoad(()=>LoadV2(model,request,optimized),out v2Error)??TryLoad(()=>LoadV1(model,request,optimized),out v1Error);
             if(loaded!=null)return loaded;
             throw new InvalidOperationException("Neuro-R 모델을 열지 못했습니다. PredictorV2: "+v2Error+" / Predictor: "+v1Error);
 #else
+            if(request.device==OpenVinoCpu)throw new NotSupportedException("OpenVINO CPU에는 PredictorV2를 제공하는 Neuro-R SDK가 필요합니다.");
             var predictor=LoadV1(model,request,optimized);
             try {Check(predictor._v1.get_status());}
             catch {predictor.Dispose();throw;}
@@ -308,7 +318,11 @@ internal static class NeurocleRunner
             return ex is OutOfMemoryException || ex is SEHException || ex is AccessViolationException || ex is StackOverflowException || ex is InsufficientExecutionStackException;
         }
 
-        private static nrt.DevType Device(Request request) {return request.device=="gpu"?nrt.DevType.DEVICE_CUDA_GPU:nrt.DevType.DEVICE_CPU;}
+        private static nrt.DevType Device(Request request)
+        {
+            if(request.device==OpenVinoCpu)return OpenVinoDevice(request);
+            return request.device=="gpu"?nrt.DevType.DEVICE_CUDA_GPU:nrt.DevType.DEVICE_CPU;
+        }
 
         // Model facts are read once after a successful load; parallel predicts only read these copies.
         private StandalonePredictor Describe()
@@ -386,7 +400,9 @@ internal static class NeurocleRunner
 
         internal ClassificationFlowchart(string path, Request request)
         {
-            var device = request.device=="gpu" ? nrt.DevType.DEVICE_CUDA_GPU : nrt.DevType.DEVICE_CPU;
+            // FlowchartV2 takes the same DevType selector as PredictorV2 (NRT_DOC 5.0 API/FlowchartV2.html); OpenVINO CPU is
+            // enumerated as one device, index 0 (API/Device.html). It is never silently replaced by the plain CPU.
+            var device = request.device==OpenVinoCpu ? OpenVinoDevice(request) : request.device=="gpu" ? nrt.DevType.DEVICE_CUDA_GPU : nrt.DevType.DEVICE_CPU;
             int flags=nrt.ModelV2.MODELIO_DEFAULT;
 #if VISIONQC_NEUROCLE_CAM
             if(request.saveFlowchartCam)flags|=nrt.ModelV2.MODELIO_OUT_CAM;
@@ -697,10 +713,24 @@ internal static class NeurocleRunner
         return "image";
     }
     private static void Check(nrt.Status status) {if(status!=nrt.Status.STATUS_SUCCESS)throw new InvalidOperationException("Neuro-R "+status+": "+nrt.nrt.get_last_error_msg());}
+    // Device value of the Agent request for OpenVINO CPU ("cpu"/"gpu" are unchanged).
+    private const string OpenVinoCpu="openvino-cpu";
+    // The official member (Neuro-R 5.0.4: DEVICE_OPEN_VINO_CPU=6). The deprecated DEVICE_OPEN_VINO and the GPU/NPU members are
+    // never accepted. Resolved by name at run time so the runner still compiles against bindings without it.
+    private const string OpenVinoCpuMember="DEVICE_OPEN_VINO_CPU";
+    private static nrt.DevType OpenVinoDevice(Request request)
+    {
+        nrt.DevType value;
+        if(!string.Equals(request.deviceType,OpenVinoCpuMember,StringComparison.Ordinal) || !Enum.TryParse<nrt.DevType>(OpenVinoCpuMember,false,out value))
+            throw new ConfigException("이 SDK에서 "+OpenVinoCpuMember+" 장치를 찾지 못했습니다: "+(request.deviceType??""));
+        return value;
+    }
     private static void Write(JavaScriptSerializer json,object value) {Console.WriteLine(Prefix+json.Serialize(value));Console.Out.Flush();}
     public sealed class Request
     {
         public string command {get;set;} public string path {get;set;} public string device {get;set;}
+        // OpenVINO CPU only: must be exactly DEVICE_OPEN_VINO_CPU, as found in this SDK's binding by the Agent.
+        public string deviceType {get;set;}
         public int deviceIndex {get;set;} public bool thresholdFlag {get;set;} public bool fp16 {get;set;}
         public int channels {get;set;} public List<Model> models {get;set;}
         public bool saveFlowchartCam {get;set;} public string camPrefix {get;set;}

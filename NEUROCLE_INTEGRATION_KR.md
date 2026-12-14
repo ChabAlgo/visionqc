@@ -5,7 +5,7 @@
 ## 실행 순서
 
 1. Agent가 이 PC의 표준 설치 위치에서 Neuro-R SDK를 찾습니다. 다른 버전을 쓰거나 자동 감지에 실패하면 **SDK 폴더 수동 지정**에서 설치 폴더를 선택합니다. 입력한 경로가 우선이며, 칸을 비우면 자동 감지합니다. 폴더 안에 `csharp/nrt.cs`와 `lib/Release/nrt.dll`이 있어야 합니다. Neuro-T 설치 폴더만 지정하면 실행되지 않습니다.
-2. CPU 또는 CUDA GPU와 장치 번호를 선택합니다. CPU 번호는 0입니다. 이미지 채널 수는 학습 조건에 맞춰 1 또는 3으로 설정합니다.
+2. CPU 또는 CUDA GPU와 장치 번호를 선택합니다. CPU 번호는 0입니다. 이미지 채널 수는 학습 조건에 맞춰 1 또는 3으로 설정합니다. SDK가 허용할 때만 **OpenVINO CPU (검증 전)**를 고를 수 있으며(공식 `DEVICE_OPEN_VINO_CPU` 장치, .net은 PredictorV2 전용·V1 대체 없음, .nrfc는 FlowchartV2, FP32·순차만), 모델 지원과 결과 일치는 [실측 A/B 절차](NEUROCLE_PERFORMANCE_POWER_OPENVINO_KR.md)로 확인하기 전까지 검증되지 않은 상태입니다.
 3. Position별 실행용 모델 파일을 지정합니다. 검사 이름은 SDK의 모델 이름 또는 Flowchart 단계의 불량 이름을 사용합니다. 해당 GPU에 최적화된 `.nrpd` Predictor도 선택할 수 있습니다. CPU에서는 `.net`을 사용합니다.
 
    Neuro-R 5.x SDK는 모델을 만든 Neuro-T 버전에 따라 API가 다릅니다. Neuro-T 5.x(Axion 포함) `.net`·`.nrpd`는 `PredictorV2`와 `InputV2`로만 열리고, Neuro-T 4.x 모델은 `Predictor`와 `Input`을 사용합니다. SDK의 `nrt.cs`에 `PredictorV2`·`ModelV2`·`InputV2`가 있으면 Agent는 `PredictorV2`로 먼저 열고, 실패하면 `Predictor`로 다시 엽니다. 둘 다 실패하면 두 API의 오류를 함께 표시합니다. 각 모델을 연 API는 진단 로그 `NEUROCLE_LOAD`의 `Api=`(예: `Api=PredictorV2:5`)에 기록합니다. V2 API가 없는 SDK에서는 이전처럼 `Predictor`만 사용합니다.

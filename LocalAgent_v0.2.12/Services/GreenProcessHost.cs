@@ -49,12 +49,16 @@ namespace VisionQC.LocalAgent.Services
                 child.OutputDataReceived += (sender, e) => { if (e.Data != null) AgentDiagnostics.Write("GREEN_CHILD_STDOUT", Limit(e.Data)); };
                 child.ErrorDataReceived += (sender, e) => { if (e.Data != null) AgentDiagnostics.Write("GREEN_CHILD_STDERR", Limit(e.Data)); };
                 bool started = false;
+                // The isolated child runs the VPDL inference, so it gets the QoS hint through our handle (the parent
+                // holds the batch's sleep request). Released before the child handle is closed.
+                IDisposable speed = null;
                 try
                 {
                     token.ThrowIfCancellationRequested();
                     var connected = pipe.WaitForConnectionAsync();
                     if (!child.Start()) throw new InvalidOperationException("독립 Green 프로세스를 시작하지 못했습니다.");
                     started = true;
+                    speed = InspectionPower.PreferExecutionSpeed(child, "GreenRunner");
                     child.BeginOutputReadLine(); child.BeginErrorReadLine();
                     AgentDiagnostics.Write("GREEN_CHILD_START", "ParentPID=" + Process.GetCurrentProcess().Id + " | ChildPID=" + child.Id + " | Request=" + requestPath);
                     progress?.Report(new ProcessProgress { Message = "[ORIGINAL] 독립 Green 프로세스 시작 | PID=" + child.Id + " | 원본 Runtime 생성·검사·정리 방식" });
@@ -136,6 +140,7 @@ namespace VisionQC.LocalAgent.Services
                 catch (IOException) when (started && child.WaitForExit(1000)) { throw ExitFailure(child, runDirectory); }
                 finally
                 {
+                    if (speed != null) speed.Dispose();
                     // Broken callbacks/pipe errors cannot leave an orphan inference running.
                     try { if (started && !child.HasExited) { child.Kill(); child.WaitForExit(5000); } } catch { }
                 }

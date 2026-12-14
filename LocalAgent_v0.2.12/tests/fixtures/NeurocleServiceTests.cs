@@ -85,6 +85,9 @@ internal static class NeurocleServiceTests
    Assert(!(bool)Map(Call("Begin",body.Replace("\"policyConfirmed\":true","\"policyConfirmed\":false"),true))["ok"],"policy must be confirmed");
    Assert((bool)Map(Call("Begin",body,true))["ok"],"simulation accepted");var done=Wait();Assert((string)done["stage"]=="completed","simulation failed: "+done["error"]);
    Assert(Convert.ToInt64(done["total"])==6&&Convert.ToInt64(done["processed"])==6,"overlapping roots deduplicate per position and exclude Delet");
+   Assert(LastPower("POWER_REQUEST | Neurocle simulation |").EndsWith("Released | Clear=OK | Close=OK")&&LastPower("POWER_QOS | NeurocleRunner |").Contains("Restore=")&&LastPower("POWER_QOS | NeurocleRunner |").EndsWith("Result=OK"),
+    "completed run released its sleep request and restored the idle runner's QoS");
+   AssertPowerBalanced("first run");
    string run=(string)done["runId"];var outputs=((System.Collections.ArrayList)done["outputFiles"]).Cast<object>().ToArray();Assert(outputs.Length==3,"partitioned CSV: 6 rows split at 2");
    string header=File.ReadLines((string)outputs[0]).First();
    Assert(header.Contains(",SYNTHETIC TEST MODEL [fixture]_result,")&&header.Contains(",SYNTHETIC TEST MODEL [fixture] #2_result,"),"single models use SDK names with distinct keys: "+header);
@@ -127,6 +130,10 @@ internal static class NeurocleServiceTests
    Assert((string)cancelled["stage"]=="cancelled"&&(bool)cancelled["ready"]&&cancelled["runtime"]!=null,"stop between images keeps the loaded runtime: "+Json.Serialize(cancelled));
    Assert(Convert.ToInt64(cancelled["processed"])==1&&Rows(cancelled).Count==1,"the in-flight image is completed and recorded before stopping: "+cancelled["processed"]);
    Assert(LogLines().Any(line=>line.Contains("NEUROCLE_STOP | Models kept loaded")),"kept runtime is logged");
+   // Models stay loaded, but the batch is over: no sleep request remains and the idle runner is back to its earlier QoS.
+   Assert(LastPower("POWER_REQUEST | Neurocle simulation |").Contains("Released")&&LastPower("POWER_QOS | NeurocleRunner |").Contains("Restore=")&&LastPower("POWER_QOS | NeurocleRunner |").EndsWith("Result=OK"),
+    "Stop with models kept releases the batch power hints");
+   AssertPowerBalanced("stop keeps models");
    Assert(!(bool)Map(Call("SaveHistory",null,Json.Serialize(new {runId=(string)cancelled["runId"],decision="save"})))["ok"],"a stopped run is not saved to history");
    // The in-flight reply does not arrive within the grace: the child owes a reply, so it is closed and the models unload.
    var grace=Type.GetField("StopGrace",BindingFlags.Static|BindingFlags.NonPublic);grace.SetValue(null,TimeSpan.FromMilliseconds(500));
@@ -135,6 +142,7 @@ internal static class NeurocleServiceTests
     Assert((bool)Map(Call("Begin",body,true))["ok"],"run again after stop without reloading");Thread.Sleep(1000);Call("Stop");var hard=Wait();
     Assert((string)hard["stage"]=="cancelled"&&!(bool)hard["ready"]&&hard["runtime"]==null,"stop past the grace unloads the native child");
     Assert(LogLines().Any(line=>line.Contains("NEUROCLE_STOP | Runtime unloaded | Simulate=True")),"unload on stop is logged");
+    AssertPowerBalanced("stop past the grace");
    }
    finally{grace.SetValue(null,TimeSpan.FromSeconds(15));}
    Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT","1");
@@ -160,8 +168,11 @@ internal static class NeurocleServiceTests
    VerifyCamUnavailable(assembly,root,output,flowchart);
    VerifyMissingCamFile(root);
    VerifyPredictorV2(root,sdk,output);
+   VerifyOpenVino(assembly,root,sdk,output,bindingPath,args[2]);
+   AssertPowerBalanced("all synthetic runs");
    if(args.Length>4)
    {
+    VerifyInstalledOpenVino(assembly,root,args[4]);
     // Neuro-T 4.x (NRT_Example_4) and 5.x (NRT_Example) samples, each when the SDK ships it.
     foreach(var sample in new[]{Tuple.Create("NRT_Example_4","cls_ex_model.net"),Tuple.Create("NRT_Example","cla_ex_model.net")})
     {
@@ -219,6 +230,129 @@ internal static class NeurocleServiceTests
   Assert(lastLoad().Contains("NEUROCLE_LOAD_FAILED")&&lastLoad().Contains("Phase=sdk-load"),"refusal logged in the SDK load phase: "+lastLoad());
   Load(config("cpu",1,new[]{v2}),"V2 reload after refusal");
   Console.WriteLine("PASS: PredictorV2 + InputV2 for .net/.nrpd, V1 fallback on status and exception, mixed serial/parallel results, both-API failure");
+ }
+
+ static string LastPower(string marker){return LogLines().Last(line=>line.Contains(marker)).TrimEnd('\r');}
+ // Every Neurocle batch took one sleep request and one runner QoS hint (real Win32 calls) and released each exactly once.
+ static void AssertPowerBalanced(string label)
+ {
+  var lines=LogLines();
+  int held=lines.Count(l=>l.Contains("POWER_REQUEST | Neurocle simulation | SystemRequired=held"));
+  int released=lines.Count(l=>l.Contains("POWER_REQUEST | Neurocle simulation | Released | Clear=OK | Close=OK"));
+  int applied=lines.Count(l=>l.Contains("POWER_QOS | NeurocleRunner |")&&l.Contains("Apply=HighQoS | Result=OK"));
+  int restored=lines.Count(l=>l.Contains("POWER_QOS | NeurocleRunner |")&&l.Contains("| Restore="));
+  Assert(held>0&&held==released&&applied==held&&restored==applied,label+": no stale power request or QoS hint (held="+held+" released="+released+" applied="+applied+" restored="+restored+")");
+ }
+
+ // Neuro-R 5.0.4 DevType shape: the deprecated DEVICE_OPEN_VINO next to the official CPU/GPU/NPU members (CPU=6, GPU=7, NPU=8).
+ const string OpenVinoMembers="DEVICE_OPEN_VINO=3,DEVICE_OPEN_VINO_CPU=6,DEVICE_OPEN_VINO_GPU=7,DEVICE_OPEN_VINO_NPU=8";
+ // OpenVINO CPU ("openvino-cpu") is attempted only when the binding has the official DEVICE_OPEN_VINO_CPU member, PredictorV2
+ // exists and lib\Release has the OpenVINO core and CPU plugin. .net loads through PredictorV2 on that device only (no V1
+ // fallback, no other device), .nrfc goes through FlowchartV2 on the same DevType, each outcome is logged as observed, and
+ // the unverified FP16/parallel/.nrpd variants are refused before any load.
+ // Synthetic only: nothing here says a real model runs on OpenVINO or matches CPU/CUDA scores.
+ static void VerifyOpenVino(Assembly assembly,string root,string sdk,string output,string bindingPath,string legacyBindingPath)
+ {
+  string folder=Path.Combine(root,"openvino");Directory.CreateDirectory(folder);
+  string opened=Path.Combine(folder,"v2-opened.txt"),flowchartOpened=Path.Combine(folder,"flowchart-opened.txt");
+  Func<string,string> model=name=>{string path=Path.Combine(folder,name);File.WriteAllText(path,"SYNTHETIC FIXTURE");return path;};
+  string v2=model("ov.net"),legacy=model("legacy4x.net"),exportOff=model("exportoff.net"),thrown=model("throwv2.net"),flowchart=model("ov.nrfc"),optimized=model("ov.nrpd");
+  string images=Images(root,"openvino","o_ok.png","o_ng.png");
+  Func<string,string[],string> config=(device,paths)=>Json.Serialize(new {runtimeDirectory=sdk,device,deviceIndex=0,channels=3,thresholdFlag=true,parallelism=1,outputRoot=output,positions=new[]{
+   new {key="ov",name="OV",imageRoots=new[]{images},models=paths.Select(path=>new {id="ov/"+Path.GetFileNameWithoutExtension(path),name=Path.GetFileName(path),path,okClasses=new[]{0},scoreScale=1.0,policyConfirmed=true}).ToArray()}}});
+  Func<string,string> refused=value=>{var reply=Map(Call("Begin",value,false));Assert(!(bool)reply["ok"],"OpenVINO request refused before any load: "+Json.Serialize(reply));return (string)reply["error"];};
+  Func<string> lastOpenVino=()=>LogLines().Last(line=>line.Contains("NEUROCLE_OPENVINO_LOAD"));
+  string baseBinding=File.ReadAllText(bindingPath),lib=Path.Combine(sdk,"lib","Release"),body=config("openvino-cpu",new[]{v2});
+  try
+  {
+   Assert(refused(body).Contains("DEVICE_OPEN_VINO_CPU"),"no OpenVINO DevType in the binding: not attemptable");
+   File.WriteAllText(bindingPath,baseBinding.Replace("DEVICE_CUDA_GPU=2}","DEVICE_CUDA_GPU=2,DEVICE_OPEN_VINO=3}"));
+   Assert(refused(body).Contains("DEVICE_OPEN_VINO_CPU"),"the deprecated DEVICE_OPEN_VINO alone is never used");
+   Assert(refused(config("openvino",new[]{v2})).Contains("CPU, CUDA GPU"),"the old \"openvino\" device value is not accepted");
+   File.WriteAllText(bindingPath,baseBinding.Replace("DEVICE_CUDA_GPU=2}","DEVICE_CUDA_GPU=2,"+OpenVinoMembers+"}"));
+   Assert(refused(body).Contains("openvino.dll"),"OpenVINO core runtime file required");
+   File.WriteAllText(Path.Combine(lib,"openvino.dll"),"SYNTHETIC FIXTURE");
+   Assert(refused(body).Contains("CPU plugin"),"OpenVINO CPU plugin file required");
+   File.WriteAllText(Path.Combine(lib,"openvino_intel_cpu_plugin.dll"),"SYNTHETIC FIXTURE");
+   Assert(Call("ValidateLoad",body)==null,"OpenVINO CPU request validates once binding and runtime files allow it");
+   Assert(refused(body.Insert(1,"\"fp16\":true,")).Contains("FP16"),"FP16 is refused for OpenVINO CPU");
+   Assert(refused(body.Replace("\"parallelism\":1","\"parallelism\":2")).Contains("병렬"),"parallel OpenVINO is deferred");
+   Assert(refused(body.Replace("\"deviceIndex\":0","\"deviceIndex\":1")).Contains("장치 번호"),"OpenVINO CPU uses device index 0");
+   Assert(refused(config("openvino-cpu",new[]{optimized})).Contains(".nrpd"),"GPU-optimized .nrpd is refused on OpenVINO CPU");
+   Assert(refused(config("openvino-cpu",new[]{flowchart}).Insert(1,"\"fp16\":true,")).Contains("FP16"),"OpenVINO Flowchart stays FP32");
+   // Loads through PredictorV2 on DEVICE_OPEN_VINO_CPU (never the deprecated member); status keeps attemptable apart from verified.
+   if(File.Exists(opened))File.Delete(opened);
+   var loaded=Load(body,"OpenVINO load");
+   var runtime=(Dictionary<string,object>)loaded["runtime"];var support=(Dictionary<string,object>)loaded["openvino"];
+   Assert((string)runtime["device"]=="openvino-cpu"&&Convert.ToInt32(runtime["deviceIndex"])==0,"runtime reports OpenVINO CPU: "+Json.Serialize(runtime));
+   Assert((bool)support["attemptable"]&&!(bool)support["verified"]&&(string)support["deviceType"]=="DEVICE_OPEN_VINO_CPU","status separates attemptable from verified: "+Json.Serialize(support));
+   Assert(((System.Collections.ArrayList)loaded["capabilities"]).Contains("openvinoCpu"),"capability advertised for the device selector");
+   Assert(File.ReadAllText(opened)=="ov|DEVICE_OPEN_VINO_CPU\n","PredictorV2 opened on the OpenVINO CPU DevType only: "+File.ReadAllText(opened));
+   Assert(lastOpenVino().Contains("Outcome=loaded | DeviceType=DEVICE_OPEN_VINO_CPU | Models=ov.net | Verified=false"),"loaded outcome logged as unverified: "+lastOpenVino());
+   var done=Simulate(body,"OpenVINO run");
+   Counts(done,"completed","",2,2,0,true,"OpenVINO run");
+   AssertBenchmark(done,"serial",1,1,2,0,2,"OpenVINO benchmark");
+   Assert(!(bool)Map(Call("Begin",config("cpu",new[]{v2}),true))["ok"],"a CPU run never reuses the OpenVINO load");
+   // .nrfc: FlowchartV2 receives DEVICE_OPEN_VINO_CPU and index 0 (documented selector); stages and the run use the usual Flowchart path.
+   if(File.Exists(flowchartOpened))File.Delete(flowchartOpened);
+   var flowchartLoaded=Load(config("openvino-cpu",new[]{flowchart}),"OpenVINO Flowchart load");
+   Assert(File.ReadAllText(flowchartOpened)=="ov|DEVICE_OPEN_VINO_CPU|0\n","FlowchartV2 opened on DEVICE_OPEN_VINO_CPU:0 only: "+File.ReadAllText(flowchartOpened));
+   var flowchartMeta=(Dictionary<string,object>)((System.Collections.ArrayList)flowchartLoaded["models"])[0];
+   Assert(((System.Collections.ArrayList)flowchartMeta["flowchartStages"]).Count==2,"Flowchart stages read on OpenVINO CPU: "+Json.Serialize(flowchartMeta));
+   Assert(lastOpenVino().Contains("Outcome=loaded | DeviceType=DEVICE_OPEN_VINO_CPU | Models=ov.nrfc | Verified=false"),"Flowchart load logged as unverified: "+lastOpenVino());
+   Counts(Simulate(config("openvino-cpu",new[]{flowchart}),"OpenVINO Flowchart run"),"completed","",2,2,0,true,"OpenVINO Flowchart run");
+   // No V1 fallback and no other device: a PredictorV2 refusal (status or exception) fails the load and is logged as observed.
+   foreach(var item in new[]{Tuple.Create(legacy,"STATUS_ERROR"),Tuple.Create(exportOff,"STATUS_ERROR"),Tuple.Create(thrown,"rejected")})
+   {
+    Assert((bool)Map(Call("Begin",config("openvino-cpu",new[]{item.Item1}),false))["ok"],"OpenVINO load accepted: "+item.Item1);
+    var failed=Wait();string error=failed["error"].ToString();
+    Assert((string)failed["stage"]=="failed"&&!(bool)failed["ready"]&&failed["runtime"]==null&&error.Contains(Path.GetFileName(item.Item1))&&error.Contains("PredictorV2: ")&&error.Contains(item.Item2)&&!error.Contains("Predictor: "),
+     "OpenVINO refusal has no V1 fallback: "+error);
+    Assert(lastOpenVino().Contains("Outcome=failed | Phase=sdk-load")&&lastOpenVino().Contains(Path.GetFileName(item.Item1)),"refusal logged as observed: "+lastOpenVino());
+   }
+   // Export OFF is an empirical outcome: the same file opens on the CPU, so the refusal above is OpenVINO's own answer.
+   Load(config("cpu",new[]{exportOff}),"export-off model on CPU");
+   // DevType shapes and a legacy binding, inspected directly.
+   var inspect=assembly.GetType("VisionQC.LocalAgent.Services.NeurocleOpenVino",true).GetMethod("Inspect",BindingFlags.Static|BindingFlags.NonPublic);
+   Func<object,string,object> read=(value,name)=>value.GetType().GetProperty(name,BindingFlags.Instance|BindingFlags.NonPublic).GetValue(value,null);
+   string shapes=Path.Combine(root,"openvino-shapes");Directory.CreateDirectory(Path.Combine(shapes,"csharp"));Directory.CreateDirectory(Path.Combine(shapes,"lib","Release","plugins"));
+   File.WriteAllText(Path.Combine(shapes,"lib","Release","openvino.dll"),"SYNTHETIC");File.WriteAllText(Path.Combine(shapes,"lib","Release","plugins","openvino_intel_cpu_plugin.dll"),"SYNTHETIC");
+   // Only the exact official member counts: the deprecated name, the GPU/NPU members and unofficial spellings never do.
+   foreach(var shape in new[]{Tuple.Create(baseBinding,OpenVinoMembers,true,""),Tuple.Create(baseBinding,"DEVICE_OPEN_VINO_CPU=6",true,""),
+    Tuple.Create(baseBinding,"DEVICE_OPEN_VINO=3",false,"DEVICE_OPEN_VINO_CPU"),Tuple.Create(baseBinding,"DEVICE_OPEN_VINO_GPU=7,DEVICE_OPEN_VINO_NPU=8",false,"DEVICE_OPEN_VINO_CPU"),
+    Tuple.Create(baseBinding,"DEVICE_OPENVINO=3,DEVICE_OPENVINO_CPU=4",false,"DEVICE_OPEN_VINO_CPU"),Tuple.Create(File.ReadAllText(legacyBindingPath),OpenVinoMembers,false,"PredictorV2")})
+   {
+    File.WriteAllText(Path.Combine(shapes,"csharp","nrt.cs"),shape.Item1.Replace("DEVICE_CUDA_GPU=2}","DEVICE_CUDA_GPU=2,"+shape.Item2+"}"));
+    var result=inspect.Invoke(null,new object[]{shapes});
+    bool attemptable=(bool)read(result,"Attemptable");string member=(string)read(result,"Member"),reason=(string)read(result,"Reason");
+    Assert(shape.Item3?attemptable&&member=="DEVICE_OPEN_VINO_CPU":!attemptable&&member==""&&reason.Contains(shape.Item4),"DevType "+shape.Item2+": "+attemptable+" "+member+" "+reason);
+   }
+   Console.WriteLine("PASS: OpenVINO CPU gating (exact DEVICE_OPEN_VINO_CPU, deprecated DEVICE_OPEN_VINO unused, PredictorV2, runtime files), FP16/parallel/index/.nrpd refusals, PredictorV2-only .net load without V1 fallback or device switch, FlowchartV2 on DEVICE_OPEN_VINO_CPU, observed outcome logs, unverified status");
+  }
+  finally
+  {
+   File.WriteAllText(bindingPath,baseBinding);
+   foreach(string name in new[]{"openvino.dll","openvino_intel_cpu_plugin.dll"})File.Delete(Path.Combine(lib,name));
+  }
+ }
+
+ // Installed SDK (args[4]), read only: its own nrt.cs DevType and lib\Release file names decide the OpenVINO CPU capability.
+ // Only the official DEVICE_OPEN_VINO_CPU may be selected, never the deprecated DEVICE_OPEN_VINO. Nothing is loaded or written there.
+ static void VerifyInstalledOpenVino(Assembly assembly,string root,string sdkRoot)
+ {
+  var type=assembly.GetType("VisionQC.LocalAgent.Services.NeurocleOpenVino",true);
+  var members=((IEnumerable<string>)type.GetMethod("DevTypeMembers",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,new object[]{File.ReadAllText(Path.Combine(sdkRoot,"csharp","nrt.cs"))})).ToList();
+  var result=type.GetMethod("Inspect",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,new object[]{sdkRoot});
+  Func<string,object> read=name=>result.GetType().GetProperty(name,BindingFlags.Instance|BindingFlags.NonPublic).GetValue(result,null);
+  bool attemptable=(bool)read("Attemptable");string member=(string)read("Member"),reason=(string)read("Reason");
+  bool official=members.Contains("DEVICE_OPEN_VINO_CPU"),deprecated=members.Contains("DEVICE_OPEN_VINO");
+  File.WriteAllText(Path.Combine(root,"real-sdk-openvino.json"),Json.Serialize(new {sdk=sdkRoot,devType=members,attemptable,member,reason,runtimeFiles=read("RuntimeFiles")}),new UTF8Encoding(false));
+  Console.WriteLine("REAL SDK OpenVINO: DevType="+string.Join(",",members)+" | Attemptable="+attemptable+" | Member="+member+" | "+reason);
+  Assert(member!="DEVICE_OPEN_VINO","installed SDK: the deprecated DEVICE_OPEN_VINO is never selected");
+  Assert(attemptable?official&&member=="DEVICE_OPEN_VINO_CPU":member=="","installed SDK: attemptable only with the official CPU member: "+member);
+  if(official)Assert(!reason.Contains("DevType"),"installed SDK: DEVICE_OPEN_VINO_CPU passes the DevType check: "+reason);
+  else Assert(!attemptable&&reason.Contains("DEVICE_OPEN_VINO_CPU"),"installed SDK without DEVICE_OPEN_VINO_CPU is not attemptable: "+reason);
+  Console.WriteLine("PASS: installed SDK OpenVINO CPU capability (official member "+(official?"present":"absent")+", deprecated "+(deprecated?"present, unused":"absent")+")");
  }
 
  static string FlowchartConfig(string sdk,string output,string model,string images)
@@ -335,6 +469,8 @@ internal static class NeurocleServiceTests
   var died=Simulate(PredictorConfig(sdk,output,model,crash,1),"crash");
   Counts(died,"failed","worker",3,1,0,false,"worker exit");
   Assert(died["error"].ToString().Contains("254")&&died["error"].ToString().Contains("d2_crash"),"worker exit names the exit code and image: "+died["error"]);
+  Assert(LastPower("POWER_QOS | NeurocleRunner |").EndsWith("Restore=skipped (process exited)")&&LastPower("POWER_REQUEST | Neurocle simulation |").Contains("Released"),"worker death releases the request; the dead runner is only noted");
+  AssertPowerBalanced("worker death");
   Load(PredictorConfig(sdk,output,model,crash,1),"reload after crash");
   // A score scale that does not fit is a setting: stop, keep the runtime, and rerun without reloading.
   string scale=Images(root,"scale","e1_ok.png","e2_ng.png");

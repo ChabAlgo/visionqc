@@ -19,7 +19,7 @@ test('report includes every date in rows of twenty and changes nothing outside c
   expect(new Set(dates).size).toBe(count);expect(dates).toEqual([...dates].sort());
   if(count===41){
    // Captured from v4.8.7 (add35a6), removing only .chart sections.
-   const outside=await readFile(new URL('./fixtures/report-layout-v486.html',import.meta.url),'utf8');
+   const outside=(await readFile(new URL('./fixtures/report-layout-v486.html',import.meta.url),'utf8')).replace(/\r\n/g,'\n');
    expect(await report.evaluate(()=>{const doc=document.documentElement.cloneNode(true);doc.querySelectorAll('.chart').forEach(n=>n.remove());return doc.outerHTML;})).toBe(outside);
    await report.pdf({path:'C:/Temp/vq487-41-days.pdf',preferCSSPageSize:true,printBackground:true});
   }

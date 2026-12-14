@@ -1721,6 +1721,13 @@ namespace VisionQC.LocalAgent
         private void RunSimulation(AgentStartRequest req, LocalRuntime.Control simulationControl, Dictionary<string, PositionWorkerClient> positionWorkers, Dictionary<string, string> positionGpuAssignments, string simulationSignature, CancellationToken token)
         {
             bool runtimeReusable = true;
+            // Power hints for this batch only, released in finally however it ends; a reused preloaded runtime starts fresh.
+            // The sleep request is held by whichever process runs the batch. The QoS hint goes to the process that runs
+            // inference: this one for in-process VPDL, the GreenRunner child (GreenProcessHost), or each Position worker
+            // (its own RunSimulation) - never the parallel coordinator.
+            IDisposable awake = InspectionPower.KeepSystemAwake("VPDL simulation"), speed = null;
+            // Owned wrapper for this process, disposed after the QoS scope that uses it (a borrowed child Process is never disposed here).
+            Process self = null;
             try
             {
                 if (positionWorkers != null && positionWorkers.Count > 1)
@@ -1735,6 +1742,11 @@ namespace VisionQC.LocalAgent
                 }
                 var progress = new DirectProgress<ProcessProgress>(p => OnEngineProgress(p));
                 string mode = (req.mode ?? "green").Trim().ToLowerInvariant();
+                if (mode == "blue" || mode == "integrated" || !GetGreenOptions(req).originalProcess)
+                {
+                    self = Process.GetCurrentProcess();
+                    speed = InspectionPower.PreferExecutionSpeed(self, "VPDL " + mode + " in-process");
+                }
                 if (mode == "blue")
                 {
                     var summary = BlueCropProcessor.Run(BuildBlueConfig(req, req.outputRoot, false), simulationControl, true, progress, token);
@@ -1851,45 +1863,55 @@ namespace VisionQC.LocalAgent
             }
             finally
             {
-                if (positionWorkers != null && positionWorkers.Count > 1) CleanupParallelTemporaryCrops(req);
-                runtimeReusable = runtimeReusable && string.Equals(simulationSignature, BuildRuntimePreloadSignature(req), StringComparison.Ordinal);
-                lock (_vpdlSync)
+                try
                 {
-                    if (runtimeReusable && simulationControl != null)
+                    // Back to the earlier process QoS and no sleep request while idle, even when the runtime stays preloaded.
+                    // Released first and in its own try, so neither depends on the runtime/worker cleanup below (nor it on them).
+                    try { if (speed != null) speed.Dispose(); }
+                    finally { try { awake.Dispose(); } finally { if (self != null) self.Dispose(); } }
+                }
+                finally
+                {
+                    if (positionWorkers != null && positionWorkers.Count > 1) CleanupParallelTemporaryCrops(req);
+                    runtimeReusable = runtimeReusable && string.Equals(simulationSignature, BuildRuntimePreloadSignature(req), StringComparison.Ordinal);
+                    lock (_vpdlSync)
                     {
-                        DisposePreloadedRuntimeLocked();
-                        RememberPreloadedRuntimeLocked(simulationControl, req, simulationSignature, false);
-                        _licenseStatus = "Runtime Ready";
-                        _runtimeMessage = "Simulation 완료 · 사전 로드 Runtime 재사용 가능";
-                        simulationControl = null;
-                    }
-                    else if (runtimeReusable && positionWorkers != null && positionWorkers.Count > 0)
-                    {
-                        DisposePreloadedRuntimeLocked();
-                        RememberPreloadedPositionWorkersLocked(positionWorkers, positionGpuAssignments ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), req, simulationSignature, false);
-                        _licenseStatus = "Runtime Ready";
-                        _runtimeMessage = "병렬 Simulation 완료 · Position Runtime 재사용 가능";
-                        positionWorkers = null;
-                    }
-                    else
-                    {
-                        try
+                        if (runtimeReusable && simulationControl != null)
                         {
-                            if (simulationControl != null)
+                            DisposePreloadedRuntimeLocked();
+                            RememberPreloadedRuntimeLocked(simulationControl, req, simulationSignature, false);
+                            _licenseStatus = "Runtime Ready";
+                            _runtimeMessage = "Simulation 완료 · 사전 로드 Runtime 재사용 가능";
+                            simulationControl = null;
+                        }
+                        else if (runtimeReusable && positionWorkers != null && positionWorkers.Count > 0)
+                        {
+                            DisposePreloadedRuntimeLocked();
+                            RememberPreloadedPositionWorkersLocked(positionWorkers, positionGpuAssignments ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), req, simulationSignature, false);
+                            _licenseStatus = "Runtime Ready";
+                            _runtimeMessage = "병렬 Simulation 완료 · Position Runtime 재사용 가능";
+                            positionWorkers = null;
+                        }
+                        else
+                        {
+                            try
                             {
-                                RuntimeWorkspaceRegistry.Remove(simulationControl);
-                                AgentDiagnostics.Write("RUNTIME_DISPOSE", "Simulation runtime disposal started; inference failure, if any, is preserved separately");
-                                simulationControl.Dispose();
+                                if (simulationControl != null)
+                                {
+                                    RuntimeWorkspaceRegistry.Remove(simulationControl);
+                                    AgentDiagnostics.Write("RUNTIME_DISPOSE", "Simulation runtime disposal started; inference failure, if any, is preserved separately");
+                                    simulationControl.Dispose();
+                                }
                             }
+                            catch { }
+                            if (positionWorkers != null)
+                            {
+                                foreach (PositionWorkerClient positionWorker in positionWorkers.Values) DisposePositionWorker(positionWorker);
+                            }
+                            _runtimeMessage = "Runtime File Load를 다시 실행하세요. 진단/호환 검사 또는 오류 후에는 Runtime을 재사용하지 않습니다.";
                         }
-                        catch { }
-                        if (positionWorkers != null)
-                        {
-                            foreach (PositionWorkerClient positionWorker in positionWorkers.Values) DisposePositionWorker(positionWorker);
-                        }
-                        _runtimeMessage = "Runtime File Load를 다시 실행하세요. 진단/호환 검사 또는 오류 후에는 Runtime을 재사용하지 않습니다.";
+                        _vpdlReservedForSimulation = false;
                     }
-                    _vpdlReservedForSimulation = false;
                 }
             }
         }

@@ -64,9 +64,20 @@ internal static class GreenProcessTests
                 else Check(failure != null && failure.Message == "callback failed", "callback failure retained");
                 bool alive = false; try { using (var p = Process.GetProcessById(pid)) alive = !p.HasExited; } catch (ArgumentException) { }
                 Check(!alive, mode + " leaves no owned process");
+                // The QoS hint targets the isolated child once and is restored or noted as exited exactly once, whatever the outcome.
+                var qos = PowerLines(home, "POWER_QOS | GreenRunner | PID=" + pid + " |");
+                Check(qos.Count == 2 && qos[0].Contains("Apply=HighQoS | Result=") && qos[1].Contains("Restore="), mode + " child QoS applied once and released once: " + string.Join(" || ", qos));
+                Check(qos[0].Contains("Result=OK") || Environment.OSVersion.Version < new Version(10, 0, 16299), mode + " real SetProcessInformation succeeds on Windows 10 1709+: " + qos[0]);
             }
         }
         Console.WriteLine("PASS " + passed + " assertions; logs=" + home); return 0;
+    }
+    private static List<string> PowerLines(string home, string marker)
+    {
+        string log = Path.Combine(home, "logs", "agent-pipe-tests-" + Process.GetCurrentProcess().Id + ".log");
+        using (var stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (var reader = new StreamReader(stream, Encoding.UTF8))
+            return new List<string>(Array.FindAll(reader.ReadToEnd().Split('\n'), line => line.Contains(marker)));
     }
     private static int Child(string[] args)
     {

@@ -45,6 +45,7 @@
     <Compile Include="..\Services\AgentDiagnostics.cs"><Link>AgentDiagnostics.cs</Link></Compile>
     <Compile Include="CoreAgentServer.cs" />
     <Compile Include="..\Services\NeurocleService.cs"><Link>Services\NeurocleService.cs</Link></Compile>
+    <Compile Include="..\Services\InspectionPower.cs"><Link>Services\InspectionPower.cs</Link></Compile>
     <Compile Include="CoreModels.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="..\AgentDtos.cs"><Link>AgentDtos.cs</Link></Compile>

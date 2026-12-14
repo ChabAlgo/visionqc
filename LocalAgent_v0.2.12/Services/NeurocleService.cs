@@ -10,6 +10,7 @@ using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -108,10 +109,14 @@ namespace VisionQC.LocalAgent.Services
         {
             NeurocleSdk sdk;lock(_sync)sdk=_sdk;
             if(sdk==null)sdk=NeurocleSdk.Discover();
-            lock(_sync)return new {ok=true,apiVersion=1,capabilities=new[]{"imageFailures","runtimeInfo","netParallelism","benchmark"},maxParallelism=MaxParallelism,benchmark=_benchmark,busy=_busy||_savingHistory,ready=_ready,stage=_stage,error=_error,errorKind=_errorKind,warning=_warning,jobId=_jobId,runId=_runId,
+            var openVino=sdk?.OpenVino;
+            lock(_sync)return new {ok=true,apiVersion=1,capabilities=new[]{"imageFailures","runtimeInfo","netParallelism","benchmark","openvinoCpu"},maxParallelism=MaxParallelism,benchmark=_benchmark,busy=_busy||_savingHistory,ready=_ready,stage=_stage,error=_error,errorKind=_errorKind,warning=_warning,jobId=_jobId,runId=_runId,
                 // processed = images with a recorded result (CSV row and run record). failed = images skipped with no result.
                 processed=_processed,failed=_failed,total=_total,failures=_failures.ToArray(),models=_metadata,runtime=_runtime,outputFiles=_outputs,historyDecision=_historyDecision,
                 runtimeDirectory=sdk?.Directory??"",sdkVersion=sdk?.Version??"",
+                // attemptable: the SDK binding and runtime files allow a load attempt. It is never a claim that a model runs
+                // correctly on OpenVINO; that needs the A/B check with the licensed model on the target PC (verified stays false).
+                openvino=new {attemptable=openVino?.Attemptable??false,verified=false,deviceType=openVino?.Member??"",reason=openVino?.Reason??"SDK 미감지",runtimeFiles=openVino?.RuntimeFiles??new string[0]},
                 elapsedSeconds=_started==default(DateTime)?0:(((_busy?DateTime.UtcNow:_ended)-_started).TotalSeconds),
                 suggestedSdkRoot=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),"Neuro-R")};
         }
@@ -198,7 +203,9 @@ namespace VisionQC.LocalAgent.Services
                 CloseChild();Directory.CreateDirectory(_root);
                 string sdk=Path.GetFullPath(config.runtimeDirectory),lib=Path.Combine(sdk,"lib","Release");
                 bool requiresFlowchart=config.positions.SelectMany(position=>position.models).Any(model=>IsFlowchart(model.path));
-                AgentDiagnostics.Write("NEUROCLE_LOAD_START",requested+" | Flowchart="+requiresFlowchart+" | SDK="+sdk);
+                // The exact DevType member Validate accepted for OpenVINO CPU; other devices never send one.
+                string deviceType=config.device==NeurocleOpenVino.Device?NeurocleOpenVino.Inspect(sdk).Member:null;
+                AgentDiagnostics.Write("NEUROCLE_LOAD_START",requested+" | Flowchart="+requiresFlowchart+" | SDK="+sdk+(deviceType!=null?" | DeviceType="+deviceType:""));
                 string executable=BuildRunner(sdk,requiresFlowchart);
                 token.ThrowIfCancellationRequested();
                 phase="start";
@@ -206,7 +213,7 @@ namespace VisionQC.LocalAgent.Services
                 lock(_sync)_stage="loading";
                 phase="sdk-load";
                 var watch=Stopwatch.StartNew();
-                var reply=child.Exchange(new {command="load",device=config.device,deviceIndex=config.deviceIndex,thresholdFlag=config.thresholdFlag,fp16=config.fp16,saveFlowchartCam=config.saveFlowchartCam,
+                var reply=child.Exchange(new {command="load",device=config.device,deviceType,deviceIndex=config.deviceIndex,thresholdFlag=config.thresholdFlag,fp16=config.fp16,saveFlowchartCam=config.saveFlowchartCam,
                     models=config.positions.SelectMany(p=>p.models).ToArray()},TimeSpan.FromMinutes(20),token);
                 phase="metadata";
                 if(reply.models==null||reply.models.Count!=config.positions.Sum(p=>p.models.Count))throw new InvalidDataException("뉴로클 모델 수가 요청과 다릅니다.");
@@ -214,6 +221,9 @@ namespace VisionQC.LocalAgent.Services
                 var runtime=new {device=config.device,deviceIndex=config.deviceIndex,fp16=config.fp16,thresholdFlag=config.thresholdFlag,saveFlowchartCam=config.saveFlowchartCam,
                     models=config.positions.SelectMany(p=>p.models).Select(m=>new {id=m.id,path=m.path}).ToArray()};
                 AgentDiagnostics.Write("NEUROCLE_LOAD","Device="+config.device+":"+config.deviceIndex+" | FP16="+config.fp16+" | Models="+reply.models.Count+ModelApis(reply.modelApis)+" | LoadMs="+watch.ElapsedMilliseconds+" | ChildCpuMs="+child.CpuMilliseconds());
+                if(deviceType!=null)
+                    AgentDiagnostics.Write("NEUROCLE_OPENVINO_LOAD","Outcome=loaded | DeviceType="+deviceType+" | Models="+string.Join(",",config.positions.SelectMany(p=>p.models).Select(m=>Path.GetFileName(m.path)))+
+                        " | Verified=false (A/B with the licensed model pending)");
                 lock(_sync){_sdk=NeurocleSdk.Describe(sdk).WithRuntimeVersion(reply.sdkVersion);_metadata=reply.models;_runtime=runtime;_ready=true;_signature=signature;_stage="loaded";_loadMs=watch.ElapsedMilliseconds;}
             }
             catch(OperationCanceledException){throw;}
@@ -221,6 +231,8 @@ namespace VisionQC.LocalAgent.Services
             {
                 // Facts only (requested device, phase, error); the cause is not guessed from the device.
                 AgentDiagnostics.Write("NEUROCLE_LOAD_FAILED",requested+" | Phase="+phase+" | "+ex.GetType().Name+": "+OneLine(ex.Message));
+                // An OpenVINO refusal is recorded as observed (e.g. a model exported without OpenVINO); no other device is tried.
+                if(config.device==NeurocleOpenVino.Device)AgentDiagnostics.Write("NEUROCLE_OPENVINO_LOAD","Outcome=failed | Phase="+phase+" | "+OneLine(ex.Message));
                 throw;
             }
         }
@@ -317,7 +329,7 @@ namespace VisionQC.LocalAgent.Services
             return binding.Contains("public class FlowchartV2") && binding.Contains("get_result_by_model_idx(");
         }
         // Standalone V2 API used by the runner: PredictorV2 file and .nrpd constructors, ModelV2 flags and predict(InputV2).
-        private static bool PredictorV2BindingAvailable(string binding)
+        internal static bool PredictorV2BindingAvailable(string binding)
         {
             return binding.Contains("class PredictorV2") && binding.Contains("class ModelV2") && binding.Contains("class InputV2") &&
                 binding.Contains("public PredictorV2(string model_path, int modelio_flag, int device_idx, int batch_size, bool fp16_flag, bool threshold_flag, DevType type)") &&
@@ -346,6 +358,11 @@ namespace VisionQC.LocalAgent.Services
             long predictTicks=0,toolExecutions=0,plannedTools=0,earlyExit=0;
             var queued=config.positions.ToDictionary(p=>p.key,p=>0L,StringComparer.OrdinalIgnoreCase);
             string csvPath=null;
+            // Power hints for this batch only, released in finally whatever ends it (completion, Stop, failure, worker death).
+            // The sleep request is independent of the QoS hint; a warm rerun of the loaded models takes both again.
+            var awake=InspectionPower.KeepSystemAwake("Neurocle simulation");
+            Child inspecting;lock(_sync)inspecting=_child;
+            var speed=inspecting?.PreferExecutionSpeed();
             try
             {
                 using(var queue=new SQLiteConnection("Data Source="+queuePath+";Version=3;"))
@@ -470,6 +487,8 @@ namespace VisionQC.LocalAgent.Services
             catch(Exception ex){store.Complete(session,"failed",ex.Message);session=null;throw;}
             finally
             {
+                // The runner goes back to its earlier QoS while idle with models kept loaded; a dead runner is only noted.
+                try{speed?.Dispose();}finally{awake.Dispose();}
                 Child child;lock(_sync)child=_child;
                 long failures=Interlocked.Read(ref _failed);
                 AgentDiagnostics.Write("NEUROCLE_RUN","Device="+config.device+":"+config.deviceIndex+" | Total="+Interlocked.Read(ref _total)+" | Processed="+Interlocked.Read(ref _processed)+" | Failed="+failures+" | CamWarnings="+Interlocked.Read(ref _camWarnings)+
@@ -566,8 +585,23 @@ namespace VisionQC.LocalAgent.Services
             string binding=Path.Combine(config.runtimeDirectory,"csharp","nrt.cs");
             foreach(string path in new[]{binding,Path.Combine(config.runtimeDirectory,"lib","Release","nrt.dll")})if(!File.Exists(path))throw new FileNotFoundException("Neuro-R SDK 파일이 없습니다: "+path);
             bool? flowchartAvailable=null;
-            if(config.device!="gpu"&&config.device!="cpu")throw new InvalidDataException("CPU 또는 CUDA GPU를 선택하세요.");
-            if(config.deviceIndex<0||config.deviceIndex>255||(config.device=="cpu"&&config.deviceIndex!=0))throw new InvalidDataException("CPU 장치 번호는 0, GPU는 유효한 번호를 사용하세요.");
+            bool openVino=config.device==NeurocleOpenVino.Device;
+            if(config.device!="gpu"&&config.device!="cpu"&&!openVino)throw new InvalidDataException("CPU, CUDA GPU 또는 OpenVINO CPU를 선택하세요.");
+            if(config.deviceIndex<0||config.deviceIndex>255||(config.device!="gpu"&&config.deviceIndex!=0))throw new InvalidDataException("CPU·OpenVINO CPU 장치 번호는 0, GPU는 유효한 번호를 사용하세요.");
+            if(openVino)
+            {
+                // Attempt only what the selected SDK exposes; a refusal later is reported as observed, never moved to another device.
+                var support=NeurocleOpenVino.Inspect(config.runtimeDirectory);
+                if(!support.Attemptable)throw new InvalidDataException("OpenVINO CPU를 사용할 수 없습니다: "+support.Reason);
+                if(config.fp16)throw new InvalidDataException("OpenVINO CPU는 FP32로만 시도합니다. FP16을 끄세요 (FP16 동작은 검증되지 않았습니다).");
+                if(config.parallelism>1)throw new InvalidDataException("OpenVINO CPU 병렬 추론은 아직 검증 전이라 1(순차)만 사용합니다.");
+                // .nrfc goes through FlowchartV2 with the documented OpenVINO-CPU selector (NRT_DOC 5.0 FlowchartV2/Device):
+                // the attempt is allowed, while whether a given export loads and matches CPU/CUDA is decided in the field.
+                foreach(var model in config.positions?.Where(p=>p?.models!=null).SelectMany(p=>p.models).Where(m=>!string.IsNullOrWhiteSpace(m?.path))??Enumerable.Empty<Model>())
+                {
+                    if(string.Equals(Path.GetExtension(model.path),".nrpd",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException(".nrpd는 GPU에 최적화된 Predictor입니다. OpenVINO CPU에는 .net 모델을 선택하세요: "+(model.name??Path.GetFileName(model.path)));
+                }
+            }
             if(config.channels!=1&&config.channels!=3)throw new InvalidDataException("이미지 채널은 1 또는 3입니다.");
             if(config.heatmapAlpha<0||config.heatmapAlpha>100||config.heatmapAlphaCut<0||config.heatmapAlphaCut>255)throw new InvalidDataException("HeatMap Alpha는 0~100, Alpha Cut은 0~255입니다.");
             if(config.parallelism<1||config.parallelism>MaxParallelism)throw new InvalidDataException("병렬 추론 수는 1~"+MaxParallelism+"입니다.");
@@ -704,6 +738,9 @@ namespace VisionQC.LocalAgent.Services
                     if(watch.Elapsed>timeout)throw new WorkerFailure("Neuro-R SDK 응답 제한 시간 초과: "+timeout.TotalMinutes+"분");
                 }
             }
+            // The runner is the process that runs Neuro-R inference: the QoS hint goes to it through our own handle,
+            // so its JSON stdout is never involved and no SDK thread state is touched.
+            internal IDisposable PreferExecutionSpeed(){return InspectionPower.PreferExecutionSpeed(_process,"NeurocleRunner");}
             // Native CPU time of the child, for telling CPU inference from GPU inference in the diagnostics log.
             internal long CpuMilliseconds(){try{return _process.HasExited?-1:(long)_process.TotalProcessorTime.TotalMilliseconds;}catch{return -1;}}
             public void Dispose(){if(_disposed)return;_disposed=true;try{if(!_process.HasExited)_process.Kill();_process.WaitForExit(3000);}catch{} _process.Dispose(); /* Event callbacks finish before their bounded queue can be collected. */}
@@ -718,13 +755,14 @@ namespace VisionQC.LocalAgent.Services
         private static DateTime _checkedUtc;
         internal string Directory {get;private set;}
         internal string Version {get;private set;}
+        internal NeurocleOpenVino OpenVino {get;private set;}
 
         internal NeurocleSdk WithRuntimeVersion(string version)
         {
             const string prefix="NRT_VERSION_";
             version=(version??"").Trim();
             if(version.StartsWith(prefix,StringComparison.Ordinal))version=version.Substring(prefix.Length).Replace('_','.');
-            return new NeurocleSdk{Directory=Directory,Version=string.IsNullOrEmpty(version)?Version:version};
+            return new NeurocleSdk{Directory=Directory,Version=string.IsNullOrEmpty(version)?Version:version,OpenVino=OpenVino};
         }
 
         internal static NeurocleSdk Discover()
@@ -748,7 +786,7 @@ namespace VisionQC.LocalAgent.Services
                 if(!version.Any(c=>c>='1'&&c<='9'))version="";
             }
             catch(IOException){}
-            return new NeurocleSdk{Directory=full,Version=version.Trim()};
+            return new NeurocleSdk{Directory=full,Version=version.Trim(),OpenVino=NeurocleOpenVino.Inspect(full)};
         }
         private static IEnumerable<string> Candidates()
         {
@@ -766,6 +804,65 @@ namespace VisionQC.LocalAgent.Services
             if(string.IsNullOrWhiteSpace(directory))return false;
             try {return Path.IsPathRooted(directory)&&File.Exists(Path.Combine(directory,"csharp","nrt.cs"))&&File.Exists(Path.Combine(directory,"lib","Release","nrt.dll"));}
             catch(ArgumentException){return false;}
+        }
+    }
+
+    // Whether VisionQC may *attempt* OpenVINO CPU with this SDK: the binding's DevType has the official
+    // DEVICE_OPEN_VINO_CPU member (Neuro-R 5.0.4: CPU=6, GPU=7, NPU=8; the deprecated DEVICE_OPEN_VINO is never used),
+    // the standalone PredictorV2 API exists (OpenVINO never falls back to the V1 Predictor), and lib\Release carries the
+    // OpenVINO core and CPU plugin. Attemptable is not model support: whether a model exported with or without OpenVINO
+    // loads, and whether its results match CPU/CUDA, is decided only by an actual load and an A/B run with the licensed
+    // model, which the Agent logs as observed.
+    internal sealed class NeurocleOpenVino
+    {
+        // Device value of the API/Web setting; "cpu" and "gpu" keep their meaning.
+        internal const string Device="openvino-cpu";
+        // The only DevType member VisionQC sends to the runner for OpenVINO.
+        internal const string CpuMember="DEVICE_OPEN_VINO_CPU";
+        private static readonly string[] CoreFiles={"openvino.dll","inference_engine.dll"};
+        private static readonly string[] CpuPluginFiles={"openvino_intel_cpu_plugin.dll","MKLDNNPlugin.dll"};
+        internal bool Attemptable {get;private set;}
+        // DevType member name sent to the runner, which parses it at run time (legacy bindings without it still compile).
+        internal string Member {get;private set;}
+        internal string Reason {get;private set;}
+        internal string[] RuntimeFiles {get;private set;}
+
+        internal static NeurocleOpenVino Inspect(string sdkDirectory)
+        {
+            var result=new NeurocleOpenVino{Member="",RuntimeFiles=new string[0]};
+            try
+            {
+                string binding=File.ReadAllText(Path.Combine(sdkDirectory,"csharp","nrt.cs"));
+                bool cpuMember=DevTypeMembers(binding).Contains(CpuMember,StringComparer.Ordinal);
+                string lib=Path.Combine(sdkDirectory,"lib","Release");
+                var known=CoreFiles.Concat(CpuPluginFiles).ToArray();
+                result.RuntimeFiles=System.IO.Directory.Exists(lib)
+                    ? System.IO.Directory.EnumerateFiles(lib,"*.dll",SearchOption.AllDirectories).Select(Path.GetFileName)
+                        .Where(name=>known.Contains(name,StringComparer.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(name=>name,StringComparer.OrdinalIgnoreCase).ToArray()
+                    : new string[0];
+                if(!cpuMember)result.Reason="SDK C# API의 DevType에 "+CpuMember+"가 없습니다.";
+                else if(!NeurocleService.PredictorV2BindingAvailable(binding))result.Reason="OpenVINO CPU에는 PredictorV2 API가 필요합니다 (V1 Predictor로 대체하지 않습니다).";
+                else if(!result.RuntimeFiles.Intersect(CoreFiles,StringComparer.OrdinalIgnoreCase).Any())result.Reason="lib\\Release에 OpenVINO Runtime(openvino.dll)이 없습니다.";
+                else if(!result.RuntimeFiles.Intersect(CpuPluginFiles,StringComparer.OrdinalIgnoreCase).Any())result.Reason="lib\\Release에 OpenVINO CPU plugin이 없습니다.";
+                else {result.Attemptable=true;result.Member=CpuMember;result.Reason="시도 가능 · 모델별 지원과 결과 일치는 실제 로드와 A/B로 확인해야 합니다.";}
+            }
+            catch(Exception ex) when(ex is IOException||ex is UnauthorizedAccessException||ex is ArgumentException||ex is NotSupportedException)
+            {result.Reason="SDK 파일을 확인하지 못했습니다: "+ex.Message;}
+            return result;
+        }
+
+        // Member names of every `enum DevType` in the generated binding, comments removed.
+        internal static IEnumerable<string> DevTypeMembers(string binding)
+        {
+            foreach(Match match in Regex.Matches(binding,@"\benum\s+DevType\s*(?::\s*\w+\s*)?\{([^}]*)\}"))
+            {
+                string body=Regex.Replace(Regex.Replace(match.Groups[1].Value,@"/\*.*?\*/","",RegexOptions.Singleline),@"//[^\r\n]*","");
+                foreach(string item in body.Split(','))
+                {
+                    string name=item.Split('=')[0].Trim();
+                    if(Regex.IsMatch(name,@"^[A-Za-z_]\w*$"))yield return name;
+                }
+            }
         }
     }
 }

@@ -527,3 +527,46 @@ test('Neurocle hides a completed benchmark whose values are not usable', async (
  await waitForNextStatusPoll(requests);
  await expect(page.locator('#vq43-neuro-benchmark')).toBeHidden();
 });
+
+const openVinoReady = { attemptable: true, verified: false, deviceType: 'DEVICE_OPEN_VINO_CPU', reason: '시도 가능' };
+
+test('Neurocle offers OpenVINO CPU when attemptable, loads it at index 0 sequentially and explains a disabled Start', async ({ page }) => {
+ const requests = await open(page, true, { reportDevice: true, runtime: { ...parallelAgent, openvino: openVinoReady } });
+ await page.locator('[data-vq-mode="neurocle"]').click();
+ await enableFirstNeuroclePosition(page);
+ const field = name => page.locator(`[data-neuro-field="${name}"]`), action = name => page.locator(`[data-neuro-action="${name}"]`);
+ const reason = page.locator('#vq43-neuro-start-reason');
+ await page.locator('.vq43-neuro-position').first().locator('[data-neuro-model-field="path"]').fill('C:\\model.net');
+ await field('deviceIndex').fill('2');
+ await expect(page.locator('#vq43-neuro-openvino-note')).toContainText('검증되지 않았습니다');
+ await expect(page.locator('#vq43-neuro-openvino-note')).toContainText('.net/.nrfc');
+ await expect(field('device')).toHaveAttribute('title', /OpenVINO CPU.*자동 전환하지 않습니다/);
+ await expect(reason).toContainText('Runtime File Load');
+ await field('device').selectOption('openvino-cpu');
+ await expect(field('deviceIndex')).toBeDisabled(); await expect(field('deviceIndex')).toHaveValue('0');
+ await expect(field('parallelism')).toBeDisabled(); await expect(field('parallelism')).toHaveValue('1');
+ await action('load').click();
+ await expect.poll(() => requests.filter(r => r.path === '/api/neurocle/load').at(-1)?.body).toMatchObject({ device: 'openvino-cpu', deviceIndex: 0, parallelism: 1 });
+ // Runtime File Load clears the confirmation: Start stays disabled and says which model still needs it.
+ await expect(action('start')).toBeDisabled();
+ await expect(reason).toContainText('판정 기준 확인');
+ await expect(action('start')).toHaveAttribute('title', /판정 기준 확인/);
+ const policy = page.locator('.vq43-neuro-policy').first();
+ await policy.locator('[data-neuro-model-field="okClasses"]').fill('0');
+ await policy.locator('[data-neuro-model-field="policyConfirmed"]').check();
+ await expect(action('start')).toBeEnabled(); await expect(reason).toBeHidden();
+ // Another device is never a silent reuse of the OpenVINO load.
+ await field('device').selectOption('gpu');
+ await expect(action('start')).toBeDisabled(); await expect(reason).toContainText('다시 실행');
+ await field('device').selectOption('openvino-cpu');
+ await action('start').click();
+ await expect.poll(() => requests.filter(r => r.path === '/api/neurocle/start').at(-1)?.body).toMatchObject({ device: 'openvino-cpu', deviceIndex: 0, parallelism: 1 });
+});
+
+test('Neurocle keeps OpenVINO CPU unavailable with the Agent reason when it is not attemptable', async ({ page }) => {
+ await open(page, true, { runtime: { openvino: { attemptable: false, verified: false, deviceType: '', reason: 'SDK C# API의 DevType에 DEVICE_OPEN_VINO_CPU가 없습니다.' } } });
+ await page.locator('[data-vq-mode="neurocle"]').click();
+ await expect(page.locator('[data-neuro-field="device"] option[value="openvino-cpu"]')).toHaveJSProperty('disabled',true);
+ await expect(page.locator('#vq43-neuro-openvino-note')).toContainText('DevType');
+ await expect(page.locator('#vq43-neuro-start-reason')).toContainText('Runtime File Load');
+});
