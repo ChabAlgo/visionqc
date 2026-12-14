@@ -3,11 +3,32 @@ namespace nrt
 {
     public static class ModelV2 { public const int MODELIO_DEFAULT = 0; public const int MODELIO_OUT_CAM = 1; }
 
+    // With VISIONQC_NEUROCLE_FIXTURE_TRACE=<folder>, InputV2 extend and release, standalone PredictorV2 predict and the release of
+    // its Result are appended in call order to input-trace.txt as "event|image file|model|input id" (fixture evidence only).
+    internal static class InputTrace
+    {
+        private static readonly object Gate = new object();
+        internal static void Write(string kind, string path, string model, int input)
+        {
+            string folder = System.Environment.GetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_TRACE");
+            if (string.IsNullOrEmpty(folder)) return;
+            lock (Gate) System.IO.File.AppendAllText(System.IO.Path.Combine(folder, "input-trace.txt"), kind + "|" + System.IO.Path.GetFileName(path ?? "") + "|" + model + "|" + input + "\n");
+        }
+    }
+
+    // An image named "_badinput" fails extend, as with the V1 Input.
     public sealed class InputV2 : System.IDisposable
     {
+        private static int NextId;
+        internal readonly int Id = System.Threading.Interlocked.Increment(ref NextId);
         internal string Path;
-        public Status extend(string path, int channels) { Path = path; return Status.STATUS_SUCCESS; }
-        public void Dispose() {}
+        public Status extend(string path, int channels)
+        {
+            Path = path;
+            InputTrace.Write("extend", path, "", Id);
+            return System.IO.Path.GetFileName(path).Contains("_badinput") ? Status.STATUS_ERROR : Status.STATUS_SUCCESS;
+        }
+        public void Dispose() { InputTrace.Write("input-dispose", Path, "", Id); }
     }
 
     public class FlowchartV2 : System.IDisposable
@@ -94,8 +115,17 @@ namespace nrt
             return refused ? Status.STATUS_ERROR : Status.STATUS_SUCCESS;
         }
         public string get_model_name() { return "SYNTHETIC V2 MODEL"; }
-        public Result predict(InputV2 input) { return new Result(input.Path, _model); }
-        public ModelType get_model_type() { return ModelType.CLASSIFICATION; }
+        public Result predict(InputV2 input)
+        {
+            string path = input.Path, model = _model;
+            int id = input.Id;
+            InputTrace.Write("predict", path, model, id);
+            var result = new Result(path, model);
+            result.Released = () => InputTrace.Write("result-dispose", path, model, id);
+            return result;
+        }
+        // A standalone "segv2" model reports a non-classification type (2, segmentation) with no blobs.
+        public ModelType get_model_type() { return _standalone && _model.Contains("segv2") ? (ModelType)2 : ModelType.CLASSIFICATION; }
         public int get_num_classes() { return 2; }
         public string get_class_name(int classIndex)
         {

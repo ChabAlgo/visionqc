@@ -40,6 +40,8 @@ internal static class NeurocleRunner
 #if VISIONQC_FLOWCHART_V2
         var flowcharts = new Dictionary<string,ClassificationFlowchart>(StringComparer.Ordinal);
 #endif
+        // Field experiment, read once when this runner starts (inherited from the Agent). null: not requested, every reply unchanged.
+        string sharedInputFeature=SharedInputFeature();
         try
         {
             string line;
@@ -84,11 +86,14 @@ internal static class NeurocleRunner
 #if VISIONQC_NEUROCLE_VERSION
                         sdkVersion=nrt.nrt.get_version_str();
 #endif
-                        Write(json,new {ok=true,models=metadata,sdkVersion,modelApis=apis});
+                        if(sharedInputFeature==null)Write(json,new {ok=true,models=metadata,sdkVersion,modelApis=apis});
+                        else Write(json,new {ok=true,models=metadata,sdkVersion,modelApis=apis,sharedJpegInput=sharedInputFeature});
                     }
                     else if(request.command=="predict")
                     {
                         var output=new List<object>();
+                        // True only while this image goes through the shared-InputV2 experiment; the reply then says so.
+                        bool shared=false;
                         // One image per request. A failure confined to this image is reported with its scope; nothing partial is returned.
                         _phase="worker";
                         try
@@ -96,6 +101,13 @@ internal static class NeurocleRunner
                         // Opt-in .net parallelism, capped by this Position's model count. 1 keeps the serial loop below unchanged.
                         int width=Math.Min(Math.Max(request.parallelism,1),request.models.Count);
                         if(width>1)output=PredictParallel(request,predictors,width);
+#if VISIONQC_PREDICTOR_V2
+                        else if(sharedInputFeature==SharedInputEnabled && SharedInputEligible(request,predictors))
+                        {
+                            shared=true;
+                            output=PredictSharedInput(request,predictors);
+                        }
+#endif
                         else
                         for(int modelIndex=0;modelIndex<request.models.Count;modelIndex++)
                         {
@@ -119,10 +131,12 @@ internal static class NeurocleRunner
                             string scope=indexed!=null?indexed.ScopeName:Scope(ex);
                             string kind=indexed!=null?indexed.Kind:(scope=="image"?_phase:scope);
                             _phase="worker";
-                            Write(json,new {ok=false,scope,kind,error=ex.Message});
+                            if(shared)Write(json,new {ok=false,scope,kind,error=ex.Message,sharedInput=true});
+                            else Write(json,new {ok=false,scope,kind,error=ex.Message});
                             continue;
                         }
-                        Write(json,new {ok=true,tools=output});
+                        if(shared)Write(json,new {ok=true,tools=output,sharedInput=true});
+                        else Write(json,new {ok=true,tools=output});
                     }
                     else throw new InvalidDataException("알 수 없는 뉴로클 명령입니다.");
                 }
@@ -149,8 +163,13 @@ internal static class NeurocleRunner
     // One standalone model on one image with its own Input and Result. Sets the calling thread's phase only.
     private static object PredictNet(Model model,StandalonePredictor predictor,Request request)
     {
+        return predictor.Predict(request.path,request.channels,ReadNet(model,predictor));
+    }
+    // Reads one standalone model's Result into its Tool reply; the same checks whichever Input path produced the Result.
+    private static Func<nrt.Result,object> ReadNet(Model model,StandalonePredictor predictor)
+    {
         int type=predictor.ModelType;
-        return predictor.Predict(request.path,request.channels,result=>
+        return result=>
             {
                 Check(result.get_status());
                 _phase="result";
@@ -187,8 +206,71 @@ internal static class NeurocleRunner
                 if(double.IsNaN(score)||double.IsInfinity(score)||score<0||score>1)
                     throw new ConfigException("Score가 0~1 범위를 벗어났습니다. 원시 Score="+raw.ToString("R",CultureInfo.InvariantCulture)+". 모델의 Score 배율을 확인하세요.");
                 return (object)new {id=model.id,result=ng?"NG":"OK",score=score,rawScore=raw,predictedClass=predicted,predictedLabel=predicted>=0?predictor.ClassName(predicted):"",probabilities=probabilities};
-            });
+            };
     }
+    // Field experiment (VISIONQC_NEUROCLE_SHARE_SERIAL_JPEG_INPUT=1 when the runner starts). Off: absent from every reply.
+    private const string SharedInputVariable="VISIONQC_NEUROCLE_SHARE_SERIAL_JPEG_INPUT";
+    private const string SharedInputEnabled="enabled";
+    // null when the variable is unset or empty; otherwise the state reported once in the load reply. Only exactly "1" enables it,
+    // and only with the SDK V2 binding (the same capability guard that compiles PredictorV2 in).
+    private static string SharedInputFeature()
+    {
+        string value=Environment.GetEnvironmentVariable(SharedInputVariable);
+        if(string.IsNullOrEmpty(value))return null;
+        if(value!="1")return "ignored";
+#if VISIONQC_PREDICTOR_V2
+        return SharedInputEnabled;
+#else
+        return "unavailable";
+#endif
+    }
+#if VISIONQC_PREDICTOR_V2
+    // All or nothing for one image: a serial request (width 1, decided by the caller) of two or more distinct loaded .net
+    // classification models, each opened through PredictorV2, on a .jpg/.jpeg file. Anything else keeps the per-model Input path,
+    // including a model that is not loaded, which that path then reports exactly as before. Reads loaded facts only; never throws.
+    private static bool SharedInputEligible(Request request,Dictionary<string,StandalonePredictor> predictors)
+    {
+        string path=request.path??"";
+        if(!path.EndsWith(".jpg",StringComparison.OrdinalIgnoreCase) && !path.EndsWith(".jpeg",StringComparison.OrdinalIgnoreCase))return false;
+        if(request.models==null || request.models.Count<2 || request.parallelism>1)return false;
+        var seen=new HashSet<StandalonePredictor>();
+        foreach(var model in request.models)
+        {
+            StandalonePredictor predictor;
+            if(model==null || model.id==null || model.path==null || !model.path.EndsWith(".net",StringComparison.OrdinalIgnoreCase))return false;
+            if(!predictors.TryGetValue(model.id,out predictor) || !predictor.IsV2 || predictor.ModelType!=1 || !seen.Add(predictor))return false;
+        }
+        return true;
+    }
+    // One InputV2 for this image only: the SDK extends it once from the file path with request.channels, as the per-model path
+    // does for each model, and each model's own PredictorV2 predicts on it synchronously in request order. No decoding or buffer
+    // copy here. Each Result is read and released before the next model; the Input is released after the last Result, also on
+    // failure. Lookup, extend, SDK status and Result checks run at the same point of the model sequence as the per-model path,
+    // so the first failure keeps its scope and kind and nothing partial is returned. A failure is never retried another way.
+    private static List<object> PredictSharedInput(Request request,Dictionary<string,StandalonePredictor> predictors)
+    {
+        var output=new List<object>();
+        nrt.InputV2 input=null;
+        try
+        {
+            for(int modelIndex=0;modelIndex<request.models.Count;modelIndex++)
+            {
+                var model=request.models[modelIndex];
+                _phase="worker";
+                var predictor=Lookup(predictors,model);
+                if(input==null)
+                {
+                    _phase="input";
+                    input=new nrt.InputV2();
+                    Check(input.extend(request.path,request.channels));
+                }
+                output.Add(predictor.PredictShared(input,ReadNet(model,predictor)));
+            }
+        }
+        finally {if(input!=null)input.Dispose();}
+        return output;
+    }
+#endif
     // Independent .net models of one image at once: a distinct already-loaded Predictor, Input and Result per model, at most
     // width at a time. Every model runs to the end; the reply is the full Tool list in request order or one failure, never partial.
     private static List<object> PredictParallel(Request request,Dictionary<string,StandalonePredictor> predictors,int width)
@@ -368,6 +450,19 @@ internal static class NeurocleRunner
                 using(var result=_v1.predict(input))return read(result);
             }
         }
+
+#if VISIONQC_PREDICTOR_V2
+        internal bool IsV2 {get {return _v2!=null;}}
+
+        // Shared-input experiment: this model's synchronous predict on an InputV2 that the caller extended and still owns.
+        // The Result is released here, before the caller's next model; the Input is not.
+        internal T PredictShared<T>(nrt.InputV2 input,Func<nrt.Result,T> read)
+        {
+            if(_v2==null){_phase="worker";throw new InvalidOperationException("공유 입력은 PredictorV2 모델에만 사용할 수 있습니다.");}
+            _phase="sdk";
+            using(var result=_v2.predict(input))return read(result);
+        }
+#endif
 
         public void Dispose()
         {

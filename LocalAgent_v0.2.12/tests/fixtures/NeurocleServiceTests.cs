@@ -168,6 +168,7 @@ internal static class NeurocleServiceTests
    VerifyCamUnavailable(assembly,root,output,flowchart);
    VerifyMissingCamFile(root);
    VerifyPredictorV2(root,sdk,output);
+   VerifySharedJpegInput(root,sdk,output,bindingPath,args[2]);
    VerifyOpenVino(assembly,root,sdk,output,bindingPath,args[2]);
    AssertPowerBalanced("all synthetic runs");
    if(args.Length>4)
@@ -187,7 +188,7 @@ internal static class NeurocleServiceTests
    }
    File.WriteAllText(Path.Combine(root,"assertions.json"),Json.Serialize(new {passed=true,synthetic=true,runId=run,outputs=outputs}),new UTF8Encoding(false));Console.WriteLine("PASS: Neurocle synthetic native-process integration scenarios");
   }
-  finally{((IDisposable)Service).Dispose();Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_SDK",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_TRACE",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT",null);}
+  finally{((IDisposable)Service).Dispose();Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_SDK",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_TRACE",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_SLOW",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_EXIT",null);Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_SHARE_SERIAL_JPEG_INPUT",null);}
  }
 
  // SDK with the standalone V2 API (Neuro-R 5.x): .net/.nrpd open through PredictorV2 + InputV2 first; a model that V2 refuses
@@ -231,6 +232,150 @@ internal static class NeurocleServiceTests
   Load(config("cpu",1,new[]{v2}),"V2 reload after refusal");
   Console.WriteLine("PASS: PredictorV2 + InputV2 for .net/.nrpd, V1 fallback on status and exception, mixed serial/parallel results, both-API failure");
  }
+
+ // Field experiment VISIONQC_NEUROCLE_SHARE_SERIAL_JPEG_INPUT=1, read by the runner when it starts (inherited from the Agent): a serial
+ // .jpg/.jpeg image of 2+ PredictorV2 .net classification models is extended once into one InputV2 that each model predicts on in
+ // request order. The fake SDK records every InputV2 extend/release, V2 predict and Result release (input-trace.txt).
+ // Synthetic only: proves the call pattern, exact output parity with the per-model path, fallbacks and per-image failure handling.
+ // Native parity, native decode count and performance are unverified.
+ static void VerifySharedJpegInput(string root,string sdk,string output,string bindingPath,string baseBindingPath)
+ {
+  const string Variable="VISIONQC_NEUROCLE_SHARE_SERIAL_JPEG_INPUT";
+  string folder=Path.Combine(root,"shared-input");Directory.CreateDirectory(folder);
+  Func<string,string> model=name=>{string path=Path.Combine(folder,name);File.WriteAllText(path,"SYNTHETIC FIXTURE");return path;};
+  var five=Enumerable.Range(1,5).Select(i=>model("p"+i+".net")).ToList();
+  string[] p=five.Select(Path.GetFileNameWithoutExtension).ToArray();
+  string trace=Path.Combine(root,"shared-trace");Directory.CreateDirectory(trace);
+  string events=Path.Combine(trace,"input-trace.txt"),v2Binding=File.ReadAllText(bindingPath);
+  Func<string,int,string,double,List<string>,string> config=(device,parallelism,images,lastScale,paths)=>Json.Serialize(new {runtimeDirectory=sdk,device,deviceIndex=0,channels=3,thresholdFlag=true,saveFlowchartCam=false,parallelism,outputRoot=output,positions=new[]{
+   new {key="shr",name="SHR",imageRoots=new[]{images},models=paths.Select((path,i)=>new {id="shr/"+(i+1),name="S"+(i+1),path,okClasses=new[]{0},scoreScale=i==paths.Count-1?lastScale:1.0,policyConfirmed=true}).ToArray()}}});
+  // Each run starts from an empty trace; a serial run writes one image at a time in call order.
+  Func<string,string,Dictionary<string,object>> run=(body,label)=>{if(File.Exists(events))File.Delete(events);return Simulate(body,label);};
+  Func<List<string[]>> calls=()=>File.Exists(events)?File.ReadAllLines(events).Select(line=>line.Split('|')).ToList():new List<string[]>();
+  Func<int> sharedLines=()=>LogLines().Count(line=>line.Contains("NEUROCLE_SHARED_INPUT |"));
+  Func<string> lastShared=()=>(LogLines().LastOrDefault(line=>line.Contains("NEUROCLE_SHARED_INPUT |"))??"").TrimEnd('\r');
+  Func<Dictionary<string,object>,string> failures=status=>string.Join(";",Failures(status).Select(f=>f["fileName"]+"/"+f["kind"]+"/"+f["message"]));
+  Func<List<string[]>,bool> oneImagePerInput=list=>list.GroupBy(c=>c[3]).All(g=>g.Select(c=>c[1]).Distinct().Count()==1);
+  string serial=Images(root,"shared-serial","j1_ok.jpg","j2_ng.jpg","j3_ok.jpeg","j4_ng.JPG","j5_ok.png");
+  string failing=Images(root,"shared-fail","m1_ok.jpg","m2_fail_p3.jpg","m3_ng.jpg","m4_badinput.jpg","m5_ok.jpg");
+  string stopping=Images(root,"shared-config","h1_ok.jpg","h2_ng.jpg");
+  var jpegs=new[]{"j1_ok.jpg","j2_ng.jpg","j3_ok.jpeg","j4_ng.JPG"};
+  Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_TRACE",trace);
+  try
+  {
+   // Default (variable unset): every model extends its own Input from the path, for .jpg as for .png; nothing new is logged.
+   Environment.SetEnvironmentVariable(Variable,null);
+   int before=sharedLines();
+   Load(config("cpu",1,serial,1,five),"shared off load");
+   var off=run(config("cpu",1,serial,1,five),"shared off");
+   Counts(off,"completed","",5,5,0,true,"shared off");
+   var offCalls=calls();
+   foreach(string image in jpegs.Concat(new[]{"j5_ok.png"}))
+    Assert(InputPattern(offCalls,image)==PerModelInputs(p),"off: per-model Inputs for "+image+": "+InputPattern(offCalls,image));
+   Assert(offCalls.Count(c=>c[0]=="extend")==25,"off: 5 path extends per image");
+   var offFail=run(config("cpu",1,failing,1,five),"shared off failures");
+   Counts(offFail,"completed","",5,3,2,true,"shared off failures");
+   var offFailCalls=calls();
+   var offStop=run(config("cpu",1,stopping,.5,five),"shared off config stop");
+   Counts(offStop,"failed","config",2,1,0,true,"shared off config stop");
+   var offStopCalls=calls();
+   Assert(sharedLines()==before,"off: no shared-input diagnostics without the variable");
+
+   // Enabled: the reloaded runner reports the feature once at load, then one line per run and none per image.
+   Environment.SetEnvironmentVariable(Variable,"1");
+   Load(config("cpu",1,serial,1,five),"shared on load");
+   Assert(lastShared().Contains("NEUROCLE_SHARED_INPUT | Load | Feature=enabled |")&&lastShared().EndsWith("Verified=false (native parity and performance unverified)"),"on: load reports the feature as unverified: "+lastShared());
+   int beforeRun=sharedLines();
+   var on=run(config("cpu",1,serial,1,five),"shared on");
+   Counts(on,"completed","",5,5,0,true,"shared on");
+   var onCalls=calls();
+   foreach(string image in jpegs)Assert(InputPattern(onCalls,image)==SharedInput(p),"on: one shared InputV2 for "+image+": "+InputPattern(onCalls,image));
+   Assert(InputPattern(onCalls,"j5_ok.png")==PerModelInputs(p),"on: PNG keeps per-model Inputs: "+InputPattern(onCalls,"j5_ok.png"));
+   Assert(onCalls.Count(c=>c[0]=="extend")==4+5&&oneImagePerInput(onCalls),"on: 1 extend per JPEG, 5 for the PNG, no Input across images");
+   Assert(string.Join("\n",Rows(on))==string.Join("\n",Rows(off)),"on: rows, Tool order, scores and raw JSON identical to the per-model path");
+   AssertBenchmark(on,"serial",1,1,5,0,25,"shared on benchmark");
+   Assert(sharedLines()==beforeRun+1&&lastShared().Contains("NEUROCLE_SHARED_INPUT | Run | Feature=enabled | SharedImages=4 | SharedFailed=0 | Processed=5 | Failed=0 | Parallelism=1 | Verified=false"),
+    "on: one run line counting the shared images: "+lastShared());
+
+   // Per-image failures: same failed images, kinds, messages and rows; each Result and Input released; the next image gets a new Input.
+   var onFail=run(config("cpu",1,failing,1,five),"shared on failures");
+   Counts(onFail,"completed","",5,3,2,true,"shared on failures");
+   var onFailCalls=calls();
+   Assert(failures(onFail)==failures(offFail)&&failures(onFail).Contains("m2_fail_p3.jpg/sdk/")&&failures(onFail).Contains("m4_badinput.jpg/input/"),"on: failure images, kinds and messages unchanged: "+failures(onFail));
+   Assert(string.Join("\n",Rows(onFail))==string.Join("\n",Rows(offFail)),"on: valid rows unchanged and no partial row");
+   Assert(InputPattern(onFailCalls,"m2_fail_p3.jpg")==SharedInput("p1","p2","p3")&&InputPattern(offFailCalls,"m2_fail_p3.jpg")==PerModelInputs("p1","p2","p3"),
+    "SDK status failure stops the image at the same model; Result and Input released: "+InputPattern(onFailCalls,"m2_fail_p3.jpg"));
+   Assert(InputPattern(onFailCalls,"m4_badinput.jpg")=="extend:#0;input-dispose:#0"&&InputPattern(offFailCalls,"m4_badinput.jpg")=="extend:#0;input-dispose:#0","failed extend predicts nothing and releases the Input");
+   foreach(string image in new[]{"m1_ok.jpg","m3_ng.jpg","m5_ok.jpg"})Assert(InputPattern(onFailCalls,image)==SharedInput(p),"on: fresh shared Input for "+image);
+   Assert(oneImagePerInput(onFailCalls),"on: no Input reused after a failure");
+   Assert(lastShared().Contains("| Run | Feature=enabled | SharedImages=3 | SharedFailed=2 | Processed=3 | Failed=2 |"),"on: failed shared images counted apart: "+lastShared());
+   // A run setting error (Score scale) at the last model stops the run at the same image and model as the per-model path.
+   var onStop=run(config("cpu",1,stopping,.5,five),"shared on config stop");
+   Counts(onStop,"failed","config",2,1,0,true,"shared on config stop");
+   Assert((string)onStop["error"]==(string)offStop["error"]&&string.Join("\n",Rows(onStop))==string.Join("\n",Rows(offStop)),"on: same config error and rows: "+onStop["error"]);
+   Assert(InputPattern(calls(),"h2_ng.jpg")==SharedInput(p)&&InputPattern(offStopCalls,"h2_ng.jpg")==PerModelInputs(p),"config error after the last Result is read; Result and Input released");
+   Assert(lastShared().Contains("| SharedImages=1 | SharedFailed=1 | Processed=1 | Failed=0 |"),"on: config stop counted: "+lastShared());
+
+   // Not eligible with the variable set: per-model path for every image and nothing counted as shared.
+   var parallel=run(config("cpu",5,serial,1,five),"shared on parallel");
+   Counts(parallel,"completed","",5,5,0,true,"shared on parallel");
+   var parallelCalls=calls();
+   Assert(parallelCalls.GroupBy(c=>c[1]).Count()==5&&parallelCalls.GroupBy(c=>c[1]).All(image=>image.Count(c=>c[0]=="extend")==5&&image.Select(c=>c[3]).Distinct().Count()==5&&
+    image.Where(c=>c[0]=="predict").Select(c=>c[2]).OrderBy(m=>m).SequenceEqual(p)),"parallel keeps one Input per model");
+   Assert(string.Join("\n",Rows(parallel))==string.Join("\n",Rows(off)),"parallel rows unchanged");
+   Assert(lastShared().Contains("| SharedImages=0 | SharedFailed=0 | Processed=5 | Failed=0 | Parallelism=5 |"),"parallel never shares: "+lastShared());
+   string legacy=model("legacy4x.net"),segmentation=model("segv2.net"),optimized=model("p1.nrpd"),flowchart=model("fc.nrfc");
+   foreach(var item in new[]{
+    Tuple.Create("cpu",new List<string>{five[0]},"single model",PerModelInputs("p1")),
+    Tuple.Create("cpu",new List<string>{five[0],five[1],legacy},"V1 Predictor in the Position",PerModelInputs("p1","p2")),
+    Tuple.Create("cpu",five.Take(4).Concat(new[]{segmentation}).ToList(),"non-classification V2 model",PerModelInputs("p1","p2","p3","p4","segv2")),
+    Tuple.Create("gpu",new List<string>{optimized,five[1]},".nrpd model",PerModelInputs("p1","p2")),
+    Tuple.Create("cpu",new List<string>{flowchart,five[0],five[1]},"Flowchart in the Position","extend:#0;input-dispose:#0;"+PerModelInputs("p1","p2").Replace("#1","#2").Replace("#0","#1"))})
+   {
+    Load(config(item.Item1,1,serial,1,item.Item2),"shared on, "+item.Item3);
+    var done=run(config(item.Item1,1,serial,1,item.Item2),"shared on, "+item.Item3);
+    Counts(done,"completed","",5,5,0,true,item.Item3);
+    var seen=calls();
+    foreach(string image in jpegs)Assert(InputPattern(seen,image)==item.Item4,item.Item3+": per-model Inputs for "+image+": "+InputPattern(seen,image));
+    Assert(lastShared().Contains("| Run | Feature=enabled | SharedImages=0 | SharedFailed=0 |"),item.Item3+": nothing shared: "+lastShared());
+   }
+
+   // Only exactly "1" enables it; another value is reported once and ignored.
+   Environment.SetEnvironmentVariable(Variable,"true");
+   Load(config("cpu",1,serial,1,five),"shared ignored load");
+   Assert(lastShared().Contains("| Load | Feature=ignored |"),"a value other than 1 is ignored: "+lastShared());
+   var ignored=run(config("cpu",1,serial,1,five),"shared ignored");
+   Counts(ignored,"completed","",5,5,0,true,"shared ignored");
+   foreach(string image in jpegs)Assert(InputPattern(calls(),image)==PerModelInputs(p),"ignored: per-model Inputs for "+image);
+   Assert(string.Join("\n",Rows(ignored))==string.Join("\n",Rows(off))&&lastShared().Contains("| Run | Feature=ignored | SharedImages=0 |"),"ignored: rows unchanged, nothing shared");
+   // An SDK binding without the V2 API (V1 Predictor only) cannot enable it.
+   Environment.SetEnvironmentVariable(Variable,"1");
+   File.Copy(baseBindingPath,bindingPath,true);
+   Load(config("cpu",1,serial,1,five),"shared unavailable load");
+   Assert(lastShared().Contains("| Load | Feature=unavailable |"),"V1-only SDK reports the feature unavailable: "+lastShared());
+   Counts(run(config("cpu",1,serial,1,five),"shared unavailable"),"completed","",5,5,0,true,"shared unavailable");
+   Assert(lastShared().Contains("| Run | Feature=unavailable | SharedImages=0 |"),"V1-only SDK shares nothing: "+lastShared());
+   Console.WriteLine("PASS: opt-in shared JPEG InputV2 (synthetic): default 5 path extends per image vs 1 when enabled, identical rows, per-image Input and release order, failure kind/order parity, parallel/V1/non-classification/.nrpd/Flowchart/PNG/single-model fallbacks, load and run diagnostics. Native parity and performance unverified.");
+  }
+  finally
+  {
+   File.WriteAllText(bindingPath,v2Binding);
+   Environment.SetEnvironmentVariable(Variable,null);
+   Environment.SetEnvironmentVariable("VISIONQC_NEUROCLE_FIXTURE_TRACE",null);
+  }
+ }
+ // One image's InputV2 calls, input ids renumbered by first use: "extend:#0;predict:p1#0;result-dispose:p1#0;input-dispose:#0;..."
+ static string InputPattern(List<string[]> calls,string image)
+ {
+  var lines=calls.Where(c=>c[1]==image).ToList();var ids=lines.Select(c=>c[3]).Distinct().ToList();
+  return string.Join(";",lines.Select(c=>c[0]+":"+c[2]+"#"+ids.IndexOf(c[3])));
+ }
+ // Per-model path: each model extends its own Input, predicts, releases its Result and then its Input.
+ static string PerModelInputs(params string[] models)
+ {return string.Join(";",models.Select((m,i)=>"extend:#"+i+";predict:"+m+"#"+i+";result-dispose:"+m+"#"+i+";input-dispose:#"+i));}
+ // Shared path: one extend, then each model's predict and Result release on that Input in request order, then one Input release.
+ static string SharedInput(params string[] models)
+ {return string.Join(";",new[]{"extend:#0"}.Concat(models.SelectMany(m=>new[]{"predict:"+m+"#0","result-dispose:"+m+"#0"})).Concat(new[]{"input-dispose:#0"}));}
 
  static string LastPower(string marker){return LogLines().Last(line=>line.Contains(marker)).TrimEnd('\r');}
  // Every Neurocle batch took one sleep request and one runner QoS hint (real Win32 calls) and released each exactly once.

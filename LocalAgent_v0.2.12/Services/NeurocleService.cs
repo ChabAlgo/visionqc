@@ -69,7 +69,9 @@ namespace VisionQC.LocalAgent.Services
         private sealed class Reply
         {public bool ok {get;set;} public string error {get;set;} public string scope {get;set;} public string kind {get;set;} public string sdkVersion {get;set;} public List<Metadata> models {get;set;} public List<Prediction> tools {get;set;}
          // Load reply only: the Neuro-R API that opened each model, in request order (PredictorV2, Predictor or FlowchartV2).
-         public List<string> modelApis {get;set;}}
+         public List<string> modelApis {get;set;}
+         // Shared-InputV2 field experiment only (absent otherwise). Load: enabled, unavailable or ignored. Predict: this image used it.
+         public string sharedJpegInput {get;set;} public bool sharedInput {get;set;}}
         // Only this image is affected: no row, no record, no OK/NG; the run continues with the next image.
         private sealed class ImageFailure : Exception {internal readonly string Kind;internal ImageFailure(string kind,string message):base(message){Kind=kind;}}
         // The child died, timed out, broke the protocol, or reported unusable native state. The runtime is unloaded.
@@ -221,6 +223,11 @@ namespace VisionQC.LocalAgent.Services
                 var runtime=new {device=config.device,deviceIndex=config.deviceIndex,fp16=config.fp16,thresholdFlag=config.thresholdFlag,saveFlowchartCam=config.saveFlowchartCam,
                     models=config.positions.SelectMany(p=>p.models).Select(m=>new {id=m.id,path=m.path}).ToArray()};
                 AgentDiagnostics.Write("NEUROCLE_LOAD","Device="+config.device+":"+config.deviceIndex+" | FP16="+config.fp16+" | Models="+reply.models.Count+ModelApis(reply.modelApis)+" | LoadMs="+watch.ElapsedMilliseconds+" | ChildCpuMs="+child.CpuMilliseconds());
+                // Field experiment: logged only when the runner saw VISIONQC_NEUROCLE_SHARE_SERIAL_JPEG_INPUT; one line per load.
+                child.SharedInputFeature=reply.sharedJpegInput;
+                if(reply.sharedJpegInput!=null)
+                    AgentDiagnostics.Write("NEUROCLE_SHARED_INPUT","Load | Feature="+OneLine(reply.sharedJpegInput)+" | Scope=serial .jpg/.jpeg, 2+ PredictorV2 .net classification models"+
+                        " | Verified=false (native parity and performance unverified)");
                 if(deviceType!=null)
                     AgentDiagnostics.Write("NEUROCLE_OPENVINO_LOAD","Outcome=loaded | DeviceType="+deviceType+" | Models="+string.Join(",",config.positions.SelectMany(p=>p.models).Select(m=>Path.GetFileName(m.path)))+
                         " | Verified=false (A/B with the licensed model pending)");
@@ -362,6 +369,7 @@ namespace VisionQC.LocalAgent.Services
             // The sleep request is independent of the QoS hint; a warm rerun of the loaded models takes both again.
             var awake=InspectionPower.KeepSystemAwake("Neurocle simulation");
             Child inspecting;lock(_sync)inspecting=_child;
+            long sharedImages=inspecting?.SharedReplies??0,sharedFailed=inspecting?.SharedFailures??0;
             var speed=inspecting?.PreferExecutionSpeed();
             try
             {
@@ -494,6 +502,11 @@ namespace VisionQC.LocalAgent.Services
                 AgentDiagnostics.Write("NEUROCLE_RUN","Device="+config.device+":"+config.deviceIndex+" | Total="+Interlocked.Read(ref _total)+" | Processed="+Interlocked.Read(ref _processed)+" | Failed="+failures+" | CamWarnings="+Interlocked.Read(ref _camWarnings)+
                     " | WallMs="+run.ElapsedMilliseconds+" | ChildCpuMs="+(child?.CpuMilliseconds()??-1)+" | ProcessorCount="+Environment.ProcessorCount+
                     " | Parallelism="+config.parallelism+" | PredictMs="+(long)TimeSpan.FromTicks(predictTicks).TotalMilliseconds);
+                // Field experiment: one line per run (never per image), only when the runner reported the feature at load.
+                if(inspecting?.SharedInputFeature!=null)
+                    AgentDiagnostics.Write("NEUROCLE_SHARED_INPUT","Run | Feature="+OneLine(inspecting.SharedInputFeature)+" | SharedImages="+(inspecting.SharedReplies-sharedImages)+
+                        " | SharedFailed="+(inspecting.SharedFailures-sharedFailed)+" | Processed="+Interlocked.Read(ref _processed)+" | Failed="+failures+" | Parallelism="+config.parallelism+
+                        " | Verified=false");
                 try{if(writer!=null){writer.Dispose();lock(_sync)_outputs=writer.Paths;}}finally{store.Dispose();}
                 // Only our disposable queue, never user images, logs, models, or result DBs.
                 try{if(File.Exists(queuePath))File.Delete(queuePath);}catch(IOException){}
@@ -697,6 +710,11 @@ namespace VisionQC.LocalAgent.Services
             // True from sending a request until its reply is taken: the child is mid-request and out of step if abandoned.
             private volatile bool _inFlight;
             internal bool InFlight {get {return _inFlight;}}
+            // Shared-InputV2 field experiment: state the runner reported at load (null: not requested), and images it ran that way.
+            internal string SharedInputFeature;
+            private long _sharedReplies,_sharedFailures;
+            internal long SharedReplies {get {return Interlocked.Read(ref _sharedReplies);}}
+            internal long SharedFailures {get {return Interlocked.Read(ref _sharedFailures);}}
             // stopGrace: after cancellation, keep waiting this long for the reply already owed (zero: stop at once).
             internal Reply Exchange(object request,TimeSpan timeout,CancellationToken token,TimeSpan stopGrace=default(TimeSpan))
             {
@@ -710,6 +728,7 @@ namespace VisionQC.LocalAgent.Services
                 try {reply=new JavaScriptSerializer{MaxJsonLength=8*1024*1024}.Deserialize<Reply>(line);}
                 catch(Exception ex){throw new WorkerFailure("뉴로클 응답을 해석할 수 없습니다: "+ex.Message);}
                 if(reply==null)throw new WorkerFailure("빈 뉴로클 응답");
+                if(reply.sharedInput){if(reply.ok)Interlocked.Increment(ref _sharedReplies);else Interlocked.Increment(ref _sharedFailures);}
                 if(reply.ok)return reply;
                 string error=reply.error??"뉴로클 오류";
                 switch(reply.scope)

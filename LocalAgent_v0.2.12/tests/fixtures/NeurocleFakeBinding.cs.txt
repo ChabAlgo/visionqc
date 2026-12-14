@@ -57,7 +57,10 @@ namespace nrt {
    int number;float? score=null;if(model.Length==2&&model[0]=='p'&&int.TryParse(model.Substring(1),out number))score=(defect?.9f:.1f)+number/100f;
    probs=new Probs(defect,score);_failed=name.Contains("_sdkfail")||(model.Length>0&&name.Contains("_fail_"+model));
   }
-  public Status get_status(){return _failed?Status.STATUS_ERROR:Status.STATUS_SUCCESS;}public void Dispose(){}
+  public Status get_status(){return _failed?Status.STATUS_ERROR:Status.STATUS_SUCCESS;}
+  // Set by the fixture PredictorV2 to record when the runner releases this Result (input-trace.txt); V1 leaves it unset.
+  internal Action Released;
+  public void Dispose(){var released=Released;Released=null;if(released!=null)released();}
  }
  public sealed class CAMList:IDisposable {
   readonly bool _malformed;
