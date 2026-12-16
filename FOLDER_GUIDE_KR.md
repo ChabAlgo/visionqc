@@ -1,12 +1,12 @@
 # VisionQC 폴더 역할·관리 기준
 
-이 문서는 `visionqc` 저장소의 폴더별 책임과 보관 규칙을 빠르게 파악하기 위한 기준이다. 기능 요청은 `USER_REQUESTS_V4.7.0_KR.md`, 구조 변경은 `ARCHITECTURE_V4.7.0_KR.md`를 함께 읽는다.
+이 문서는 `visionqc` 저장소의 폴더별 책임과 보관 규칙을 빠르게 파악하기 위한 기준이다. 변경 이력은 `CHANGELOG.md`와 버전별 `RELEASE_NOTES_*.md`를 함께 읽는다.
 
 | 경로 | 역할 | 수정/보관 규칙 |
 | --- | --- | --- |
 | `.github/` | GitHub Actions 등 저장소 자동화 | 배포/검증 흐름을 바꿀 때만 수정한다. |
 | `assets/` | 오프라인 웹에서 쓰는 JS, CSS, 폰트, 로고 | 외부 CDN 없이 동작하도록 유지한다. 새 자산은 Installer EmbeddedResource에도 추가한다. |
-| `downloads/` | 사용자 배포 EXE·오프라인 ZIP·안내문 | 버전 파일명으로 추가한다. 이전 버전은 복구용으로 삭제하지 않는다. SHA-256은 `RELEASE_MANIFEST.json`과 일치해야 한다. |
+| `downloads/` | 사용자 배포 EXE·오프라인 ZIP·안내문 | 버전 파일명으로 추가한다. 4.8.x 이전 배포 파일은 정리되어 저장소에 없다. SHA-256은 `RELEASE_MANIFEST.json`과 일치해야 한다. |
 | `LocalAgent_v0.2.12/` | Windows 파일 선택, SQLite, VPDL Runtime을 제공하는 .NET Agent 소스 | 아래 Agent 세부 표와 하위 `*_KR.md`를 따른다. |
 | `tests/` | Web 정적 회귀와 Playwright 브라우저 회귀 | UI/API 변경마다 회귀 항목을 추가하고 `npm.cmd test`, `npm.cmd run test:browser`를 실행한다. |
 | `node_modules/` | 로컬 Node 개발 의존성 | Git에 저장하지 않는다. `npm ci`로 재생성한다. |
@@ -16,8 +16,6 @@
 | `visionqc-extension.css`, `visionqc-v470.css` | 기본 UI와 v4.7 이력 대시보드 UI | 화면 단위 CSS는 별도 파일을 우선 사용한다. |
 | `RELEASE_MANIFEST.json` | 현재 배포 버전·파일명·SHA-256 | 배포 파일을 다시 만들면 해시를 반드시 다시 기록한다. |
 | `RELEASE_NOTES_*.md` | 버전별 변경·검증·운영 확인 항목 | 릴리스마다 새 파일을 만든다. |
-| `USER_REQUESTS_*.md` | 사용자의 요청, 결정, 제한사항 | 새 요구는 다음 버전 파일에 먼저 적고 구현/검증 결과를 함께 갱신한다. |
-| `ARCHITECTURE_*.md` | 버전별 구조와 책임 분리 기준 | 새 대화에서 가장 먼저 읽는 문서 중 하나다. |
 
 ## Local Agent 세부 폴더
 
