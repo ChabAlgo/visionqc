@@ -1239,3 +1239,5 @@ body.vq43-theme-light .vq-rc-checkbox{color:#1e293b}
 .ob-board .ob-list button{font-size:12px}
 .ob-board .ob-grid .ob-kpi{grid-template-columns:repeat(auto-fit,minmax(102px,1fr))}
 @container(max-width:850px){.ob-grid{grid-template-columns:minmax(0,1fr)}.ob-grid aside{display:flex;flex-wrap:wrap;gap:6px}.ob-grid aside button{width:auto}}
+
+#vq43-param-tooltip { box-sizing: border-box; max-width: min(340px, calc(100vw - 24px)) !important; overflow-wrap: anywhere; }

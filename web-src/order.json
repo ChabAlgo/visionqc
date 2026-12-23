@@ -10,6 +10,7 @@
   "app/actions.js",
   "analysis/controls.js",
   "app/bindings.js",
+  "host/metric-help.js",
   "host/tooltips.js",
   "app/events.js",
   "platform/storage.js",

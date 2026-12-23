@@ -47,3 +47,39 @@ test('VPDL ROI maps four corners with scale, rotation and translation', async ()
   assert.deepEqual(roiCorners({pose:[0,2,-3,0,20,5],size:[4,3]}),[[20,5],[20,13],[11,13],[11,5]]);
   for(const pose of [[1,0,0,0,0,0],[1,0,0,1,Infinity,0],[1,0,1]]) assert.throws(()=>roiCorners({pose,size:[1,1]}));
 });
+
+test('runtime help explains every selectable SDK result and summary',async()=>{
+  const {metricHelp}=await import('../web-src/host/metric-help.js');
+  assert.match(metricHelp('count','GreenStandard'),/Green 검사 View/);
+  assert.match(metricHelp('count','RedStandard'),/Red 결함 영역/);
+  assert.match(metricHelp('count','Blue'),/Blue 특징/);
+  const {runtimeDesigner}=await import('../web-src/simulation/runtime-log.js');
+  globalThis.localStorage={getItem:()=>null};
+  try {
+    for(const [type,total] of [['RedStandard',49],['Blue',50],['GreenStandard',34]]) {
+      const html=runtimeDesigner({path:'W',vpdlChain:true,info:{fingerprint:'test'}},{name:'S',tools:[{path:'T',name:'T',type}]});
+      const labels=[...html.matchAll(/<label data-vq-tooltip="([^"]+)"><input [^>]*data-rl-field=/g)];
+      assert.equal(labels.length,total,type);
+      assert.equal(new Set(labels.map(m=>m[1])).size,total);
+      for(const [,tip] of labels) assert.match(tip,/[가-힣]{2}/);
+      if(type==='RedStandard') {
+        assert.match(html,/후처리.{0,25}초/);
+        assert.match(html,/결함.{0,12}0.{0,15}점수/);
+      }
+    }
+  } finally {delete globalThis.localStorage;}
+});
+
+test('fixed Web actions and history filters have contextual help',async()=>{
+  const {readFileSync,readdirSync}=await import('node:fs');
+  const root=new URL('../web-src/',import.meta.url);
+  const help=readFileSync(new URL('host/tooltips.js',root),'utf8');
+  const files=readdirSync(root,{recursive:true}).filter(name=>name.endsWith('.js'));
+  for(const name of files) {
+    const source=readFileSync(new URL(name.replaceAll('\\','/'),root),'utf8');
+    for(const [,action] of source.matchAll(/data-vq-action="([a-z-]+)"/g))
+      assert.ok(help.includes(`'${action}':`)||help.includes(`action === '${action}'`),action);
+    for(const [,field] of source.matchAll(/data-history-field="(\w+)"/g))
+      assert.ok(help.includes(`${field}:'`),field);
+  }
+});

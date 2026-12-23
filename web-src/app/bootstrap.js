@@ -2,7 +2,7 @@ import { applyTheme, createExtensionDom, installInteractionGuards, setPage } fro
 import { installLegacyAiSuggestRuntimeBridge } from "../host/ai-suggest.js";
 import { patchReactHeader } from "../host/header.js";
 import { $ } from "../shared/format.js";
-import { applySimulationTooltips } from "../host/tooltips.js";
+import { applySimulationTooltips, dismissDetachedTooltip, hideSimulationTooltip, repositionSimulationTooltip } from "../host/tooltips.js";
 import { state } from "./state.js";
 import { rebuildModel } from "../analysis/model.js";
 import { installDebugApi } from "./debug.js";
@@ -20,7 +20,13 @@ import { renderCurrentPage } from "./router.js";
     const root = $('#root');
     if (root) observer.observe(root, { childList: true, subtree: true });
     applySimulationTooltips();
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') hideSimulationTooltip();
+    });
+    document.addEventListener('scroll', repositionSimulationTooltip, true);
+    window.addEventListener('resize', hideSimulationTooltip);
     const controlObserver = new MutationObserver((changes) => {
+      dismissDetachedTooltip();
       for (const change of changes) {
         for (const node of change.addedNodes) {
           if (node.nodeType === Node.ELEMENT_NODE) applySimulationTooltips(node);

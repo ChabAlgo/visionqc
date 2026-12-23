@@ -201,6 +201,8 @@ test('original dashboard holds analysis until completion and latest truth reques
   await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());
   await page.evaluate(()=>window.__VISIONQC_DEBUG__.setPage('main'));
   const board=page.locator('.ob-board');
+  await expect(board.locator('[data-source]')).toHaveAttribute('aria-description',/분석할 출처/);
+  await expect(board.locator('.ob-kpi [data-vq-tooltip]').first()).toHaveAttribute('data-vq-tooltip',/원본/);
   await expect(board.getByText(/진행 중에는 잠정 집계/)).toBeVisible();
   await expect(board.locator('.ob-analysis')).toHaveCount(0);
   running=false;
@@ -233,6 +235,16 @@ test('dashboard separates green and blue counts, details and legacy verdicts', a
   for(const [kind,n,other] of [['green',3,'blue'],['blue',0,'green']]){
     await board.locator('[data-tool]').filter({hasText:'X · '+kind}).click();
     await expect(board.locator('.ob-grid .ob-kpi')).toContainText(n+'개');
+    const cards=board.locator('.ob-grid .ob-kpi [data-vq-tooltip]');
+    await expect(cards).toHaveCount(2);
+    for(const card of await cards.all())
+      await expect(card).toHaveAttribute('data-vq-tooltip',/Red는 결함 영역.*Blue는 특징.*Green은 검사 View.*정상 분류.*NG/);
+    await expect(cards.first()).toContainText('관측값이 있는 원본'+(n>0?1:0)+'장');
+    await expect(cards.last()).toContainText('관측 합계'+n+'개');
+    const countHelp=new RegExp(kind+' 단계 .*원본.*Red 결함 영역.*Blue 특징.*Green 검사 View');
+    await expect(board.locator('.ob-fields [data-field]').first()).toHaveAttribute('aria-description',countHelp);
+    await expect(board.locator('.ob-pairs span').first()).toHaveAttribute('data-vq-tooltip',countHelp);
+    await expect(board.locator('.ob-fields [data-first]').first()).toHaveAttribute('aria-description',/분포 기준/);
     await expect(board.locator('.ob-detail pre')).toContainText('X|count|'+kind);
     await expect(board.locator('.ob-detail pre')).not.toContainText('X|count|'+other);
     await expect(board.locator('.ob-cut')).toHaveCount(0);
@@ -281,4 +293,58 @@ test('101 originals require explicit Agent support before sending a full thresho
   await board.getByRole('button',{name:'필터 전체에 가상 기준 적용'}).click();
   await expect(board.locator('.ob-what')).toContainText('전체 101장');
   expect(sent).toEqual([['Inspect','A/Inspect','green']]);
+});
+
+test('VPDL metric help follows dynamic cards, focus and removal',async({page})=>{
+  await page.route('http://127.0.0.1:*/api/**',r=>r.fulfill({json:{ok:false}}));
+  await page.goto('/index.html?vqDebug=1&browserRegression=1');
+  await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());
+  await page.evaluate(()=>window.__VISIONQC_DEBUG__.setPage('simulation'));
+  await page.locator('[data-vq-mode="vpdl"]').click();
+  await page.evaluate(async()=>{
+    const {runtimeDesigner}=await import('/web-src/simulation/runtime-log.js');
+    const tools=['RedStandard','GreenStandard','Blue'].map((type,i)=>({path:'T'+i,name:'T'+i,type,parentPath:''}));
+    const host=document.createElement('div');
+    host.id='tips';
+    host.innerHTML=runtimeDesigner({path:'W',vpdlChain:true,info:{fingerprint:'test'}},{name:'S',tools});
+    document.querySelector('#vq43-page .vq43-workspace-panel').replaceWith(host);
+  });
+  const tree=page.locator('#tips'),tip=page.locator('#vq43-param-tooltip');
+  await expect(tree.locator('[data-rl-field][aria-description]')).toHaveCount(133);
+  const card=tree.locator('.red label').filter({hasText:'검사 점수'}).first();
+  await card.locator('code').hover();
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText('0개여도');
+  // A deferred scroll event from revealing the card must not dismiss its help.
+  await page.evaluate(()=>document.dispatchEvent(new Event('scroll')));
+  await expect(tip).toHaveClass(/show/);
+  await card.locator('input').hover();
+  await expect(tip).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(tip).toBeHidden();
+  await card.locator('input').focus();
+  await expect(tip).toBeVisible();
+  await tree.evaluate(el=>el.remove());
+  await expect(tip).toBeHidden();
+});
+
+test('count cards sum complete Crops and exclude incomplete and mixed workspaces',async({page})=>{
+  const run={id:'crops',mode:'integrated',status:'completed'};
+  const rows=[2,3,4,null,5,6].map((count,i)=>{
+    const path='C:/source'+Math.floor(i/2)+'.jpg';
+    return {seq:i+1,path,processed:'C:/crop'+i+'.jpg',position:'A',workspace:i===5?'W2':'W1',result:'OK',tools:[],
+      payload:JSON.stringify({sourcePath:path,position:'A',ordinal:i+1,status:'OK',values:count===null?{}:{'X|count|green':count}})};
+  });
+  await page.route('http://127.0.0.1:*/api/**',route=>{
+    if(!route.request().url().endsWith('/api/dashboard/originals'))return route.fulfill({json:{ok:false}});
+    return route.fulfill({json:route.request().postDataJSON().runId?{ok:true,run,positions:['A'],scope:3,
+      stats:{total:3,ng:0,ok:3,unknown:0},rows}:{ok:true,runs:[run]}});
+  });
+  await page.goto('/index.html?vqDebug=1&browserRegression=1');
+  await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());
+  await page.evaluate(()=>window.__VISIONQC_DEBUG__.setPage('main'));
+  const cards=page.locator('.ob-board .ob-grid .ob-kpi [data-vq-tooltip]');
+  await expect(cards.first()).toContainText('관측값이 있는 원본1장유효 1장');
+  await expect(cards.last()).toContainText('관측 합계5개');
+  for(const card of await cards.all())await expect(card).toHaveAttribute('data-vq-tooltip',/Crop은 합산.*누락.*Workspace.*제외/);
 });

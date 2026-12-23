@@ -1,3 +1,4 @@
+import { metricHelp } from "../host/metric-help.js";
 import { state } from "../app/state.js";
 import { escapeHtml } from "../shared/format.js";
 import { agentFetch } from "../platform/agent.js";
@@ -15,8 +16,19 @@ const obPrefs=new Map();
 function obOptions(items,selected) {
   return items.map(([id,label])=>`<option value="${obEsc(id)}" ${id===selected?'selected':''}>${obEsc(label)}</option>`).join('');
 }
+const obCountUnit='Red는 결함 영역, Blue는 특징, Green은 검사 View를 셉니다. 정상 분류도 포함되므로 NG 건수와 구분하세요. 같은 위치·Workspace의 Crop은 합산하며 값이 누락·유효하지 않거나 Workspace가 섞인 원본은 제외합니다.';
+const obCardHelp={
+  '조회 원본':'현재 검색 조건에 맞는 전체 원본 수입니다. 한 원본에서 나온 여러 Crop은 한 장으로 셉니다.',
+  '최종 OK':'조회한 원본 중 최종 판정이 OK인 수입니다.',
+  '최종 NG':'최종 NG 원본 수입니다. NG율은 NG 수를 OK와 NG의 합으로 나눕니다. 미판정은 제외합니다.',
+  '미판정':'오류 또는 결과 누락 등으로 최종 OK·NG를 정하지 못한 원본 수입니다.',
+  '실행 처리량':'실행 범위의 원본 수를 경과 시간(초)으로 나눈 값입니다.',
+  '툴 NG':'현재 페이지에서 선택한 툴이 NG인 원본 수입니다.',
+  '관측값이 있는 원본':'현재 페이지에서 count가 1 이상인 원본 수입니다. '+obCountUnit,
+  '관측 합계':'현재 페이지에서 유효한 count를 모두 더한 값입니다. '+obCountUnit
+};
 function obCard(label,value,note='') {
-  return `<div><small>${obEsc(label)}</small><strong>${obEsc(value)}</strong><small>${obEsc(note)}</small></div>`;
+  return `<div data-vq-tooltip="${obEsc(obCardHelp[label])}"><small>${obEsc(label)}</small><strong>${obEsc(value)}</strong><small>${obEsc(note)}</small></div>`;
 }
 function obLocal() {
   const rows=[];
@@ -39,7 +51,12 @@ function obField(g,entry,field) {
 function obFmt(values) {
   return values.map(v=>typeof v==='number'?obNum(v):typeof v==='string'?v:JSON.stringify(v)).join(' / ')||'—';
 }
-const obLabels={score:'판정 점수',verdict:'툴 판정',reason:'처리 결과',count:'검출 수',bestTag:'분류명','sdk.Score':'검사 점수','sdk.BestTag.Name':'분류명','sdk.BestTag.Score':'분류 점수','sdk.Tags.Score':'분류별 점수','sdk.Scores':'클래스별 점수','sdk.ROI':'검사 영역','sdk.Marking.Duration':'처리시간 (SDK)','sdk.Regions.Area':'결함 면적','sdk.Features.Position':'검출 위치'};
+const obLabels={score:'판정 점수',verdict:'툴 판정',reason:'처리 결과',count:'관측 수',bestTag:'분류명','sdk.Score':'검사 점수','sdk.BestTag.Name':'분류명','sdk.BestTag.Score':'분류 점수','sdk.Tags.Score':'분류별 점수','sdk.Scores':'클래스별 점수','sdk.ROI':'검사 영역','sdk.Marking.Duration':'처리시간 (SDK)','sdk.Regions.Area':'결함 면적','sdk.Features.Position':'검출 위치'};
+// Log keys identify a pipeline stage, not the SDK tool type.
+function obMetricHelp(field,entry) {
+  const help=metricHelp(field);
+  return help && entry?.kind ? entry.kind+' 단계 · '+help : help;
+}
 function obFieldLabel(f) {return obLabels[f]||f.replace(/^sdk\./,'');}
 function obFields(entry,mode) {
   const keys=entry?.metrics||[];
@@ -86,7 +103,7 @@ function obDetail(g,entry,fields,host,canPreview) {
     <div class="ob-path">${e(g.path||obName(g))}</div>
     <small>Cell ID ${e(g.cell||'—')} · ${g.parts.length}개 처리 행 · ${e([...new Set(g.parts.map(p=>p.position))].join(', '))}</small>
     <div class="ob-preview"></div>
-    <div class="ob-pairs">${fields.map(k=>`<div><span>${e(obFieldLabel(k))}</span><b>${e(obFmt(obField(g,entry,k)).slice(0,220))}</b></div>`).join('')}</div>
+    <div class="ob-pairs">${fields.map(k=>`<div><span data-vq-tooltip="${e(obMetricHelp(k,entry))}">${e(obFieldLabel(k))}</span><b>${e(obFmt(obField(g,entry,k)).slice(0,220))}</b></div>`).join('')}</div>
     <h4>원본 판정 경로</h4>${toolRows.map(([name,result,score,pos])=>`<div class="ob-line"><span>${e(pos)} · ${e(name)}</span><b>${e(result)}　${obNum(score)}</b></div>`).join('')||'<small>판정 Tool 없음</small>'}
     ${errors.length?'<p role="alert">'+e(errors.map(x=>x.key+' '+x.code).join(' · '))+'</p>':''}
     <details><summary>원본 / Crop 경로와 SDK 값</summary><pre></pre></details>`;
@@ -135,13 +152,13 @@ function obExplore(host,groups,run,describe,compare,analysis) {
     const ng=groups.filter(g=>g.parts.some(p=>p.log&& !['OK','NO_REGION','NOT_APPLICABLE','NOT_SELECTED'].includes(p.log.status))).length;
     host.innerHTML=`<div class="ob-scope">${e(describe)} · 기록 주의 ${ng}장</div>
       <div class="ob-grid"><aside><strong>Tool 선택</strong>
-      ${catalog.map((x,i)=>`<button data-tool="${i}" aria-pressed="${x===chosen}" title="${e(x.id)}" style="padding-left:${10+Math.min(4,x.path.split('/').length-1)*12}px">${x.path.includes('/')?'↳ ':''}${e(x.path.split('/').pop())}${stage(x)?' · '+e(stage(x)):''}</button>`).join('')||'<small>검사 결과</small>'}
+      ${catalog.map((x,i)=>`<button data-tool="${i}" aria-pressed="${x===chosen}" data-vq-tooltip="${e(x.path)}${stage(x)?' · '+e(stage(x)):''} 툴의 기록과 분포를 확인합니다. 원본의 최종 판정은 바뀌지 않습니다." style="padding-left:${10+Math.min(4,x.path.split('/').length-1)*12}px">${x.path.includes('/')?'↳ ':''}${e(x.path.split('/').pop())}${stage(x)?' · '+e(stage(x)):''}</button>`).join('')||'<small>검사 결과</small>'}
       </aside><section><header><b>${e(chosen?chosen.path+(stage(chosen)?' · '+stage(chosen):''):run.mode)}</b><small>${e(run.mode)} · ${stats.total}장</small></header>
       ${chosen&&!chosen.base?'<small>SDK 기록 전용 · 툴 판정 연결 근거가 없어 가상 판정은 제공하지 않습니다.</small>':''}
       <div class="ob-kpi">${chosen?.base?obCard('툴 NG',toolStats.ng+'장','유효 '+(toolStats.ng+toolStats.ok)+'장'):''}
-      ${counts.length?obCard('검출 원본',counts.filter(n=>n>0).length+'장','유효 '+counts.length+'장')+obCard('검출 합계',counts.reduce((a,b)=>a+b,0)+'개','원본 수와 별도'):''}</div>
+      ${counts.length?obCard('관측값이 있는 원본',counts.filter(n=>n>0).length+'장','유효 '+counts.length+'장')+obCard('관측 합계',counts.reduce((a,b)=>a+b,0)+'개','원본 수와 별도'):''}</div>
       <details class="ob-fields"><summary>표시 항목 · ${visible.length}개 선택</summary><p>선택한 첫 항목으로 분포를 그립니다. ↑로 맨 앞으로 옮길 수 있습니다. 미기록 SDK 값은 다음 실행의 체인 설정에서 선택하세요.</p>
-      <div>${fields.map((f,i)=>`<label><input type="checkbox" data-field="${i}" ${visible.includes(f)?'checked':''}>${e(obFieldLabel(f))} <small>${e(f)}</small><button type="button" data-first="${i}" aria-label="${e(f)} 맨 앞으로">↑</button></label>`).join('')}</div>
+      <div>${fields.map((f,i)=>`<label data-vq-tooltip="${e(obMetricHelp(f,chosen))}"><input type="checkbox" data-field="${i}" ${visible.includes(f)?'checked':''}>${e(obFieldLabel(f))} <small>${e(f)}</small><button type="button" data-first="${i}" aria-label="${e(f)} 맨 앞으로">↑</button></label>`).join('')}</div>
       <button data-reset>추천 구성 복원</button><output></output></details>
       <h4>${e(obFieldLabel(metric||''))} 분포</h4>${chart}
       <div class="ob-line"><b>원본 목록</b><button data-all>분포 필터 해제</button></div><div class="ob-list"></div>

@@ -1,3 +1,4 @@
+import { metricHelp } from "../host/metric-help.js";
 import { agentFetch } from "../platform/agent.js";
 import { escapeHtml } from "../shared/format.js";
   const runtimeMetrics = { count:'검출 수', maxArea:'최대 면적', representativeScore:'대표 점수', maxScore:'최고 점수', meanScore:'평균 점수', bestTag:'분류명' };
@@ -125,7 +126,7 @@ import { escapeHtml } from "../shared/format.js";
         const name = metric.slice(4);
         const label = item.vpdlChain && metric==='bestTag' ? '최고 점수 분류명' : runtimeMetrics[metric] || sdkLabels[name] || name.split('.').pop();
         const prop = api[metric] || (name==='ROI'?'Pose + Size':name.replace(/^(Tags|Regions|Matches|Features)\./,'$1[].'));
-        return '<label><input type="checkbox" data-rl-field="'+esc(JSON.stringify({path:t.path,type:t.type,metric}))+'" '+(checked?'checked':'')+'> '+esc(label)+'<code>'+esc(prop)+'</code></label>';
+        return '<label data-vq-tooltip="'+esc(metricHelp(metric,t.type))+'"><input type="checkbox" data-rl-field="'+esc(JSON.stringify({path:t.path,type:t.type,metric}))+'" '+(checked?'checked':'')+'> '+esc(label)+'<code>'+esc(prop)+'</code></label>';
       };
       const raw = item.vpdlChain && fields.length ? sdkMetrics(t) : [];
       const primary = green ? ['sdk.BestTag.Name','sdk.BestTag.Score','sdk.ROI'] : ['count',blue?'sdk.Features.Score':'sdk.Score','sdk.ROI'];
