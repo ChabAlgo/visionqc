@@ -14,6 +14,14 @@ import { workspaceTools } from "../workspace/catalog.js";
     const mode = state.simulationMode || 'integrated';
     const form = ensureSimulationForm();
     const active = simulationActivePositions(mode, form);
+    if (mode === 'vpdl') {
+      const key = active[0], p = form.positions[key];
+      if (!p) return '<p>설정에서 Position을 추가하세요.</p>';
+      return `<div class="vq-vpdl-paths"><label class="vq43-sim-compact-field"><span>Position</span><select data-vpdl-position>${simulationPositionDefs().map(d=>`<option value="${escapeHtml(d.key)}" ${key===d.key?'selected':''}>${escapeHtml(d.label)}</option>`).join('')}</select></label>
+        ${simPathField('position',key,'greenWorkspacePath','Workspace','Runtime Workspace (.vrws)','file','workspace')}
+        ${simPathField('position',key,'greenImageRoot','Image Folder','원본 이미지 폴더','folder','folder')}
+        ${workspaceSelectHtml(key,'green','greenStreamName',p.greenStreamName)}</div>`;
+    }
     const keywordMode = mode === 'green' ? !!form.green.keywordMode : mode === 'integrated' ? !!form.integrated.keywordMode : false;
     return simulationPositionDefs().map(({key,label}) => {
       const p = form.positions[key], enabled = active.includes(key);

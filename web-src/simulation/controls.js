@@ -318,7 +318,7 @@ import { agentFetch } from "../platform/agent.js";
   }
 
   function syncSimulationFallbackRows(rerender = true, suppliedForm = null) {
-    const form = suppliedForm || state.simulationForm || simulationDefaults();
+    const form = suppliedForm || (state.simulationMode === 'vpdl' ? state.vpdlForm : state.simulationForm) || simulationDefaults();
     form.blue = form.blue || simulationDefaults().blue;
     const existing = Array.isArray(form.blue.fallbacks) ? form.blue.fallbacks : [];
     const next = [];

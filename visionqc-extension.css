@@ -1154,3 +1154,29 @@ body.vq43-theme-light .vq-rc-err-line{color:#b91c1c}
 body.vq43-theme-light .vq-rc-checkbox{color:#1e293b}
 
 .vq-rl details{margin-top:8px}.vq-rl pre{white-space:pre-wrap;max-height:300px;overflow:auto}.vq-rl input[data-rl-run]{min-width:260px;max-width:100%}
+
+/* VPDL workspace graph */
+.vq43-sim-tabs{flex-wrap:wrap}
+.vq-vpdl-paths{display:grid;grid-template-columns:minmax(115px,1fr) minmax(200px,3fr);align-items:end;gap:12px;padding:12px}
+.vq-vpdl-paths .vq43-sim-path{min-width:0}
+.vq-vpdl-paths .vq43-sim-path:nth-child(3){grid-column:2}
+.vq-vpdl-paths label:last-child{grid-area:2/1}
+.vq-vpdl details,.vq-vpdl p{padding:10px;font-size:13px;line-height:1.55}
+.vq-vpdl ul{margin:0;padding:0 0 0 22px;list-style:none}
+.vq-vpdl li{position:relative;padding:10px 0 0 16px}
+.vq-vpdl li:before,.vq-vpdl li:after{position:absolute;content:"";left:0;border-color:#5983a9;border-style:solid;border-width:0}
+.vq-vpdl li:before{top:0;height:100%;border-left-width:2px}
+.vq-vpdl li:last-child:before{height:31px}
+.vq-vpdl li:after{top:30px;width:16px;border-top-width:2px}
+.vq-vpdl .vq-node{border:1px solid #496483;border-left:4px solid var(--node);border-radius:7px;padding:9px 12px}
+.vq-vpdl .red{--node:#ef5757}.vq-vpdl .green{--node:#19b981}.vq-vpdl .blue{--node:#409ffe}
+.vq-vpdl .vq-node header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:15px}
+.vq-vpdl .vq-node small{font-size:12px;opacity:.82}
+.vq-vpdl .vq-node>div{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
+.vq-vpdl .vq-node label{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:3px 7px;padding:6px 9px;border:1px solid #536680;border-radius:6px;cursor:pointer;font-size:13px}
+.vq-vpdl .vq-node label:has(:checked){background:#168bbb22;border-color:#239ddd}
+.vq-vpdl .vq-node input[type=checkbox]{grid-row:span 2;width:16px;height:16px;accent-color:#168cc2}
+.vq-vpdl .vq-node code{font-size:11px;opacity:.84;white-space:normal;overflow-wrap:anywhere}
+.vq-vpdl [data-rl-clear]{margin-top:12px}
+.vq-vpdl output{overflow-wrap:anywhere}
+@media(max-width:720px){.vq-vpdl-paths{display:flex;flex-direction:column;align-items:stretch}.vq-vpdl ul{padding-left:6px}}

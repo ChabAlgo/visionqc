@@ -80,7 +80,16 @@ import { $, escapeHtml, numberText } from "../shared/format.js";
         throw new Error('Agent의 Runtime 세션이 변경되었습니다. Runtime File Load를 다시 실행하세요.');
       }
       let logging;
-      try { logging = runtimeLogPlan(request, ensureSimulationForm()); }
+      try {
+        if (request.vpdlChain) {
+          const caps = await agentFetch('/api/status',{timeout:5000});
+          if (caps.vpdlChainVersion !== 1) throw Error('VPDL 체인을 지원하는 Local Agent로 업데이트한 후 다시 로드하세요.');
+          const info = targets[0].info;
+          if (!info.fingerprint || info.warnings?.length) throw Error(info.warnings?.join(' · ') || 'Workspace 식별 실패 · 다시 로드하세요.');
+          if (!request.green.tools.length) throw Error('선택한 Stream에 판정할 Green 또는 Red Tool이 없습니다.');
+        }
+        logging = state.simulationMode === 'green' ? [] : runtimeLogPlan(request, ensureSimulationForm());
+      }
       catch (error) {
         if (!error.storageUnavailable || !window.confirm(error.message+' 이번 실행은 추가 기록 없이 진행할까요?')) throw error;
         logging = [];
@@ -94,7 +103,7 @@ import { $, escapeHtml, numberText } from "../shared/format.js";
       }
       await refreshActualNgFolders(true, false);
       prepareLiveSimulationData(request);
-      appendSimulationLog({level:'START',message:`Simulation 시작 요청 · Mode=${request.mode} · Position=${request.positions.map(p=>p.displayName).join(', ')} · Batch=${request.mode==='blue'?request.blue.printEvery:request.green.printEvery}`});
+      appendSimulationLog({level:'START',message:`Simulation 시작 요청 · Mode=${request.vpdlChain?'VPDL':request.mode} · Position=${request.positions.map(p=>p.displayName).join(', ')} · Batch=${request.mode==='blue'?request.blue.printEvery:request.green.printEvery}`});
       state.simulationProgress = { ...state.simulationProgress, running:true, message:'Simulation 시작 요청 중...', error:'' };
       updateSimulationStatusDom();
       const data = await requestSimulationStart(request, String(state.simulationProgress?.simulationRunId || ''));
@@ -179,6 +188,7 @@ import { $, escapeHtml, numberText } from "../shared/format.js";
   }
 
   function simulationModeLabel(mode) {
+    if (mode === 'vpdl') return 'VPDL';
     if (mode === 'neurocle') return '뉴로클 시뮬레이션';
     if (mode === 'green') return 'Green Simulation';
     if (mode === 'blue') return 'Blue Crop';

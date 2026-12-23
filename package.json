@@ -1,7 +1,7 @@
 {
   "name": "visionqc-browser-regression",
   "private": true,
-  "version": "4.8.32",
+  "version": "4.8.33",
   "type": "module",
   "scripts": {
     "build:web": "node scripts/build-web.mjs",

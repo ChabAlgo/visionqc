@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.32-agent-v1.4.32",
-  "webVersion": "4.8.32",
-  "agentVersion": "1.4.32",
-  "minimumAgentVersion": "1.4.32",
+  "releaseTag": "visionqc-v4.8.33-agent-v1.4.33",
+  "webVersion": "4.8.33",
+  "agentVersion": "1.4.33",
+  "minimumAgentVersion": "1.4.33",
   "compatibility": {
-    "web": "4.8.32",
-    "agent": "1.4.32"
+    "web": "4.8.33",
+    "agent": "1.4.33"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.32.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.32.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.33.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.33.zip",
     "sha256": {
-      "agentInstaller": "7d35df6d0d7d013b6724ff35be4f3ab35881128a1f759b13cfb78d6a3d518156",
-      "offlinePackage": "f6eb8de54dbc589dcc763f2bdfba3258ad1c84c1e1d2465b053a6c331a6e6597"
+      "agentInstaller": "efd1942df4e46e2dbbb142abed0488b31fd8922f54dd9fe77e8a3ddad4935f00",
+      "offlinePackage": "8132db603f9e5fc3204621f5d4717850f2e924b19b84e3d45c1f68f3dc569e97"
     }
   },
-  "notes": "Cognex 하위 체인 실행과 툴별 기록 항목 선택, CSV·이력 저장 및 결과 비교를 지원합니다. Red 영역 목록이 누락되면 오류로 처리합니다."
+  "notes": "Simulation에 VPDL 탭을 추가했습니다. 기존 Green 설정과 분리해 전체 체인을 실행하고 각 툴에서 기록할 결과 API를 선택할 수 있습니다."
 }

@@ -1,6 +1,6 @@
 import { runtimeDesigner } from "../simulation/runtime-log.js";
 import {
-  ensureSimulationForm,
+  ensureSimulationForm, simulationActivePositions,
   isMultiFolderSelectionField,
   simulationFolderRoots,
   simulationPositionDefs,
@@ -17,6 +17,15 @@ import { escapeHtml } from "../shared/format.js";
     const progress = state.simulationWorkspaceLoadProgress || {completed:0,total:0};
     const buttonText = state.simulationWorkspaceLoading ? `Runtime 로드 중 ${progress.completed}/${progress.total}` : 'Runtime File Load';
     const loadButton = `<button id="vq43-runtime-file-load" class="vq43-btn vq43-btn-blue" data-vq-action="simulation-runtime-load" ${state.simulationWorkspaceLoading || state.simulationAgent.status !== 'connected' || state.simulationAgent.vpdlAvailable === false ? 'disabled' : ''}>${buttonText}</button>`;
+    if (state.simulationMode === 'vpdl') {
+      const p = form.positions[simulationActivePositions('vpdl',form)[0]];
+      const info = p?.greenWorkspaceInfo;
+      const stream = workspaceStreams(info).find(t => t.name === p?.greenStreamName);
+      const ready = revealStructure && info?.ok && stream && !state.simulationWorkspaceLoading;
+      const hint = state.simulationWorkspaceLoading ? '체인을 읽는 중…' : info?.error || 'Runtime File Load 후 연결 구조와 선택 가능한 API가 표시됩니다.';
+      return `<section class="vq43-sim-panel vq43-workspace-panel vq-vpdl"><div class="vq43-sim-panel-head"><div><strong>VPDL 체인 · 결과 API</strong><span>${escapeHtml(p?.displayName || '')} / ${escapeHtml(p?.greenStreamName || '')}</span></div>${loadButton}</div>
+        ${ready ? runtimeDesigner({path:p.greenWorkspacePath,info,vpdlChain:true},stream) : '<p>'+escapeHtml(hint)+'</p>'}</section>`;
+    }
     if (!revealStructure) {
       return `<section class="vq43-sim-panel vq43-workspace-panel collapsed"><div class="vq43-sim-panel-head"><div><strong>Workspace Runtime Structure</strong><span>Runtime File Load 완료 후 Position별 구조를 표시합니다.</span></div>${loadButton}</div></section>`;
     }
@@ -41,7 +50,7 @@ import { escapeHtml } from "../shared/format.js";
           const typeText = String(tool.type || '').toLowerCase();
           const color = typeText.includes('red') ? 'red' : typeText.includes('blue') ? 'blue' : typeText.includes('green') ? 'green' : item.kind;
           return `<span class="vq43-workspace-tool ${color}"><b>${escapeHtml(tool.type || 'Tool')}</b> ${escapeHtml(tool.name || '')}<small>${escapeHtml(meta.join(' · ') || '-')}</small></span>`;
-        }).join('') || '<em>Tool 없음</em>'}${runtimeDesigner(item, stream)}</div>`).join('');
+        }).join('') || '<em>Tool 없음</em>'}${state.simulationMode==='green'?'':runtimeDesigner(item,stream)}</div>`).join('');
         const badge = loading?.badge || (status === 'ok' ? 'READ OK' : status === 'error' ? 'READ ERROR' : 'LOAD WAIT');
         const content = loading
           ? `<p>${escapeHtml(loading.detail)}</p>`

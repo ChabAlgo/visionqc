@@ -259,7 +259,7 @@ namespace VpdlGreenHeatmapOverlay
                 var parents = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
                 Dictionary<string, Runtime.ITool> resolved = null;
                 List<Runtime.ITool> execution = null;
-                if (!config.OriginalExecution)
+                if (!config.OriginalExecution && (config.VpdlChain || !string.IsNullOrEmpty(config.RuntimeLogJson)))
                 {
                     var fields = binding == null ? new List<RuntimeLogField>() : binding.Fields("green", slot.Key);
                     execution = RuntimeLogCapture.ExecutionTools(stream, slot.DisplayName, GetDistinctToolNames(applicableTools), fields, out resolved, parents, optional,
@@ -268,7 +268,7 @@ namespace VpdlGreenHeatmapOverlay
                             if (!config.DisableTensorRt) return;
                             var policy = GreenRuntimePolicy.DisableTensorRt(target.ParametersBase);
                             Report(progress, "[COMPAT] " + slot.DisplayName + " / " + target.Name + " | " + policy + " (메모리에만 적용)");
-                        });
+                        }, config.VpdlChain);
                     if (execution.Count == applicableTools.Count && execution.All(t => resolved.ContainsKey(t.Name)) && resolved.Count == execution.Count)
                         execution = null; // Keep the original per-tool processing path for flat configurations.
                     else Report(progress, "[Chain] " + slot.DisplayName + " : " + string.Join(", ", execution.Select(t => t.Name)));

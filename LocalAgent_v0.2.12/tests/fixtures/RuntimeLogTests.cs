@@ -220,6 +220,16 @@ internal static class RuntimeLogTests
             Tool("ParentX", ToolType.Blue, Tool("LeafUnique", ToolType.RedStandard)), Tool("parentx", ToolType.Blue),
             Tool("Side", ToolType.GreenStandard), Tool("Dup", ToolType.RedStandard, Tool("Side2", ToolType.RedStandard)), Tool("Dup2", ToolType.RedStandard, Tool("side2", ToolType.RedStandard)) }));
         Dictionary<string, Runtime.ITool> decisions;
+        var chain = Fake.Of<Runtime.IStream>("Tools", Tools(new[] {
+            Tool("Locate", ToolType.Blue, Tool("Classify2", ToolType.GreenStandard, Tool("Analyze2", ToolType.RedStandard))),
+            Tool("Other", ToolType.Blue) }));
+        var all = RuntimeLogCapture.ExecutionTools(chain, "TAN", new[] { "Classify2", "Analyze2" },
+            new RuntimeLogField[0], out decisions, fullChain:true);
+        Check(all.Select(x => x.Name).SequenceEqual(new[] { "Analyze2", "Other" }), "VPDL executes every leaf without logging");
+        bool incomplete = false;
+        try { RuntimeLogCapture.ExecutionTools(chain, "TAN", new[] { "Classify2" }, new RuntimeLogField[0], out decisions, fullChain:true); }
+        catch (Exception e) { incomplete = e.Message.Contains("VPDL"); }
+        Check(incomplete, "VPDL rejects omitted decision");
         var ancestors = new Dictionary<string, string[]>();
         var leaves = RuntimeLogCapture.ExecutionTools(stream, "P", new[] { "Side", "Surface" },
             new[] { F("count","Blue","Loc"), F("bestTag","GreenStandard","Loc/Surface/Class") }, out decisions, ancestors);

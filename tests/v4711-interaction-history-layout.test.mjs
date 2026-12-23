@@ -54,7 +54,8 @@ test('dark calendar and VPDL Worker controls have explicit themed styles', () =>
 
 test('history stores mode workspace and web version and uses indexed window dedupe', () => {
   assert.ok(dto.includes('public string webVersion { get; set; }'));
-  assert.ok(js.includes("mode:state.simulationMode || 'integrated', webVersion:VERSION"));
+  assert.ok(js.includes("mode:vpdlChain ? 'green' : state.simulationMode || 'integrated', webVersion:VERSION"));
+  assert.ok(server.includes('Mode = request.vpdlChain ? "vpdl" : request.mode'));
   assert.ok(server.includes('WebVersion = request.webVersion ?? ""'));
   assert.ok(server.includes('WorkspacesByPosition = BuildHistoryWorkspaceMap(request)'));
   assert.ok(store.includes('ROW_NUMBER() OVER'));

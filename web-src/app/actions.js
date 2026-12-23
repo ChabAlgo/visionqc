@@ -115,7 +115,7 @@ import { downloadScoreFilterCsv } from "../analysis/scores.js";
     else if (action === 'simulation-mode') {
       if (state.simulationProgress?.running || state.simulationWorkspaceLoading || state.simulationStartPending || neuroclePicking || neurocleStatus?.busy) return showToast('검사·Runtime 로드 또는 파일 선택이 끝난 후 모드를 변경하세요.', true);
       const nextMode=control.dataset.vqMode;
-      if(!['integrated','green','blue','neurocle'].includes(nextMode))return;
+      if(!['integrated','green','blue','vpdl','neurocle'].includes(nextMode))return;
       state.simulationMode = nextMode;
       safeStorageSet('visionqc-simulation-engine',nextMode==='neurocle'?'neurocle':'vpdl');
       renderSimulationPreserveScroll();

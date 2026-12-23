@@ -42,6 +42,9 @@ test('Simulation shows SDK catalog, preserves field settings and compares two lo
   await page.goto('/index.html?vqDebug=1&browserRegression=1');
   await page.waitForFunction(() => window.__VISIONQC_DEBUG__?.analysisRestoreReady());
   await page.evaluate(() => window.__VISIONQC_DEBUG__.setPage('simulation'));
+  await page.locator('[data-vq-mode="green"]').click();
+  await expect(page.locator('[data-rl-key],#vq-rl-live')).toHaveCount(0);
+  await page.locator('[data-vq-mode="vpdl"]').click();
   await expect(page.locator('#vq-rl-live')).toHaveCount(1);
   await expect(page.locator('#vq-rl-sdk')).toHaveCount(1);
   await page.locator('[data-rc-panel] summary').click();
@@ -112,4 +115,39 @@ test('Stream reset preserves other workspaces with identical uppercase paths', a
     return keys.map(key=>JSON.parse(localStorage.getItem(key))?.fingerprint ?? null);
   });
   expect(remaining).toEqual([null,null,'2','3','4']);
+});
+
+test('VPDL isolates Green settings and displays the complete SDK tree', async ({page}) => {
+  await page.route('http://127.0.0.1:*/api/**', r=>r.fulfill({json:{ok:false}}));
+  await page.goto('/index.html?vqDebug=1&browserRegression=1');
+  await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());
+  await page.evaluate(()=>window.__VISIONQC_DEBUG__.setPage('simulation'));
+  const tab = mode => page.locator('[data-vq-mode="'+mode+'"]').click();
+  await tab('green');
+  const first = page.locator('[data-sim-tool-field="toolName"]').first();
+  await first.fill('Crack');
+  await first.blur();
+  await tab('vpdl');
+  await expect(page.locator('[data-sim-tool-field="toolName"]')).toHaveCount(0);
+  await expect(page.locator('input[data-sim-field="blueWorkspacePath"]')).toHaveCount(0);
+  await page.evaluate(async()=>{
+    const {runtimeDesigner,bindRuntimeDesigner}=await import('/web-src/simulation/runtime-log.js');
+    const tools = ['Analyze','Classify','Locate','Locate/Classify2','Locate/Classify2/Analyze2'].map((path,i)=>({
+      path,name:path.split('/').pop(),parentPath:path.split('/').slice(0,-1).join('/'),
+      type:['RedStandard','GreenStandard','Blue','GreenStandard','RedStandard'][i]
+    }));
+    const host=document.createElement('div');
+    host.id='tree-test';
+    host.innerHTML=runtimeDesigner({path:'W',info:{fingerprint:'test'}},{name:'S',tools});
+    if (host.innerText.includes('모든 분기') || host.textContent.includes('모든 분기')) throw Error('legacy mode incorrectly advertises full chain');
+    document.querySelector('#vq43-page .vq43-workspace-panel').replaceWith(host);
+  });
+  const tree=page.locator('#tree-test');
+  await expect(tree.locator('[data-rl-field]')).toHaveCount(19);
+  await expect(tree.locator('li li li header')).toContainText('Analyze2');
+  await tree.locator('li li li label').filter({hasText:'Regions.Count'}).click();
+  await expect(tree.locator(':checked')).toHaveCount(1);
+  await tab('green');
+  await expect(first).toHaveValue('Crack');
+  await expect(page.locator('#vq43-page [data-rl-field]')).toHaveCount(0);
 });

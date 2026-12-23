@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '4.8.32';
+  const VERSION = '4.8.33';
   const DEFAULT_POSITION_DEFS = [
     { key:'CA_TOP', name:'CA(TOP)' },
     { key:'AN_TOP', name:'AN(TOP)' },
@@ -27,9 +27,9 @@
   const NG_POSITION_PREFIX = 'ng-position:';
   const IMG_RE = /\.(png|jpe?g|bmp|gif|webp|tif?f)$/i;
   const LOCAL_AGENT_URL = 'http://127.0.0.1:17891';
-  const EXPECTED_AGENT_VERSION = '1.4.32';
-  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.32.exe';
-  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.32.zip';
+  const EXPECTED_AGENT_VERSION = '1.4.33';
+  const AGENT_INSTALLER_URL = './downloads/VisionQC_Agent_Installer_v1.4.33.exe';
+  const OFFLINE_PACKAGE_URL = './downloads/VisionQC_Offline_v4.8.33.zip';
   // SQLite에는 사용자가 명시적으로 남기려는 두 종류의 결과만 표시한다.
   // 이전 버전의 단발 검사(single-inspection) 이력은 보존하되 화면 집계에서는 제외한다.
   const PERSISTED_HISTORY_SOURCE_TYPES = ['simulation', 'csv-import', 'csv-file-stream'];
@@ -170,6 +170,7 @@
     simulationWorkspaceLoadProgress: { completed:0, total:0 },
     simulationEvents: null,
     simulationProgress: { running:false, processed:0, total:0, ok:0, ng:0, current:'-', message:'Ready', error:'' },
+    vpdlForm: safeJsonParse(safeStorageGet('visionqc-vpdl-form-v1'), {}),
     simulationForm: safeJsonParse(safeStorageGet(SIM_CONFIG_KEY) || safeStorageGet(SIM_LEGACY_CONFIG_KEY), {}),
     simulationLiveActive: false,
     simulationLiveRows: 0,
@@ -765,7 +766,7 @@
     else if (action === 'simulation-mode') {
       if (state.simulationProgress?.running || state.simulationWorkspaceLoading || state.simulationStartPending || neuroclePicking || neurocleStatus?.busy) return showToast('검사·Runtime 로드 또는 파일 선택이 끝난 후 모드를 변경하세요.', true);
       const nextMode=control.dataset.vqMode;
-      if(!['integrated','green','blue','neurocle'].includes(nextMode))return;
+      if(!['integrated','green','blue','vpdl','neurocle'].includes(nextMode))return;
       state.simulationMode = nextMode;
       safeStorageSet('visionqc-simulation-engine',nextMode==='neurocle'?'neurocle':'vpdl');
       renderSimulationPreserveScroll();
@@ -4309,7 +4310,8 @@
 
   function ensureSimulationForm() {
     const defaults = simulationDefaults();
-    const old = state.simulationForm && typeof state.simulationForm === 'object' ? state.simulationForm : {};
+    const formKey = state.simulationMode === 'vpdl' ? 'vpdlForm' : 'simulationForm';
+    const old = state[formKey] && typeof state[formKey] === 'object' ? state[formKey] : {};
     const form = old;
     form.outputRoot = typeof form.outputRoot === 'string' ? form.outputRoot : '';
     form.csvMaxRows = safePositiveInt(form.csvMaxRows,1000000,2147483647);
@@ -4407,11 +4409,15 @@
     renumberSimulationJudgements(form);
     if (!Array.isArray(form.blue.fallbacks)) form.blue.fallbacks = [];
     syncSimulationFallbackRows(false, form);
-    state.simulationForm = form;
+    state[formKey] = form;
     return form;
   }
 
   function simulationActivePositions(mode = state.simulationMode || 'integrated', form = ensureSimulationForm()) {
+    if (mode === 'vpdl') {
+      const keys = Object.keys(form.positions);
+      return keys.includes(form.vpdlPosition) ? [form.vpdlPosition] : keys.slice(0,1);
+    }
     const key = ['green','blue','integrated'].includes(mode) ? mode : 'integrated';
     const list = form.activePositionsByMode?.[key];
     return Array.isArray(list) ? list.filter(key => positionDefByKey(key)) : [];
@@ -4419,7 +4425,7 @@
 
   function persistSimulationForm() {
     const form = ensureSimulationForm();
-    safeStorageSet(SIM_CONFIG_KEY, JSON.stringify(form));
+    safeStorageSet(state.simulationMode === 'vpdl' ? 'visionqc-vpdl-form-v1' : SIM_CONFIG_KEY, JSON.stringify(form));
   }
 
   function simulationScopeObject(scope, key) {
@@ -4583,6 +4589,7 @@
       refreshSimulationOptionsOnly();
       refreshSimulationPositionListOnly();
     } else if (allowStructuralRender && scope === 'green' && field === 'originalProcess') refreshSimulationOptionsOnly();
+    else if (allowStructuralRender && field === 'greenStreamName' && state.simulationMode === 'vpdl') renderSimulationPreserveScroll();
     else if (allowStructuralRender && field === 'blueStreamName') refreshWorkspaceInspectionUi(key, 'blue');
     else if (allowStructuralRender && streamStructure) refreshAllToolNameValidation();
   }
@@ -4695,7 +4702,7 @@
     if (!page) return;
     page.classList.toggle('vq43-sim-running-lock', running);
     const selectors = [
-      '[data-sim-field]','[data-sim-active-position]','[data-sim-tool-index]',
+      '[data-vpdl-position]','[data-rl-field]','[data-rl-clear]','[data-sim-field]','[data-sim-active-position]','[data-sim-tool-index]',
       '[data-sim-judgement-index]','[data-sim-fallback-index]',
       '[data-vq-action="simulation-browse"]','[data-vq-action="simulation-add-position"]','[data-vq-action="simulation-remove-position"]',
       '[data-vq-action="simulation-save-defaults"]','[data-vq-action="simulation-restore-defaults"]',
@@ -5479,7 +5486,7 @@
   }
 
   function syncSimulationFallbackRows(rerender = true, suppliedForm = null) {
-    const form = suppliedForm || state.simulationForm || simulationDefaults();
+    const form = suppliedForm || (state.simulationMode === 'vpdl' ? state.vpdlForm : state.simulationForm) || simulationDefaults();
     form.blue = form.blue || simulationDefaults().blue;
     const existing = Array.isArray(form.blue.fallbacks) ? form.blue.fallbacks : [];
     const next = [];
@@ -5554,9 +5561,18 @@
     green.tools = (green.tools || []).map(tool => ({
       toolName:String(tool.toolName || ''), threshold:Number(tool.threshold), judgement:String(tool.judgement || '')
     }));
+    const vpdlChain = state.simulationMode === 'vpdl';
+    if (vpdlChain) {
+      const p = form.positions[simulationActivePositions('vpdl',form)[0]];
+      const stream = p?.greenWorkspaceInfo?.streams?.find(x => x.name === p.greenStreamName);
+      green.tools = (stream?.tools || []).filter(t => /^(green|red|anomalydetection$)/i.test(t.type))
+        .map(t => ({toolName:t.name, threshold:0, judgement:'NG'}));
+      green.judgements = [{priority:1,name:'ERROR'},{priority:2,name:'NG'}];
+    }
     return {
-      mode:state.simulationMode || 'integrated', webVersion:VERSION, agentAnalysis:state.simulationAgent.analysisApiVersion>=1, exclusionFolderNames:exclusionSettings().names, outputRoot:form.outputRoot, csvMaxRows:form.csvMaxRows, csvSplitByDate:form.csvSplitByDate, namingProfile:state.namingProfile,
-      parallelPositions:form.execution.parallelPositions !== false,
+      vpdlChain,
+      mode:vpdlChain ? 'green' : state.simulationMode || 'integrated', webVersion:VERSION, agentAnalysis:state.simulationAgent.analysisApiVersion>=1, exclusionFolderNames:exclusionSettings().names, outputRoot:form.outputRoot, csvMaxRows:form.csvMaxRows, csvSplitByDate:form.csvSplitByDate, namingProfile:state.namingProfile,
+      parallelPositions:!vpdlChain && form.execution.parallelPositions !== false,
       autoDistributeGpu:form.execution.autoDistributeGpu !== false,
       maxParallelPositions:Math.max(1, Math.min(10, Number(form.execution.maxParallelPositions || 10))),
       green, blue:cloneSimulation(form.blue), integrated:cloneSimulation(form.integrated),
@@ -5958,7 +5974,16 @@
         throw new Error('Agent의 Runtime 세션이 변경되었습니다. Runtime File Load를 다시 실행하세요.');
       }
       let logging;
-      try { logging = runtimeLogPlan(request, ensureSimulationForm()); }
+      try {
+        if (request.vpdlChain) {
+          const caps = await agentFetch('/api/status',{timeout:5000});
+          if (caps.vpdlChainVersion !== 1) throw Error('VPDL 체인을 지원하는 Local Agent로 업데이트한 후 다시 로드하세요.');
+          const info = targets[0].info;
+          if (!info.fingerprint || info.warnings?.length) throw Error(info.warnings?.join(' · ') || 'Workspace 식별 실패 · 다시 로드하세요.');
+          if (!request.green.tools.length) throw Error('선택한 Stream에 판정할 Green 또는 Red Tool이 없습니다.');
+        }
+        logging = state.simulationMode === 'green' ? [] : runtimeLogPlan(request, ensureSimulationForm());
+      }
       catch (error) {
         if (!error.storageUnavailable || !window.confirm(error.message+' 이번 실행은 추가 기록 없이 진행할까요?')) throw error;
         logging = [];
@@ -5972,7 +5997,7 @@
       }
       await refreshActualNgFolders(true, false);
       prepareLiveSimulationData(request);
-      appendSimulationLog({level:'START',message:`Simulation 시작 요청 · Mode=${request.mode} · Position=${request.positions.map(p=>p.displayName).join(', ')} · Batch=${request.mode==='blue'?request.blue.printEvery:request.green.printEvery}`});
+      appendSimulationLog({level:'START',message:`Simulation 시작 요청 · Mode=${request.vpdlChain?'VPDL':request.mode} · Position=${request.positions.map(p=>p.displayName).join(', ')} · Batch=${request.mode==='blue'?request.blue.printEvery:request.green.printEvery}`});
       state.simulationProgress = { ...state.simulationProgress, running:true, message:'Simulation 시작 요청 중...', error:'' };
       updateSimulationStatusDom();
       const data = await requestSimulationStart(request, String(state.simulationProgress?.simulationRunId || ''));
@@ -6057,6 +6082,7 @@
   }
 
   function simulationModeLabel(mode) {
+    if (mode === 'vpdl') return 'VPDL';
     if (mode === 'neurocle') return '뉴로클 시뮬레이션';
     if (mode === 'green') return 'Green Simulation';
     if (mode === 'blue') return 'Blue Crop';
@@ -6114,7 +6140,7 @@
   }
 
   function requiredSimulationWorkspaceTargets(mode = state.simulationMode || 'integrated', form = ensureSimulationForm()) {
-    const kinds = mode === 'green' ? ['green'] : mode === 'blue' ? ['blue'] : ['green','blue'];
+    const kinds = mode === 'green' || mode === 'vpdl' ? ['green'] : mode === 'blue' ? ['blue'] : ['green','blue'];
     return simulationActivePositions(mode, form).flatMap((positionKey) => kinds.map((kind) => {
       const position = form.positions?.[positionKey] || {};
       return {
@@ -6168,6 +6194,10 @@
 
     try {
       const request = buildSimulationRequest();
+      if (request.vpdlChain) {
+        const caps = await agentFetch('/api/status', {timeout:5000});
+        if (caps.vpdlChainVersion !== 1) throw Error('VPDL 체인을 지원하는 Local Agent로 업데이트하세요.');
+      }
       const runtimeSignature = simulationRuntimeSignature(request);
       const data = await agentFetch('/api/runtime/preload', {
         method:'POST', body:request, timeout:RUNTIME_PRELOAD_TIMEOUT_MS,
@@ -6190,7 +6220,7 @@
         }
         setWorkspaceInspectStatus(item.positionKey, item.kind, info.path, 'success', '', false);
       });
-      const addedTools = syncDetectedGreenTools(ensureSimulationForm());
+      const addedTools = state.simulationMode === 'vpdl' ? [] : syncDetectedGreenTools(ensureSimulationForm());
       syncSimulationFallbackRows(false, ensureSimulationForm());
       state.simulationWorkspaceLoadProgress = { completed:items.length, total:targets.length };
       state.simulationRuntimeToken = String(data.token || '');
@@ -6468,6 +6498,15 @@
     const progress = state.simulationWorkspaceLoadProgress || {completed:0,total:0};
     const buttonText = state.simulationWorkspaceLoading ? `Runtime 로드 중 ${progress.completed}/${progress.total}` : 'Runtime File Load';
     const loadButton = `<button id="vq43-runtime-file-load" class="vq43-btn vq43-btn-blue" data-vq-action="simulation-runtime-load" ${state.simulationWorkspaceLoading || state.simulationAgent.status !== 'connected' || state.simulationAgent.vpdlAvailable === false ? 'disabled' : ''}>${buttonText}</button>`;
+    if (state.simulationMode === 'vpdl') {
+      const p = form.positions[simulationActivePositions('vpdl',form)[0]];
+      const info = p?.greenWorkspaceInfo;
+      const stream = workspaceStreams(info).find(t => t.name === p?.greenStreamName);
+      const ready = revealStructure && info?.ok && stream && !state.simulationWorkspaceLoading;
+      const hint = state.simulationWorkspaceLoading ? '체인을 읽는 중…' : info?.error || 'Runtime File Load 후 연결 구조와 선택 가능한 API가 표시됩니다.';
+      return `<section class="vq43-sim-panel vq43-workspace-panel vq-vpdl"><div class="vq43-sim-panel-head"><div><strong>VPDL 체인 · 결과 API</strong><span>${escapeHtml(p?.displayName || '')} / ${escapeHtml(p?.greenStreamName || '')}</span></div>${loadButton}</div>
+        ${ready ? runtimeDesigner({path:p.greenWorkspacePath,info,vpdlChain:true},stream) : '<p>'+escapeHtml(hint)+'</p>'}</section>`;
+    }
     if (!revealStructure) {
       return `<section class="vq43-sim-panel vq43-workspace-panel collapsed"><div class="vq43-sim-panel-head"><div><strong>Workspace Runtime Structure</strong><span>Runtime File Load 완료 후 Position별 구조를 표시합니다.</span></div>${loadButton}</div></section>`;
     }
@@ -6492,7 +6531,7 @@
           const typeText = String(tool.type || '').toLowerCase();
           const color = typeText.includes('red') ? 'red' : typeText.includes('blue') ? 'blue' : typeText.includes('green') ? 'green' : item.kind;
           return `<span class="vq43-workspace-tool ${color}"><b>${escapeHtml(tool.type || 'Tool')}</b> ${escapeHtml(tool.name || '')}<small>${escapeHtml(meta.join(' · ') || '-')}</small></span>`;
-        }).join('') || '<em>Tool 없음</em>'}${runtimeDesigner(item, stream)}</div>`).join('');
+        }).join('') || '<em>Tool 없음</em>'}${state.simulationMode==='green'?'':runtimeDesigner(item,stream)}</div>`).join('');
         const badge = loading?.badge || (status === 'ok' ? 'READ OK' : status === 'error' ? 'READ ERROR' : 'LOAD WAIT');
         const content = loading
           ? `<p>${escapeHtml(loading.detail)}</p>`
@@ -6528,6 +6567,14 @@
     const mode = state.simulationMode || 'integrated';
     const form = ensureSimulationForm();
     const active = simulationActivePositions(mode, form);
+    if (mode === 'vpdl') {
+      const key = active[0], p = form.positions[key];
+      if (!p) return '<p>설정에서 Position을 추가하세요.</p>';
+      return `<div class="vq-vpdl-paths"><label class="vq43-sim-compact-field"><span>Position</span><select data-vpdl-position>${simulationPositionDefs().map(d=>`<option value="${escapeHtml(d.key)}" ${key===d.key?'selected':''}>${escapeHtml(d.label)}</option>`).join('')}</select></label>
+        ${simPathField('position',key,'greenWorkspacePath','Workspace','Runtime Workspace (.vrws)','file','workspace')}
+        ${simPathField('position',key,'greenImageRoot','Image Folder','원본 이미지 폴더','folder','folder')}
+        ${workspaceSelectHtml(key,'green','greenStreamName',p.greenStreamName)}</div>`;
+    }
     const keywordMode = mode === 'green' ? !!form.green.keywordMode : mode === 'integrated' ? !!form.integrated.keywordMode : false;
     return simulationPositionDefs().map(({key,label}) => {
       const p = form.positions[key], enabled = active.includes(key);
@@ -6699,6 +6746,7 @@
   function simulationOptionsPanel() {
     const mode = state.simulationMode || 'integrated';
     let body = '';
+    if (mode === 'vpdl') return '<aside class="vq43-sim-options"><div class="vq43-sim-options-head"><strong>VPDL Runtime</strong></div>'+greenRuntimeOptions().replace('Green Runtime','VPDL Runtime')+'</aside>';
     if (mode === 'green') body = positionParallelOptions() + greenFilterOptions(false) + greenRuntimeOptions() + toolSettingsOptions() + judgementOptions();
     else if (mode === 'blue') body = positionParallelOptions() + blueRuntimeOptions() + blueCropOptions() + fallbackOptions();
     else body = positionParallelOptions() + greenFilterOptions(true) + greenRuntimeOptions(true) + toolSettingsOptions() + judgementOptions() + blueRuntimeOptions() + blueCropOptions() + fallbackOptions();
@@ -6835,7 +6883,7 @@
   }
 
   function simulationModeTabsHtml(mode) {
-    return `<div class="vq43-sim-tabs" aria-label="시뮬레이션 모드">${[['integrated','Integrated Simulation'],['green','Green Simulation'],['blue','Blue Crop'],['neurocle','뉴로클']].map(([key,label])=>`<button class="${mode===key?'active':''}" data-vq-action="simulation-mode" data-vq-mode="${key}" aria-pressed="${mode===key}" title="${key==='neurocle'?'뉴로클 전용 모델·이미지·Runtime 설정 화면':label+' 설정 화면'}">${label}</button>`).join('')}</div>`;
+    return `<div class="vq43-sim-tabs" aria-label="시뮬레이션 모드">${[['integrated','Integrated Simulation'],['green','Green Simulation'],['vpdl','VPDL'],['blue','Blue Crop'],['neurocle','뉴로클']].map(([key,label])=>`<button class="${mode===key?'active':''}" data-vq-action="simulation-mode" data-vq-mode="${key}" aria-pressed="${mode===key}" title="${key==='neurocle'?'뉴로클 전용 모델·이미지·Runtime 설정 화면':label+' 설정 화면'}">${label}</button>`).join('')}</div>`;
   }
 
   const NEUROCLE_CONFIG_KEY='visionqc-neurocle-config-v1';
@@ -7330,15 +7378,31 @@
     const stamp = item.info.fingerprint;
     const stale = profile && stamp !== profile.fingerprint;
     const esc = escapeHtml;
-    const rows = (stream.tools || []).map(t => {
+    const tools = stream.tools || [];
+    const paths = new Set(tools.map(t=>t.path));
+    if (paths.size !== tools.length || tools.some(t=>!t.path || (t.parentPath && (!paths.has(t.parentPath) || !t.path.startsWith(t.parentPath+'/')))))
+      return '<p role="alert">체인 경로가 중복되거나 상위 Tool을 찾을 수 없습니다.</p>';
+    const renderNode = t => {
       const fields = stamp && !item.info.warnings?.length ? runtimeToolMetrics(t) : [];
+      const green = /^green/i.test(t.type), blue = /^blue/i.test(t.type);
+      const score = green ? 'BestTag.Score' : blue ? 'Features[].Score' : 'Regions[].Score';
+      const api = {count:blue?'Features.Count':'Regions.Count',maxArea:'max(Regions[].Area)',representativeScore:'Region.Score @ max Area',
+        maxScore:'max('+score+')',meanScore:'avg('+score+')',bestTag:'BestTag.Name'};
       const options = fields.map(metric => {
         const checked = !stale && profile?.fields.some(f => f.path === t.path && f.type === t.type && f.metric === metric);
-        return '<label><input type="checkbox" data-rl-field="'+esc(JSON.stringify({path:t.path,type:t.type,metric}))+'" '+(checked?'checked':'')+'> '+runtimeMetrics[metric]+'</label>';
+        return '<label><input type="checkbox" data-rl-field="'+esc(JSON.stringify({path:t.path,type:t.type,metric}))+'" '+(checked?'checked':'')+'> '+runtimeMetrics[metric]+'<code>'+api[metric]+'</code></label>';
       }).join('');
-      return '<div class="vq-rl-row" style="padding-left:'+Math.min(96,16*(t.path||'').split('/').length)+'px"><strong>'+esc(t.path || t.name)+'</strong> · '+esc(t.type)+' '+esc(t.mode || '')+'<div>'+(options || '구조 조회 전용')+'</div></div>';
-    }).join('');
-    return '<details class="vq-rl" data-rl-key="'+esc(key)+'" data-rl-stamp="'+esc(stamp || '')+'"><summary>체인 · 결과 기록 설정'+(stale?' · 모델 변경, 재선택 필요':'')+'</summary><p>실험 기능 · Workspace와 Stream이 같은 Position에 공통 적용됩니다. 원본 한 행에 기본 열과 선택값을 기록합니다.</p>'+rows+'<button type="button" data-rl-clear>선택 초기화</button><output></output></details>';
+      const children = tools.filter(child => child.parentPath === t.path && t.path);
+      return `<li><section class="vq-node ${green?'green':blue?'blue':'red'}"><header><b>${esc(t.name || t.path)}</b><small>${esc(t.type)} · ${green?'IGreenView':blue?'IBlueView':'IRedView'}</small></header>
+        <div>${options || '기록할 수 있는 필드가 없습니다.'}</div></section>${children.length?'<ul>'+children.map(renderNode).join('')+'</ul>':''}</li>`;
+    };
+    const problem = item.info.warnings?.join(' · ') || (!stamp && 'Workspace 식별 정보가 없습니다.');
+    if (problem) return '<p role="alert">'+esc(problem)+' · Agent 업데이트 및 Runtime File Load가 필요합니다.</p>';
+    return `<details open class="vq-rl vq-vpdl" data-rl-key="${esc(key)}" data-rl-stamp="${esc(stamp)}"><summary>체인 · 결과 기록 설정 · ${tools.length} Tools</summary>
+      <p>${item.vpdlChain?'Input부터 연결된 모든 분기를 실행합니다. Green·Red는 판정에 사용합니다.':'현재 모드의 검사 설정에 따라 실행합니다.'} 체크한 결과만 기본 열에 추가하며 같은 Workspace와 Stream에 자동 저장됩니다.</p>
+      ${stale?'<p role="alert">모델이 변경되었습니다. 기록 항목을 다시 선택하세요.</p>':''}
+      <strong>Input</strong><ul>${tools.filter(t=>!t.parentPath).map(renderNode).join('')}</ul>
+      <button type="button" class="vq43-btn" data-rl-clear>선택 초기화</button> <output aria-live="polite">선택 ${stale?0:profile?.fields.length || 0}개</output></details>`;
   }
   function bindRuntimeDesigner(page) {
     if (page.dataset.rlBound) return;
@@ -7359,7 +7423,7 @@
       } catch { if (!clear) event.target.checked = !event.target.checked; panel.querySelector('output').textContent=clear?'초기화 실패 · 설정을 다시 확인하세요':'설정 저장 실패 · 기존 설정 유지'; return; }
       for (const other of page.querySelectorAll('[data-rl-key]')) if (other.dataset.rlKey === key) {
         for (const el of other.querySelectorAll('[data-rl-field]')) el.checked=fields.some(f => JSON.stringify(f) === el.dataset.rlField);
-        other.querySelector('output').textContent=fields.length?'추가 열 · '+fields.map(f=>f.path+' / '+runtimeMetrics[f.metric]).join(', '):'추가 기록 꺼짐';
+        other.querySelector('output').textContent=fields.length?'선택 '+fields.length+'개 · 자동 저장됨':'추가 기록 꺼짐';
       }
     }
     page.addEventListener('change',save);
@@ -9440,18 +9504,27 @@ function bindRuntimeComparison(root = document, options = {}) {
     const mode = state.simulationMode || 'integrated';
     const modeText = simulationModeLabel(mode);
     const s = state.simulationProgress || {};
-    const modeDescription = mode === 'integrated' ? 'Blue Crop → Green 검사를 사용자 PC VPDL Runtime에서 연속 실행합니다.' : mode === 'green' ? 'Green Tool 단독 시뮬레이션입니다.' : 'Blue Tool Locate 결과 기준 Crop 시뮬레이션입니다.';
+    const modeDescription = mode === 'vpdl' ? 'Workspace와 이미지 폴더를 선택하고 Runtime File Load를 누르세요. 선택한 Stream 전체를 실행합니다.' : mode === 'integrated' ? 'Blue Crop → Green 검사를 사용자 PC VPDL Runtime에서 연속 실행합니다.' : mode === 'green' ? 'Green Tool 단독 시뮬레이션입니다.' : 'Blue Tool Locate 결과 기준 Crop 시뮬레이션입니다.';
 
     page.innerHTML = `<div class="vq43-content vq43-sim-page">
       <div class="vq43-topline"><div><div class="vq43-eyebrow">VPDL Local Simulation · Web v${VERSION} · Agent v${EXPECTED_AGENT_VERSION}</div><h1 class="vq43-title">VPDL 시뮬레이션</h1><p class="vq43-subtitle">DL_Simulation v1.13의 Runtime/Tool/Filter/Crop/Fallback 설정을 Web GUI에서 제어합니다.</p></div><div class="vq43-top-actions">${simulationTopActionsHtml()}</div></div>
       ${simulationAgentCardHtml()}
       ${simulationModeTabsHtml(mode)}
-      <div class="vq43-sim-layout"><main class="vq43-sim-maincol"><section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>${modeText}</strong><span>${modeDescription}</span></div><span class="vq43-sim-local-badge">LOCAL PC</span></div>${simulationPositionToolbar()}<div class="vq43-sim-position-list">${simulationPositionRows()}</div></section>${simulationOutputPanel()}${runtimeMonitorPanel(state.simulationProgress || {},state.simulationAgent)}${simulationWorkspaceInspectorPanel()}${simulationStatusPanel()}${simulationExecutionLogPanel()}${renderRuntimeComparison()}</main>${simulationOptionsPanel()}</div>
+      <div class="vq43-sim-layout"><main class="vq43-sim-maincol"><section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>${modeText}</strong><span>${modeDescription}</span></div><span class="vq43-sim-local-badge">LOCAL PC</span></div>${mode==='vpdl'?'':simulationPositionToolbar()}<div class="vq43-sim-position-list">${simulationPositionRows()}</div></section>${simulationOutputPanel()}${mode!=='green'?runtimeMonitorPanel(state.simulationProgress || {},state.simulationAgent):''}${simulationWorkspaceInspectorPanel()}${simulationStatusPanel()}${simulationExecutionLogPanel()}${mode!=='green'?renderRuntimeComparison():''}</main>${simulationOptionsPanel()}</div>
       <div id="vq43-sim-preview-modal" class="vq43-sim-preview-modal"></div>
     </div>`;
+    const position = page.querySelector('[data-vpdl-position]');
+    if (position) position.onchange = () => {
+      if (state.simulationWorkspaceLoading || state.simulationStartPending || state.simulationProgress?.running) return;
+      form.vpdlPosition = position.value;
+      persistSimulationForm();
+      renderSimulationPreserveScroll();
+    };
     bindRuntimeDesigner(page);
-    bindRuntimeHistory(page);
-    bindRuntimeComparison(page);
+    if (mode !== 'green') {
+      bindRuntimeHistory(page);
+      bindRuntimeComparison(page);
+    }
   }
 
 

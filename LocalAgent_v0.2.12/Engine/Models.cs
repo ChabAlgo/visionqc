@@ -74,6 +74,7 @@ namespace VpdlGreenHeatmapOverlay
         public string OutputRoot { get; set; }
         public string ResultFileSuffix { get; set; }
         // Selected runtime logging (request runtimeLogJson). Empty keeps the legacy path unchanged.
+        public bool VpdlChain { get; set; }
         public string RuntimeLogJson { get; set; }
         public int CsvMaxRows { get; set; } = 1000000;
         public bool CsvSplitByDate { get; set; }

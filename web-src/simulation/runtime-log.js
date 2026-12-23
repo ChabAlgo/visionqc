@@ -80,15 +80,31 @@ import { escapeHtml } from "../shared/format.js";
     const stamp = item.info.fingerprint;
     const stale = profile && stamp !== profile.fingerprint;
     const esc = escapeHtml;
-    const rows = (stream.tools || []).map(t => {
+    const tools = stream.tools || [];
+    const paths = new Set(tools.map(t=>t.path));
+    if (paths.size !== tools.length || tools.some(t=>!t.path || (t.parentPath && (!paths.has(t.parentPath) || !t.path.startsWith(t.parentPath+'/')))))
+      return '<p role="alert">체인 경로가 중복되거나 상위 Tool을 찾을 수 없습니다.</p>';
+    const renderNode = t => {
       const fields = stamp && !item.info.warnings?.length ? runtimeToolMetrics(t) : [];
+      const green = /^green/i.test(t.type), blue = /^blue/i.test(t.type);
+      const score = green ? 'BestTag.Score' : blue ? 'Features[].Score' : 'Regions[].Score';
+      const api = {count:blue?'Features.Count':'Regions.Count',maxArea:'max(Regions[].Area)',representativeScore:'Region.Score @ max Area',
+        maxScore:'max('+score+')',meanScore:'avg('+score+')',bestTag:'BestTag.Name'};
       const options = fields.map(metric => {
         const checked = !stale && profile?.fields.some(f => f.path === t.path && f.type === t.type && f.metric === metric);
-        return '<label><input type="checkbox" data-rl-field="'+esc(JSON.stringify({path:t.path,type:t.type,metric}))+'" '+(checked?'checked':'')+'> '+runtimeMetrics[metric]+'</label>';
+        return '<label><input type="checkbox" data-rl-field="'+esc(JSON.stringify({path:t.path,type:t.type,metric}))+'" '+(checked?'checked':'')+'> '+runtimeMetrics[metric]+'<code>'+api[metric]+'</code></label>';
       }).join('');
-      return '<div class="vq-rl-row" style="padding-left:'+Math.min(96,16*(t.path||'').split('/').length)+'px"><strong>'+esc(t.path || t.name)+'</strong> · '+esc(t.type)+' '+esc(t.mode || '')+'<div>'+(options || '구조 조회 전용')+'</div></div>';
-    }).join('');
-    return '<details class="vq-rl" data-rl-key="'+esc(key)+'" data-rl-stamp="'+esc(stamp || '')+'"><summary>체인 · 결과 기록 설정'+(stale?' · 모델 변경, 재선택 필요':'')+'</summary><p>실험 기능 · Workspace와 Stream이 같은 Position에 공통 적용됩니다. 원본 한 행에 기본 열과 선택값을 기록합니다.</p>'+rows+'<button type="button" data-rl-clear>선택 초기화</button><output></output></details>';
+      const children = tools.filter(child => child.parentPath === t.path && t.path);
+      return `<li><section class="vq-node ${green?'green':blue?'blue':'red'}"><header><b>${esc(t.name || t.path)}</b><small>${esc(t.type)} · ${green?'IGreenView':blue?'IBlueView':'IRedView'}</small></header>
+        <div>${options || '기록할 수 있는 필드가 없습니다.'}</div></section>${children.length?'<ul>'+children.map(renderNode).join('')+'</ul>':''}</li>`;
+    };
+    const problem = item.info.warnings?.join(' · ') || (!stamp && 'Workspace 식별 정보가 없습니다.');
+    if (problem) return '<p role="alert">'+esc(problem)+' · Agent 업데이트 및 Runtime File Load가 필요합니다.</p>';
+    return `<details open class="vq-rl vq-vpdl" data-rl-key="${esc(key)}" data-rl-stamp="${esc(stamp)}"><summary>체인 · 결과 기록 설정 · ${tools.length} Tools</summary>
+      <p>${item.vpdlChain?'Input부터 연결된 모든 분기를 실행합니다. Green·Red는 판정에 사용합니다.':'현재 모드의 검사 설정에 따라 실행합니다.'} 체크한 결과만 기본 열에 추가하며 같은 Workspace와 Stream에 자동 저장됩니다.</p>
+      ${stale?'<p role="alert">모델이 변경되었습니다. 기록 항목을 다시 선택하세요.</p>':''}
+      <strong>Input</strong><ul>${tools.filter(t=>!t.parentPath).map(renderNode).join('')}</ul>
+      <button type="button" class="vq43-btn" data-rl-clear>선택 초기화</button> <output aria-live="polite">선택 ${stale?0:profile?.fields.length || 0}개</output></details>`;
   }
   function bindRuntimeDesigner(page) {
     if (page.dataset.rlBound) return;
@@ -109,7 +125,7 @@ import { escapeHtml } from "../shared/format.js";
       } catch { if (!clear) event.target.checked = !event.target.checked; panel.querySelector('output').textContent=clear?'초기화 실패 · 설정을 다시 확인하세요':'설정 저장 실패 · 기존 설정 유지'; return; }
       for (const other of page.querySelectorAll('[data-rl-key]')) if (other.dataset.rlKey === key) {
         for (const el of other.querySelectorAll('[data-rl-field]')) el.checked=fields.some(f => JSON.stringify(f) === el.dataset.rlField);
-        other.querySelector('output').textContent=fields.length?'추가 열 · '+fields.map(f=>f.path+' / '+runtimeMetrics[f.metric]).join(', '):'추가 기록 꺼짐';
+        other.querySelector('output').textContent=fields.length?'선택 '+fields.length+'개 · 자동 저장됨':'추가 기록 꺼짐';
       }
     }
     page.addEventListener('change',save);

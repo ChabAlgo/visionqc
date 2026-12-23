@@ -89,6 +89,7 @@ import { updateSimulationStatusDom } from "./execution.js";
   function simulationOptionsPanel() {
     const mode = state.simulationMode || 'integrated';
     let body = '';
+    if (mode === 'vpdl') return '<aside class="vq43-sim-options"><div class="vq43-sim-options-head"><strong>VPDL Runtime</strong></div>'+greenRuntimeOptions().replace('Green Runtime','VPDL Runtime')+'</aside>';
     if (mode === 'green') body = positionParallelOptions() + greenFilterOptions(false) + greenRuntimeOptions() + toolSettingsOptions() + judgementOptions();
     else if (mode === 'blue') body = positionParallelOptions() + blueRuntimeOptions() + blueCropOptions() + fallbackOptions();
     else body = positionParallelOptions() + greenFilterOptions(true) + greenRuntimeOptions(true) + toolSettingsOptions() + judgementOptions() + blueRuntimeOptions() + blueCropOptions() + fallbackOptions();
@@ -225,7 +226,7 @@ import { updateSimulationStatusDom } from "./execution.js";
   }
 
   function simulationModeTabsHtml(mode) {
-    return `<div class="vq43-sim-tabs" aria-label="시뮬레이션 모드">${[['integrated','Integrated Simulation'],['green','Green Simulation'],['blue','Blue Crop'],['neurocle','뉴로클']].map(([key,label])=>`<button class="${mode===key?'active':''}" data-vq-action="simulation-mode" data-vq-mode="${key}" aria-pressed="${mode===key}" title="${key==='neurocle'?'뉴로클 전용 모델·이미지·Runtime 설정 화면':label+' 설정 화면'}">${label}</button>`).join('')}</div>`;
+    return `<div class="vq43-sim-tabs" aria-label="시뮬레이션 모드">${[['integrated','Integrated Simulation'],['green','Green Simulation'],['vpdl','VPDL'],['blue','Blue Crop'],['neurocle','뉴로클']].map(([key,label])=>`<button class="${mode===key?'active':''}" data-vq-action="simulation-mode" data-vq-mode="${key}" aria-pressed="${mode===key}" title="${key==='neurocle'?'뉴로클 전용 모델·이미지·Runtime 설정 화면':label+' 설정 화면'}">${label}</button>`).join('')}</div>`;
   }
 
 export {

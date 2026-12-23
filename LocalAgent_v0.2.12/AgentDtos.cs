@@ -9,6 +9,7 @@ namespace VisionQC.LocalAgent
         public string mode { get; set; }
         public bool agentAnalysis { get; set; }
         public string webVersion { get; set; }
+        public bool vpdlChain { get; set; }
         public string runtimeLogJson { get; set; }
         public string outputRoot { get; set; }
         public List<string> exclusionFolderNames { get; set; } = new List<string> { "Delet" };

@@ -136,6 +136,7 @@ import {
     simulationWorkspaceLoadProgress: { completed:0, total:0 },
     simulationEvents: null,
     simulationProgress: { running:false, processed:0, total:0, ok:0, ng:0, current:'-', message:'Ready', error:'' },
+    vpdlForm: safeJsonParse(safeStorageGet('visionqc-vpdl-form-v1'), {}),
     simulationForm: safeJsonParse(safeStorageGet(SIM_CONFIG_KEY) || safeStorageGet(SIM_LEGACY_CONFIG_KEY), {}),
     simulationLiveActive: false,
     simulationLiveRows: 0,

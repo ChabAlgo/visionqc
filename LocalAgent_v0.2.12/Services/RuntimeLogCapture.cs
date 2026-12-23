@@ -47,7 +47,7 @@ namespace VisionQC.LocalAgent.Services
         // Processing a leaf creates its ancestors' markings, not the other way around.
         internal static List<Runtime.ITool> ExecutionTools(Runtime.IStream stream, string position,
             IEnumerable<string> configured, IEnumerable<RuntimeLogField> fields, out Dictionary<string, Runtime.ITool> decisions,
-            Dictionary<string, string[]> parents = null, List<Runtime.ITool> optional = null, Action<Runtime.ITool> configure = null)
+            Dictionary<string, string[]> parents = null, List<Runtime.ITool> optional = null, Action<Runtime.ITool> configure = null, bool fullChain = false)
         {
             var entries = new List<Entry>();
             foreach (Runtime.ITool root in stream.Tools) Collect(root, null, entries, position);
@@ -69,6 +69,12 @@ namespace VisionQC.LocalAgent.Services
                 }
                 requested.Add(matches[0]);
             }
+            if (fullChain)
+            {
+                var targets = entries.Where(e => RuntimeLogBinding.Family(e.Type) == "green" || RuntimeLogBinding.Family(e.Type) == "red");
+                if (requested.Count == 0 || !requested.SetEquals(targets))
+                    throw RuntimeLogBinding.Invalid("VPDL 판정 대상과 Stream이 일치하지 않습니다. 다시 로드하세요.");
+            }
             var required = new HashSet<Entry>(requested);
             var logged = new HashSet<Entry>();
             foreach (var field in fields)
@@ -83,7 +89,7 @@ namespace VisionQC.LocalAgent.Services
             var configuredTools = new HashSet<Entry>();
             foreach (var entry in entries)
             {
-                bool decision = required.Contains(entry) && !required.Any(other => HasAncestor(other, entry));
+                bool decision = fullChain ? entry.Leaf : required.Contains(entry) && !required.Any(other => HasAncestor(other, entry));
                 bool extra = entry.Leaf && logged.Any(e => entry == e || HasAncestor(entry, e));
                 if (!decision && !extra) continue;
                 for (var cursor = entry; cursor != null; cursor = cursor.Parent)

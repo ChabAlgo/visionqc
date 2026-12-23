@@ -21,7 +21,7 @@ test('daily NG chart reserves visual insets while retaining full-width hit targe
 
 test('Runtime load merges discovered top-level Green and Red tools into the request', () => {
   assert.match(js, /function syncDetectedGreenTools/);
-  assert.match(js, /const addedTools = syncDetectedGreenTools\(ensureSimulationForm\(\)\)/);
+  assert.match(js, /const addedTools = state\.simulationMode === 'vpdl' \? \[\] : syncDetectedGreenTools\(ensureSimulationForm\(\)\)/);
   assert.match(js, /\.filter\(tool => !String\(tool\.path \|\| ''\)\.includes\('\/'\)\)/);
 });
 

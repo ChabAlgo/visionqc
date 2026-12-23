@@ -11,9 +11,18 @@ import { positionDefByKey } from "../settings/positions.js";
     green.tools = (green.tools || []).map(tool => ({
       toolName:String(tool.toolName || ''), threshold:Number(tool.threshold), judgement:String(tool.judgement || '')
     }));
+    const vpdlChain = state.simulationMode === 'vpdl';
+    if (vpdlChain) {
+      const p = form.positions[simulationActivePositions('vpdl',form)[0]];
+      const stream = p?.greenWorkspaceInfo?.streams?.find(x => x.name === p.greenStreamName);
+      green.tools = (stream?.tools || []).filter(t => /^(green|red|anomalydetection$)/i.test(t.type))
+        .map(t => ({toolName:t.name, threshold:0, judgement:'NG'}));
+      green.judgements = [{priority:1,name:'ERROR'},{priority:2,name:'NG'}];
+    }
     return {
-      mode:state.simulationMode || 'integrated', webVersion:VERSION, agentAnalysis:state.simulationAgent.analysisApiVersion>=1, exclusionFolderNames:exclusionSettings().names, outputRoot:form.outputRoot, csvMaxRows:form.csvMaxRows, csvSplitByDate:form.csvSplitByDate, namingProfile:state.namingProfile,
-      parallelPositions:form.execution.parallelPositions !== false,
+      vpdlChain,
+      mode:vpdlChain ? 'green' : state.simulationMode || 'integrated', webVersion:VERSION, agentAnalysis:state.simulationAgent.analysisApiVersion>=1, exclusionFolderNames:exclusionSettings().names, outputRoot:form.outputRoot, csvMaxRows:form.csvMaxRows, csvSplitByDate:form.csvSplitByDate, namingProfile:state.namingProfile,
+      parallelPositions:!vpdlChain && form.execution.parallelPositions !== false,
       autoDistributeGpu:form.execution.autoDistributeGpu !== false,
       maxParallelPositions:Math.max(1, Math.min(10, Number(form.execution.maxParallelPositions || 10))),
       green, blue:cloneSimulation(form.blue), integrated:cloneSimulation(form.integrated),

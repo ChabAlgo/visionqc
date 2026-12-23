@@ -1,4 +1,9 @@
-# VisionQC 4.8.32 / Agent 1.4.32
+# VisionQC 4.8.33 / Agent 1.4.33
+
+## 4.8.33 / Agent 1.4.33 (2026-12-23)
+
+- Simulation에 VPDL 탭을 추가했습니다. 기존 Green 설정과 분리해 전체 체인을 실행하고 각 툴에서 기록할 결과 API를 선택할 수 있습니다.
+- Workspace 하위 Tool 조회 실패를 수정했습니다. Green은 누락된 Tool을 경고 후 제외하며 유효한 Tool이 없으면 중지합니다.
 
 ## 4.8.32 / Agent 1.4.32 (2026-12-23)
 

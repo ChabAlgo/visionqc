@@ -641,6 +641,7 @@ namespace VisionQC.LocalAgent
                 neurocle = _neurocle.Status(),
                 analysisApiVersion = 2,
                 runtimeLogVersion = 1,
+                vpdlChainVersion = 1,
                 runtimeToolTypes = Enum.GetNames(typeof(ViDi2.ToolType)).Where(x => x != "Unknown").ToArray(),
                 runtimeResults = new[] { typeof(ViDi2.IBlueView), typeof(ViDi2.IReadModelMatch), typeof(ViDi2.IRedView), typeof(ViDi2.IRegion), typeof(ViDi2.IGreenView) }
                     .Select(t => new { name = t.Name, fields = t.GetInterfaces().Concat(new[] { t }).SelectMany(i => i.GetProperties()).Select(f => f.Name).Distinct().ToArray() }).ToArray(),
@@ -1502,16 +1503,11 @@ namespace VisionQC.LocalAgent
             try { info.mode = Convert.ToString(((dynamic)tool).Mode); } catch { }
             output.Add(info);
 
-            // 일부 VPDL Tool은 Children 열거가 직접 interface 접근에서 예외를 낼 수 있어
-            // BeadGridInspector와 동일하게 dynamic + 개별 try/catch로 재귀 탐색한다.
+            // Runtime implementations may hide Children behind the SDK interface.
             try
             {
-                dynamic dyn = tool;
-                foreach (object childObj in dyn.Children)
-                {
-                    var child = childObj as ViDi2.ITool;
-                    if (child != null) CollectWorkspaceTool(child, toolPath, output, warnings);
-                }
+                foreach (ViDi2.ITool child in tool.Children)
+                    CollectWorkspaceTool(child, toolPath, output, warnings);
             }
             catch (SysException ex)
             {
@@ -1738,7 +1734,7 @@ namespace VisionQC.LocalAgent
                 {
                     _state = NewIdleState();
                     _state.running = true;
-                    _state.mode = (req.mode ?? "green").ToLowerInvariant();
+                    _state.mode = req.vpdlChain ? "vpdl" : (req.mode ?? "green").ToLowerInvariant();
                     _state.outputRoot = req.outputRoot;
                     _state.message = "Simulation 시작 준비 중...";
                 }
@@ -1883,7 +1879,7 @@ namespace VisionQC.LocalAgent
                         _state.ok = summary.TotalOkCount;
                         _state.ng = summary.TotalNgCount;
                         _state.resultCsv = summary.CsvPath;
-                        _state.message = "Green Simulation 완료";
+                        _state.message = req.vpdlChain ? "VPDL 검사 완료" : "Green Simulation 완료";
                     }
                 }
                 // Position children keep their manifest until the coordinator has merged every part.
@@ -2237,7 +2233,7 @@ namespace VisionQC.LocalAgent
                     _simulationHistorySession = _simulationStore.Start(new SqliteRunStore.RunStoreStart
                     {
                         SourceType = "simulation",
-                        Mode = request.mode ?? "green",
+                        Mode = request.vpdlChain ? "vpdl" : request.mode ?? "green",
                         SourceName = "VPDL Simulation",
                         AgentVersion = Program.AgentVersion,
                         WebVersion = request.webVersion ?? "",
@@ -2245,7 +2241,7 @@ namespace VisionQC.LocalAgent
                         ConfigJson = _json.Serialize(request),
                         NamingProfile = request.namingProfile,
                         NamingProfileJson = _json.Serialize(request.namingProfile ?? new NamingProfile()),
-                        WorkspaceType = (request.mode ?? "green").Trim().ToLowerInvariant(),
+                        WorkspaceType = request.vpdlChain ? "vpdl" : (request.mode ?? "green").Trim().ToLowerInvariant(),
                         WorkspacesByPosition = BuildHistoryWorkspaceMap(request)
                     });
                     _lastSimulationRunId = _simulationHistorySession.RunId;
@@ -2301,8 +2297,9 @@ namespace VisionQC.LocalAgent
                 string name = mode == "integrated"
                     ? string.Join(" + ", new[] { greenName, blueName }.Where(x => !string.IsNullOrWhiteSpace(x)))
                     : FirstNonEmpty(mode == "blue" ? blueName : greenName, greenName, blueName);
-                string key = mode + "|G:" + NormalizeHistoryWorkspacePath(greenPath) + "|B:" + NormalizeHistoryWorkspacePath(bluePath);
-                var value = new SqliteRunStore.HistoryWorkspaceValue { Type = mode, Name = name, Key = key };
+                string historyMode = request.vpdlChain ? "vpdl" : mode;
+                string key = historyMode + "|G:" + NormalizeHistoryWorkspacePath(greenPath) + "|B:" + NormalizeHistoryWorkspacePath(bluePath);
+                var value = new SqliteRunStore.HistoryWorkspaceValue { Type = historyMode, Name = name, Key = key };
                 string displayName = FirstNonEmpty(position.displayName, position.key);
                 if (!string.IsNullOrWhiteSpace(displayName)) result[displayName] = value;
                 if (!string.IsNullOrWhiteSpace(position.key)) result[position.key] = value;
@@ -2554,7 +2551,7 @@ namespace VisionQC.LocalAgent
             AgentIntegratedOptions iopt = GetIntegratedOptions(req);
             var judgementList = BuildJudgements(opt);
             var tools = BuildTools(opt);
-            string workspaceType = (req.mode ?? (integrated ? "integrated" : "green")).Trim().ToLowerInvariant();
+            string workspaceType = req.vpdlChain ? "vpdl" : (req.mode ?? (integrated ? "integrated" : "green")).Trim().ToLowerInvariant();
             var historyWorkspaces = BuildHistoryWorkspaceMap(req);
             var enabledKeysForTools = EnabledPositions(req).Select(p => p.key).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             foreach (var tool in tools)
@@ -2565,6 +2562,7 @@ namespace VisionQC.LocalAgent
             var cfg = new AppConfig
             {
                 RuntimeLogJson = req.runtimeLogJson,
+                VpdlChain = req.vpdlChain,
                 WorkspaceType = workspaceType,
                 OutputRoot = outputRoot,
                 ExclusionFolderNames = req.exclusionFolderNames,
@@ -2700,6 +2698,8 @@ namespace VisionQC.LocalAgent
             AgentBlueOptions b = GetBlueOptions(req);
             AgentIntegratedOptions i = GetIntegratedOptions(req);
 
+            if (req.vpdlChain && (mode != "green" || positions.Count != 1 || g.originalProcess || req.parallelPositions))
+                return "VPDL 체인은 단일 Position의 기본 Runtime에서 실행하세요.";
             List<string> greenKeywordRoots = GetGreenKeywordImageRoots(g);
             List<string> integratedKeywordRoots = GetIntegratedKeywordImageRoots(i);
             if ((mode == "green" && g.keywordMode) && (greenKeywordRoots.Count == 0 || greenKeywordRoots.Any(root => !Directory.Exists(root))))

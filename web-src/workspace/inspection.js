@@ -76,7 +76,7 @@ import { clearSimulationRuntimeReadiness } from "../simulation/run.js";
   }
 
   function requiredSimulationWorkspaceTargets(mode = state.simulationMode || 'integrated', form = ensureSimulationForm()) {
-    const kinds = mode === 'green' ? ['green'] : mode === 'blue' ? ['blue'] : ['green','blue'];
+    const kinds = mode === 'green' || mode === 'vpdl' ? ['green'] : mode === 'blue' ? ['blue'] : ['green','blue'];
     return simulationActivePositions(mode, form).flatMap((positionKey) => kinds.map((kind) => {
       const position = form.positions?.[positionKey] || {};
       return {
@@ -130,6 +130,10 @@ import { clearSimulationRuntimeReadiness } from "../simulation/run.js";
 
     try {
       const request = buildSimulationRequest();
+      if (request.vpdlChain) {
+        const caps = await agentFetch('/api/status', {timeout:5000});
+        if (caps.vpdlChainVersion !== 1) throw Error('VPDL 체인을 지원하는 Local Agent로 업데이트하세요.');
+      }
       const runtimeSignature = simulationRuntimeSignature(request);
       const data = await agentFetch('/api/runtime/preload', {
         method:'POST', body:request, timeout:RUNTIME_PRELOAD_TIMEOUT_MS,
@@ -152,7 +156,7 @@ import { clearSimulationRuntimeReadiness } from "../simulation/run.js";
         }
         setWorkspaceInspectStatus(item.positionKey, item.kind, info.path, 'success', '', false);
       });
-      const addedTools = syncDetectedGreenTools(ensureSimulationForm());
+      const addedTools = state.simulationMode === 'vpdl' ? [] : syncDetectedGreenTools(ensureSimulationForm());
       syncSimulationFallbackRows(false, ensureSimulationForm());
       state.simulationWorkspaceLoadProgress = { completed:items.length, total:targets.length };
       state.simulationRuntimeToken = String(data.token || '');

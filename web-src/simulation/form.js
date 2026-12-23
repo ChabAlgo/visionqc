@@ -152,7 +152,8 @@ import { refreshWorkspaceInspectionUi } from "../workspace/panel.js";
 
   function ensureSimulationForm() {
     const defaults = simulationDefaults();
-    const old = state.simulationForm && typeof state.simulationForm === 'object' ? state.simulationForm : {};
+    const formKey = state.simulationMode === 'vpdl' ? 'vpdlForm' : 'simulationForm';
+    const old = state[formKey] && typeof state[formKey] === 'object' ? state[formKey] : {};
     const form = old;
     form.outputRoot = typeof form.outputRoot === 'string' ? form.outputRoot : '';
     form.csvMaxRows = safePositiveInt(form.csvMaxRows,1000000,2147483647);
@@ -250,11 +251,15 @@ import { refreshWorkspaceInspectionUi } from "../workspace/panel.js";
     renumberSimulationJudgements(form);
     if (!Array.isArray(form.blue.fallbacks)) form.blue.fallbacks = [];
     syncSimulationFallbackRows(false, form);
-    state.simulationForm = form;
+    state[formKey] = form;
     return form;
   }
 
   function simulationActivePositions(mode = state.simulationMode || 'integrated', form = ensureSimulationForm()) {
+    if (mode === 'vpdl') {
+      const keys = Object.keys(form.positions);
+      return keys.includes(form.vpdlPosition) ? [form.vpdlPosition] : keys.slice(0,1);
+    }
     const key = ['green','blue','integrated'].includes(mode) ? mode : 'integrated';
     const list = form.activePositionsByMode?.[key];
     return Array.isArray(list) ? list.filter(key => positionDefByKey(key)) : [];
@@ -262,7 +267,7 @@ import { refreshWorkspaceInspectionUi } from "../workspace/panel.js";
 
   function persistSimulationForm() {
     const form = ensureSimulationForm();
-    safeStorageSet(SIM_CONFIG_KEY, JSON.stringify(form));
+    safeStorageSet(state.simulationMode === 'vpdl' ? 'visionqc-vpdl-form-v1' : SIM_CONFIG_KEY, JSON.stringify(form));
   }
 
   function simulationScopeObject(scope, key) {
@@ -426,6 +431,7 @@ import { refreshWorkspaceInspectionUi } from "../workspace/panel.js";
       refreshSimulationOptionsOnly();
       refreshSimulationPositionListOnly();
     } else if (allowStructuralRender && scope === 'green' && field === 'originalProcess') refreshSimulationOptionsOnly();
+    else if (allowStructuralRender && field === 'greenStreamName' && state.simulationMode === 'vpdl') renderSimulationPreserveScroll();
     else if (allowStructuralRender && field === 'blueStreamName') refreshWorkspaceInspectionUi(key, 'blue');
     else if (allowStructuralRender && streamStructure) refreshAllToolNameValidation();
   }
@@ -538,7 +544,7 @@ import { refreshWorkspaceInspectionUi } from "../workspace/panel.js";
     if (!page) return;
     page.classList.toggle('vq43-sim-running-lock', running);
     const selectors = [
-      '[data-sim-field]','[data-sim-active-position]','[data-sim-tool-index]',
+      '[data-vpdl-position]','[data-rl-field]','[data-rl-clear]','[data-sim-field]','[data-sim-active-position]','[data-sim-tool-index]',
       '[data-sim-judgement-index]','[data-sim-fallback-index]',
       '[data-vq-action="simulation-browse"]','[data-vq-action="simulation-add-position"]','[data-vq-action="simulation-remove-position"]',
       '[data-vq-action="simulation-save-defaults"]','[data-vq-action="simulation-restore-defaults"]',
