@@ -1,3 +1,4 @@
+import { mountOriginalBoard } from "./original-board.js";
 import { state } from "../app/state.js";
 import {
   $,
@@ -18,6 +19,13 @@ import { aggregateRows, applyThresholdSimulation } from "../analysis/model.js";
 import { EXPECTED_AGENT_VERSION } from "../app/config.js";
 import { historyDateBars } from "../history/browser.js";
   function renderDashboard() {
+    const page=$('#vq43-page');
+    const board=page.querySelector('.ob-board');
+    renderLegacyOverview();
+    if (board && board.dataset.mode===state.simulationMode && board.dataset.run===(state.simulationProgress?.simulationRunId||'') && !board.querySelector('[data-source]')?.value.includes('local')) page.prepend(board);
+    else mountOriginalBoard(page);
+  }
+  function renderLegacyOverview() {
     const model = state.dashboardModel || state.model;
     const persistedHistory = mainHistoryDashboardPanel();
     if (!analysisRecordCount(model)) {

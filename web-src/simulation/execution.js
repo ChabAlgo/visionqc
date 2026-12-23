@@ -96,12 +96,15 @@ import { $, escapeHtml, numberText } from "../shared/format.js";
       }
       if (logging.length) {
         const caps = await agentFetch('/api/status', {timeout:5000});
+        if (logging.some(s=>s.fields.some(f=>f.metric.startsWith('sdk.'))) && caps.sdkResultsVersion !== 1)
+          throw Error('SDK 원본 결과와 검사 영역을 지원하는 Agent로 업데이트하세요.');
         if (!caps?.ok || caps.runtimeLogVersion !== 1 || caps.instanceId !== state.simulationAgent.instanceId)
           throw Error('이 Agent는 선택 기록을 지원하지 않습니다. 설정을 초기화하거나 Agent를 확인하세요.');
         if (request.parallelPositions && request.positions.length > 1) throw Error('선택 기록은 Position 병렬 실행을 끄고 사용하세요.');
         request.runtimeLogJson = JSON.stringify(logging);
       }
       await refreshActualNgFolders(true, false);
+      document.querySelector('.vq-roi')?.resetResult?.();
       prepareLiveSimulationData(request);
       appendSimulationLog({level:'START',message:`Simulation 시작 요청 · Mode=${request.vpdlChain?'VPDL':request.mode} · Position=${request.positions.map(p=>p.displayName).join(', ')} · Batch=${request.mode==='blue'?request.blue.printEvery:request.green.printEvery}`});
       state.simulationProgress = { ...state.simulationProgress, running:true, message:'Simulation 시작 요청 중...', error:'' };

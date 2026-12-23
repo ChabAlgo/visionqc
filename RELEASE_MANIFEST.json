@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.33-agent-v1.4.33",
-  "webVersion": "4.8.33",
-  "agentVersion": "1.4.33",
-  "minimumAgentVersion": "1.4.33",
+  "releaseTag": "visionqc-v4.8.34-agent-v1.4.34",
+  "webVersion": "4.8.34",
+  "agentVersion": "1.4.34",
+  "minimumAgentVersion": "1.4.34",
   "compatibility": {
-    "web": "4.8.33",
-    "agent": "1.4.33"
+    "web": "4.8.34",
+    "agent": "1.4.34"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.33.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.33.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.34.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.34.zip",
     "sha256": {
-      "agentInstaller": "efd1942df4e46e2dbbb142abed0488b31fd8922f54dd9fe77e8a3ddad4935f00",
-      "offlinePackage": "8132db603f9e5fc3204621f5d4717850f2e924b19b84e3d45c1f68f3dc569e97"
+      "agentInstaller": "7da22f89f76cb1887c6a7b642feaba88d4ed3d5626155458132cb2ab7a6fbc93",
+      "offlinePackage": "550d91a042cc0ba6064a6d9a8924cf22845f58e6a61e88b1b5c7e6b883b3c0ff"
     }
   },
-  "notes": "Simulation에 VPDL 탭을 추가했습니다. 기존 Green 설정과 분리해 전체 체인을 실행하고 각 툴에서 기록할 결과 API를 선택할 수 있습니다."
+  "notes": "원본 이미지 기준 대시보드에서 위치와 판정으로 검색하고 툴별 점수, 검출 수, 검사 영역을 확인할 수 있습니다."
 }

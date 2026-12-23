@@ -354,9 +354,43 @@ namespace VisionQC.LocalAgent
                     case "/api/history/export/start": result = _history.StartExport(request.Body); break;
                     case "/api/history/export/status": result = _history.ExportStatus(request.Body); break;
                     case "/api/history/export/cancel": result = _history.CancelExport(request.Body); break;
+                    case "/api/simulation/runtime-log":
+                        var selection = DeserializeDictionary(request.Body);
+                        lock (_historyWriteSync)
+                        {
+                            string latest = GetString(selection, "runId", "");
+                            int offset = GetInt(selection, "offset", 0);
+                            if (String.IsNullOrEmpty(latest) || latest != _lastSimulationRunId || _simulationHistorySession != null ||
+                                _simulationHistoryWriteFailed || offset < 0 || offset >= _runtimeLogRows ||
+                                (_simulationHistoryDecision != "saved" && _simulationHistoryDecision != "pending" && _simulationHistoryDecision != "declined"))
+                                throw new InvalidDataException("현재 완료된 검사 결과와 기록 항목을 확인하세요.");
+                            result = new { ok = true, runId = latest, total = _runtimeLogRows, row = _simulationStore.RuntimeRows(latest, offset, 1).Single() };
+                        }
+                        break;
                     case "/api/history/runtime-log":
                         var queryLog = DeserializeDictionary(request.Body);
                         result = new { ok = true, rows = _historyStore.RuntimeRows(GetString(queryLog, "runId", ""), GetInt(queryLog, "offset", 0)) };
+                        break;
+                    case "/api/dashboard/originals":
+                        var dashBody = DeserializeDictionary(request.Body);
+                        var dashSource = GetString(dashBody, "source", "");
+                        if (dashSource == "history") result = OriginalDashboard.Query(_historyStore.DatabasePath, request.Body, _historyStore.DatabasePath);
+                        else if (dashSource == "neurocle")
+                        {
+                            var current = _neurocle.DashboardSource();
+                            result = OriginalDashboard.Query(current.Item1, request.Body, _historyStore.DatabasePath, current.Item2);
+                        }
+                        else if (dashSource == "current")
+                        {
+                            string currentId;
+                            lock (_historyWriteSync)
+                            {
+                                currentId = _lastSimulationRunId;
+                                if (_simulationHistorySession != null) _simulationStore.Flush(_simulationHistorySession);
+                            }
+                            result = OriginalDashboard.Query(_simulationStore.DatabasePath, request.Body, _historyStore.DatabasePath, currentId ?? "");
+                        }
+                        else result = new { ok=true, runs=new object[0] };
                         break;
                     case "/api/history/search":
                         result = _history.Search(request.Body);
@@ -642,6 +676,7 @@ namespace VisionQC.LocalAgent
                 analysisApiVersion = 2,
                 runtimeLogVersion = 1,
                 vpdlChainVersion = 1,
+                sdkResultsVersion = 1,
                 runtimeToolTypes = Enum.GetNames(typeof(ViDi2.ToolType)).Where(x => x != "Unknown").ToArray(),
                 runtimeResults = new[] { typeof(ViDi2.IBlueView), typeof(ViDi2.IReadModelMatch), typeof(ViDi2.IRedView), typeof(ViDi2.IRegion), typeof(ViDi2.IGreenView) }
                     .Select(t => new { name = t.Name, fields = t.GetInterfaces().Concat(new[] { t }).SelectMany(i => i.GetProperties()).Select(f => f.Name).Distinct().ToArray() }).ToArray(),
@@ -1643,6 +1678,8 @@ namespace VisionQC.LocalAgent
             if (req.runtimeLogJson.Length > 65536) throw new InvalidDataException("기록 설정은 65,536자까지 허용됩니다.");
             if (!String.IsNullOrEmpty(req.parallelPositionKey) || (req.mode == "green" && GetGreenOptions(req).originalProcess))
                 throw new InvalidDataException("선택 기록은 단일 VPDL 실행에서만 지원됩니다. 원본 프로세스 옵션을 끄세요.");
+            if (!req.vpdlChain && RuntimeLogBinding.Parse(req.runtimeLogJson).Any(s => s.Fields.Any(f => f.Metric.StartsWith("sdk.", StringComparison.Ordinal))))
+                throw new InvalidDataException("SDK 원본 기록은 VPDL 모드에서만 지원합니다.");
             if (!RuntimeLogBinding.IsEnabled(req.runtimeLogJson)) { req.runtimeLogJson = null; return; }
             var list = _json.Deserialize<List<Dictionary<string,object>>>(req.runtimeLogJson);
             if (list == null || list.Count == 0 || list.Count > 100) throw new InvalidDataException("기록 설정 오류");

@@ -37,6 +37,8 @@ namespace VisionQC.LocalAgent.Services
         internal string[] Ancestors;
         internal string Family;
         internal string Trigger;
+        internal string[] Raw = new string[0];
+        internal bool RawOnly;
         internal bool NeedArea, NeedScore, NeedTag;
     }
 
@@ -145,7 +147,9 @@ namespace VisionQC.LocalAgent.Services
                 plans.Add(new RuntimeLogToolPlan { NodeKey = group.First().NodeKey, Path = entry.Path, Name = entry.Name,
                     Ancestors = ancestors.ToArray(), Family = family, Trigger = trigger,
                     NeedArea = family == "red" && metrics.Any(x => x == "maxArea" || x == "representativeScore"),
-                    NeedScore = metrics.Any(x => x != "count" && x != "maxArea"), NeedTag = metrics.Contains("bestTag") });
+                    Raw = metrics.Where(x => x.StartsWith("sdk.", StringComparison.Ordinal)).ToArray(),
+                    RawOnly = metrics.All(x => x.StartsWith("sdk.", StringComparison.Ordinal)),
+                    NeedScore = metrics.Any(x => !x.StartsWith("sdk.", StringComparison.Ordinal) && x != "count" && x != "maxArea"), NeedTag = metrics.Contains("bestTag") });
             }
             return plans;
         }
@@ -248,8 +252,39 @@ namespace VisionQC.LocalAgent.Services
             for (int v = 0; v < views.Count; v++)
             {
                 IView view = views[v];
-                if (view == null) return Failed("VIEW_NULL", "View " + (v + 1) + "이 비어 있습니다.");
-                if (view.ProcessingError != ViewError.None) return Failed("VIEW_ERROR", "View " + (v + 1) + ": " + view.ProcessingError);
+                string code = null, detail = null;
+                try
+                {
+                    if (view == null) code = "VIEW_NULL";
+                    else if (view.ProcessingError != ViewError.None) { code = "VIEW_ERROR"; detail = view.ProcessingError.ToString(); }
+                }
+                catch (System.Exception ex) { code = "READ_FAILED"; detail = ex.GetType().Name; }
+                if (code != null)
+                {
+                    result.Code = code;
+                    result.Detail = "View " + (v + 1) + ": " + (detail ?? code);
+                    if (plan.Raw.Length == 0) return Failed(code, result.Detail);
+                }
+                CaptureSdk(result, plan, marking, view, v + 1, code);
+            }
+            if (plan.RawOnly || result.Code != null) return result;
+            RuntimeLogCrop summary;
+            try { summary = ReadSummary(views, plan, result); }
+            catch (System.Exception ex) { summary = Failed("READ_FAILED", ex.GetType().Name); }
+            if (summary.State == RuntimeLogState.Failed && plan.Raw.Length > 0)
+            {
+                result.Code = summary.Code;
+                result.Detail = summary.Detail;
+                return result;
+            }
+            return summary;
+        }
+
+        private static RuntimeLogCrop ReadSummary(List<IView> views, RuntimeLogToolPlan plan, RuntimeLogCrop result)
+        {
+            for (int v = 0; v < views.Count; v++)
+            {
+                IView view = views[v];
                 if (plan.Family == "green")
                 {
                     var item = new RuntimeLogObservation { View = v + 1 };
@@ -296,6 +331,168 @@ namespace VisionQC.LocalAgent.Services
                 }
             }
             return result;
+        }
+
+        // Resolve only explicit SDK members. Never serialize live SDK graphs or image buffers.
+        private static object SdkValue(IMarking marking, IView view, string metric)
+        {
+            var red = view as IRedView;
+            var green = view as IGreenView;
+            var blue = view as IBlueView;
+            switch (metric)
+            {
+                case "sdk.ROI": return new { pose = Project(view.Pose), size = Project(view.Size), masked = view.HasMask };
+                case "sdk.Pose": return view.Pose;
+                case "sdk.Size": return view.Size;
+                case "sdk.RefPose": return view.RefPose;
+                case "sdk.ProcessingError": return view.ProcessingError;
+                case "sdk.HasMask": return view.HasMask;
+                case "sdk.Group": return view.Group;
+                case "sdk.InvalidMessage": return view.InvalidMessage ?? "";
+                case "sdk.IsLabeled": return view.IsLabeled;
+                case "sdk.Bookmark": return view.Bookmark;
+                case "sdk.Memo": return view.Memo;
+                case "sdk.Marking.Duration": return marking.Duration;
+                case "sdk.Marking.DurationProcessOnly": return marking.DurationProcessOnly;
+                case "sdk.Marking.DurationPostProcess": return marking.DurationPostProcess;
+                case "sdk.Marking.Processed": return marking.Processed;
+                case "sdk.Marking.Added": return marking.Added;
+                case "sdk.Marking.ToolName": return marking.ToolName;
+                case "sdk.Marking.ToolType": return marking.ToolType;
+                case "sdk.Marking.HasSets": return marking.HasSets;
+                case "sdk.Marking.HasProduct": return marking.HasProduct;
+                case "sdk.BestTag.Score": return green.BestTag.Score;
+                case "sdk.BestTag.Name": return green.BestTag.Name;
+                case "sdk.BestTag.Color": return green.BestTag.Color ?? "";
+                case "sdk.Tags.Name": return green.Tags.Select(x => Project(x.Name)).ToArray();
+                case "sdk.Tags.Score": return green.Tags.Select(x => Project(x.Score)).ToArray();
+                case "sdk.Tags.Color": return green.Tags.Select(x => x.Color ?? "").ToArray();
+                case "sdk.Threshold": return green.Threshold;
+                case "sdk.TagThresholds": return Map(green.TagThresholds);
+                case "sdk.Exclusive": return green.Exclusive;
+                case "sdk.Uncertainty": return green != null ? green.Uncertainty : red.Uncertainty;
+                case "sdk.OutlierScore": return green.OutlierScore;
+                case "sdk.Features.Score": return blue.Features.Select(x => Project(x.Score)).ToArray();
+                case "sdk.Features.Name": return blue.Features.Select(x => Project(x.Name)).ToArray();
+                case "sdk.Features.Id": return blue.Features.Select(x => Project(x.Id)).ToArray();
+                case "sdk.Features.Position": return blue.Features.Select(x => Project(x.Position)).ToArray();
+                case "sdk.Features.Angle": return blue.Features.Select(x => Project(x.Angle)).ToArray();
+                case "sdk.Features.Size": return blue.Features.Select(x => Project(x.Size)).ToArray();
+                case "sdk.Features.IsSelected": return blue.Features.Select(x => Project(x.IsSelected)).ToArray();
+                case "sdk.Features.Covers": return blue.Features.Select(x => Project(x.Covers != null)).ToArray();
+                case "sdk.Matches.Score": return blue.Matches.Select(x => Project(x.Score)).ToArray();
+                case "sdk.Matches.ModelName": return blue.Matches.Select(x => Project(x.ModelName)).ToArray();
+                case "sdk.Matches.Pose": return blue.Matches.Select(x => Project(x.Pose)).ToArray();
+                case "sdk.Matches.Position": return blue.Matches.Select(x => Project(x.Position)).ToArray();
+                case "sdk.Matches.Orientation": return blue.Matches.Select(x => Project(x.Orientation)).ToArray();
+                case "sdk.Matches.Scale": return blue.Matches.Select(x => Project(x.Scale)).ToArray();
+                case "sdk.Matches.AspectRatio": return blue.Matches.Select(x => Project(x.AspectRatio)).ToArray();
+                case "sdk.Matches.Shear": return blue.Matches.Select(x => Project(x.Shear)).ToArray();
+                case "sdk.Matches.FeatureString": return blue.Matches.Select(x => Project(x.FeatureString)).ToArray();
+                case "sdk.Matches.PrettifiedString": return blue.Matches.Select(x => Project(x.PrettifiedString)).ToArray();
+                case "sdk.Matches.Points": return blue.Matches.Select(x => Project(x.Points)).ToArray();
+                case "sdk.Matches.Features": return blue.Matches.Select(x => Project(x.Features.Select(y => y.Id.ToString()).ToArray())).ToArray();
+                case "sdk.Matches.IsSelected": return blue.Matches.Select(x => Project(x.IsSelected)).ToArray();
+                case "sdk.Matches.Covers": return blue.Matches.Select(x => Project(x.Covers != null)).ToArray();
+                case "sdk.OrientedFeatures": return blue.OrientedFeatures;
+                case "sdk.ScaledFeatures": return blue.ScaledFeatures;
+                case "sdk.AspectRatioFeatures": return blue.AspectRatioFeatures;
+                case "sdk.ShowFeatureChiclets": return blue.ShowFeatureChiclets;
+                case "sdk.ShowRectangularFeatures": return blue.ShowRectangularFeatures;
+                case "sdk.Score": return red.Score;
+                case "sdk.FilteredScore": return red.FilteredScore;
+                case "sdk.Scores": return Map(red.Scores);
+                case "sdk.FilteredScores": return Map(red.FilteredScores);
+                case "sdk.RegionThresholds": return Map(red.RegionThresholds);
+                case "sdk.Deviation": return red.Deviation;
+                case "sdk.HasHeatMap": return red.HasHeatMap;
+                case "sdk.ALEncoded": return red.ALEncoded;
+                case "sdk.Regions.Name": return red.Regions.Select(x => Project(x.Name)).ToArray();
+                case "sdk.Regions.Color": return red.Regions.Select(x => Project(x.Color)).ToArray();
+                case "sdk.Regions.Area": return red.Regions.Select(x => Project(x.Area)).ToArray();
+                case "sdk.Regions.Score": return red.Regions.Select(x => Project(x.Score)).ToArray();
+                case "sdk.Regions.Deviation": return red.Regions.Select(x => Project(x.Deviation)).ToArray();
+                case "sdk.Regions.Perimeter": return red.Regions.Select(x => Project(x.Perimeter)).ToArray();
+                case "sdk.Regions.Compactness": return red.Regions.Select(x => Project(x.Compactness)).ToArray();
+                case "sdk.Regions.Coverage": return red.Regions.Select(x => Project(x.Coverage)).ToArray();
+                case "sdk.Regions.Width": return red.Regions.Select(x => Project(x.Width)).ToArray();
+                case "sdk.Regions.Height": return red.Regions.Select(x => Project(x.Height)).ToArray();
+                case "sdk.Regions.Center": return red.Regions.Select(x => Project(x.Center)).ToArray();
+                case "sdk.Regions.Outer": return red.Regions.Select(x => Project(x.Outer)).ToArray();
+                case "sdk.Regions.Inners": return red.Regions.Select(x => Project(x.Inners)).ToArray();
+                case "sdk.Regions.IsSelected": return red.Regions.Select(x => Project(x.IsSelected)).ToArray();
+                case "sdk.Regions.Covers": return red.Regions.Select(x => Project(x.Covers.Count)).ToArray();
+                default: throw new System.InvalidOperationException(metric);
+            }
+        }
+
+        private static object Map(IEnumerable<KeyValuePair<string, double>> entries)
+        {
+            var map = new SortedDictionary<string, object>(StringComparer.Ordinal);
+            foreach (var entry in entries) map.Add(entry.Key, Project(entry.Value));
+            return map;
+        }
+
+        private static object Project(object value)
+        {
+            if (value == null) throw new System.InvalidOperationException("null");
+            if (value is double || value is float)
+            {
+                double number = Convert.ToDouble(value);
+                if (double.IsNaN(number) || double.IsInfinity(number)) throw new ArithmeticException();
+                return number == 0 ? 0d : number;
+            }
+            if (value is Matrix)
+            {
+                var m = (Matrix)value;
+                return new[] { Project(m.M11), Project(m.M12), Project(m.M21), Project(m.M22), Project(m.OffsetX), Project(m.OffsetY) };
+            }
+            if (value is Size)
+            {
+                var size = (Size)value;
+                return new[] { Project(size.Width), Project(size.Height) };
+            }
+            if (value is Point)
+            {
+                var p = (Point)value;
+                return new[] { Project(p.X), Project(p.Y) };
+            }
+            if (value is IEnumerable<Point>) return ((IEnumerable<Point>)value).Select(p => Project(p)).ToArray();
+            if (value is IEnumerable<IEnumerable<Point>>) return ((IEnumerable<IEnumerable<Point>>)value).Select(points => Project(points)).ToArray();
+            if (value is DateTime) return ((DateTime)value).ToString("O");
+            if (value is char || value is Enum) return value.ToString();
+            return value;
+        }
+
+        private static void CaptureSdk(RuntimeLogCrop result, RuntimeLogToolPlan plan, IMarking marking, IView view, int index, string code)
+        {
+            foreach (string key in plan.Raw)
+            {
+                object value = null;
+                // Marking metadata belongs to the tool, independently of individual Views.
+                if (key.StartsWith("sdk.Marking.", StringComparison.Ordinal))
+                {
+                    if (index > 1) continue;
+                    try { value = Project(SdkValue(marking, null, key)); }
+                    catch (System.Exception ex) { result.RawErrors[key] = ex.GetType().Name; }
+                    result.Raw.Add(key, new List<object> { value });
+                    continue;
+                }
+                string error = code;
+                if (code == null || (code == "VIEW_ERROR" && (key == "sdk.InvalidMessage" || key == "sdk.ProcessingError")))
+                {
+                    try { value = Project(SdkValue(marking, view, key)); error = null; }
+                    catch (System.Exception ex) { error = ex.GetType().Name; }
+                }
+                if (!result.Raw.ContainsKey(key)) result.Raw.Add(key, new List<object>());
+                result.Raw[key].Add(value);
+                if (error != null)
+                {
+                    string prior;
+                    result.RawErrors.TryGetValue(key, out prior);
+                    result.RawErrors[key] = prior + "View " + index + " · " + error + " ";
+                }
+            }
         }
 
         private static List<IView> Views<T>(IEnumerable<T> views) where T : class, IView { return views == null ? null : views.Select(x => (IView)x).ToList(); }

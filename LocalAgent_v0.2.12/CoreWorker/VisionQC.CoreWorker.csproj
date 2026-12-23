@@ -66,6 +66,7 @@
     <Compile Include="..\Services\ResultCsv.cs"><Link>Services\ResultCsv.cs</Link></Compile>
     <Compile Include="..\Services\PartitionedCsvWriter.cs"><Link>Services\PartitionedCsvWriter.cs</Link></Compile>
     <Compile Include="..\Persistence\SqliteRunStore.cs"><Link>Persistence\SqliteRunStore.cs</Link></Compile>
+    <Compile Include="..\Persistence\OriginalDashboard.cs"><Link>Persistence\OriginalDashboard.cs</Link></Compile>
     <Compile Include="..\Persistence\AnalysisProjection.cs"><Link>Persistence\AnalysisProjection.cs</Link></Compile>
   </ItemGroup>
   <ItemGroup><None Include="..\App.config"><Link>App.config</Link></None><EmbeddedResource Include="..\Services\NeurocleRunner.cs.txt"><WithCulture>false</WithCulture><LogicalName>VisionQC.NeurocleRunner.cs</LogicalName></EmbeddedResource></ItemGroup>

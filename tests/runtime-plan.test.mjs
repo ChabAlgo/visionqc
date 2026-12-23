@@ -31,3 +31,19 @@ test('missing metadata cannot silently bypass persisted profiles',()=>{
    assert.throws(()=>runtimeLogPlan({mode:'green',positions:[{key:'p',greenWorkspacePath:'a'}]},{positions:{p:{}}}),/Stream/);
  } finally { if(old) Object.defineProperty(globalThis,'localStorage',old); else delete globalThis.localStorage; }
 });
+
+test('VPDL SDK fields remain tool-specific and separate from integrated profiles', async () => {
+  const fields=[{path:'Inspect',type:'RedAnalyze',metric:'sdk.Score'}];
+  const read=key=>key.includes('vpdl:') ? {fields,fingerprint:'stamp'} : null;
+  assert.deepEqual(runtimeLogPlan(req,form,read),[]);
+  const chain={...req,vpdlChain:true};
+  assert.deepEqual(runtimeLogPlan(chain,form,read)[0].fields,fields);
+  fields[0].metric='sdk.Tags.Score';
+  assert.throws(()=>runtimeLogPlan(chain,form,read));
+});
+
+test('VPDL ROI maps four corners with scale, rotation and translation', async () => {
+  const {roiCorners}=await import('../web-src/simulation/runtime-log.js');
+  assert.deepEqual(roiCorners({pose:[0,2,-3,0,20,5],size:[4,3]}),[[20,5],[20,13],[11,13],[11,5]]);
+  for(const pose of [[1,0,0,0,0,0],[1,0,0,1,Infinity,0],[1,0,1]]) assert.throws(()=>roiCorners({pose,size:[1,1]}));
+});

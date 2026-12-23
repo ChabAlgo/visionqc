@@ -63,6 +63,8 @@ namespace VisionQC.LocalAgent
         public string error { get; set; }
         public string imagePath { get; set; }
         public string dataUrl { get; set; }
+        public int sourceWidth { get; set; }
+        public int sourceHeight { get; set; }
         public int width { get; set; }
         public int height { get; set; }
         public bool resized { get; set; }

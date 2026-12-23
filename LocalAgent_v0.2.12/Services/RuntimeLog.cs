@@ -70,8 +70,19 @@ namespace VisionQC.LocalAgent.Services
             return null;
         }
 
+        private static readonly HashSet<string> commonSdk = new HashSet<string>("ROI Pose Size RefPose ProcessingError HasMask Group InvalidMessage IsLabeled Bookmark Memo Marking.Duration Marking.DurationProcessOnly Marking.DurationPostProcess Marking.Processed Marking.Added Marking.ToolName Marking.ToolType Marking.HasSets Marking.HasProduct".Split(' '));
+        private static readonly HashSet<string> greenSdk = new HashSet<string>("BestTag.Score BestTag.Name BestTag.Color Tags.Name Tags.Score Tags.Color Threshold TagThresholds Exclusive Uncertainty OutlierScore".Split(' '));
+        private static readonly HashSet<string> blueSdk = new HashSet<string>("Features.Score Features.Name Features.Id Features.Position Features.Angle Features.Size Features.IsSelected Features.Covers Matches.Score Matches.ModelName Matches.Pose Matches.Position Matches.Orientation Matches.Scale Matches.AspectRatio Matches.Shear Matches.FeatureString Matches.PrettifiedString Matches.Points Matches.Features Matches.IsSelected Matches.Covers OrientedFeatures ScaledFeatures AspectRatioFeatures ShowFeatureChiclets ShowRectangularFeatures".Split(' '));
+        private static readonly HashSet<string> redSdk = new HashSet<string>("Score FilteredScore Scores FilteredScores RegionThresholds Deviation Uncertainty HasHeatMap ALEncoded Regions.Name Regions.Color Regions.Area Regions.Score Regions.Deviation Regions.Perimeter Regions.Compactness Regions.Coverage Regions.Width Regions.Height Regions.Center Regions.Outer Regions.Inners Regions.IsSelected Regions.Covers".Split(' '));
+
         internal static bool Supports(string family, string metric)
         {
+            if (metric.StartsWith("sdk.", StringComparison.Ordinal))
+            {
+                var name = metric.Substring(4);
+                return commonSdk.Contains(name) || (family == "red" && redSdk.Contains(name))
+                    || (family == "blue" && blueSdk.Contains(name)) || (family == "green" && greenSdk.Contains(name));
+            }
             if (family == "red") return metric != "bestTag" && Metrics.Contains(metric);
             if (family == "green") return metric != "maxArea" && Metrics.Contains(metric);
             if (family == "blue") return metric == "count" || metric == "maxScore" || metric == "meanScore";
@@ -104,7 +115,7 @@ namespace VisionQC.LocalAgent.Services
                     var item = rawField as Dictionary<string, object>;
                     if (item == null) throw Invalid(selection.Position + " fields 항목이 객체가 아닙니다.");
                     var field = new RuntimeLogField { Kind = selection.Kind, Path = Text(item, "path"), Type = Text(item, "type"), Metric = Text(item, "metric") };
-                    if (!Metrics.Contains(field.Metric)) throw Invalid("지원하지 않는 metric: " + field.Metric);
+                    if (!Metrics.Contains(field.Metric) && !field.Metric.StartsWith("sdk.", StringComparison.Ordinal)) throw Invalid("지원하지 않는 metric: " + field.Metric);
                     string family = Family(field.Type);
                     if (family == null) throw Invalid("지원하지 않는 Tool 유형: " + field.Path + " / " + field.Type);
                     if (!Supports(family, field.Metric)) throw Invalid(field.Type + " Tool은 " + field.Metric + " 기록을 지원하지 않습니다: " + field.Path);
@@ -220,12 +231,14 @@ namespace VisionQC.LocalAgent.Services
         public string Detail;
         public List<RuntimeLogObservation> Items = new List<RuntimeLogObservation>();
 
+        internal readonly SortedDictionary<string, List<object>> Raw = new SortedDictionary<string, List<object>>(StringComparer.Ordinal);
+        internal readonly SortedDictionary<string, string> RawErrors = new SortedDictionary<string, string>(StringComparer.Ordinal);
         internal string Canonical()
         {
             Func<double?, string> number = x => !x.HasValue ? "-" : double.IsNaN(x.Value) ? "NaN"
                 : BitConverter.DoubleToInt64Bits(x.Value == 0 ? 0.0 : x.Value).ToString("X16", CultureInfo.InvariantCulture);
             Func<string, string> text = x => x == null ? "-" : x.Length + ":" + x;
-            return State + "|" + text(Code) + "|" + string.Join("|", Items.OrderBy(x => x.View).ThenBy(x => x.Region)
+            return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new { Raw, RawErrors }) + "|" + State + "|" + text(Code) + "|" + string.Join("|", Items.OrderBy(x => x.View).ThenBy(x => x.Region)
                 .Select(x => string.Join(",", x.View, x.Region, number(x.Area), text(x.AreaError), number(x.Score), text(x.ScoreError), text(x.Tag), text(x.TagError))));
         }
     }
@@ -270,6 +283,9 @@ namespace VisionQC.LocalAgent.Services
             Action<string, string, int?, int?, int?> fail = (code, message, crop, view, region) =>
                 errors.Add(new RuntimeLogError { key = field.Key, code = code, message = message, crop = crop, view = view, region = region });
             var items = new List<KeyValuePair<int, RuntimeLogObservation>>();
+            bool sdk = field.Metric.StartsWith("sdk.", StringComparison.Ordinal);
+            var raw = new List<object>();
+            RuntimeLogError partial = null;
             bool observed = false;
             if (node == null || node.Crops.Count == 0) fail("NOT_RUN", "Tool 결과가 수집되지 않았습니다.", null, null, null);
             else
@@ -283,6 +299,17 @@ namespace VisionQC.LocalAgent.Services
                     if (crop.State == RuntimeLogState.Failed) { fail(crop.Code ?? "FAILED", crop.Detail, crop.Crop, null, null); continue; }
                     if (crop.State == RuntimeLogState.NotApplicable) continue;
                     observed = true;
+                    if (sdk)
+                    {
+                        List<object> values;
+                        string error;
+                        if (crop.RawErrors.TryGetValue(field.Metric, out error))
+                            partial = new RuntimeLogError { key = field.Key, code = "SDK_READ", message = error, crop = crop.Crop };
+                        if (!crop.Raw.TryGetValue(field.Metric, out values) || values.Count == 0) fail("SDK_MISSING", field.Metric, crop.Crop, null, null);
+                        else raw.AddRange(values);
+                        continue;
+                    }
+                    if (crop.Code != null) { fail(crop.Code, crop.Detail, crop.Crop, null, null); continue; }
                     var ordered = crop.Items.OrderBy(x => x.View).ThenBy(x => x.Region).ToList();
                     for (int i = 0; i < ordered.Count; i++)
                     {
@@ -293,7 +320,21 @@ namespace VisionQC.LocalAgent.Services
                 }
             }
             var result = new RuntimeLogValue { Observations = items.Count, NotApplicable = errors.Count == 0 && !observed };
-            if (errors.Count == 0 && observed)
+            if (errors.Count == 0 && observed && sdk)
+            {
+                result.Observations = raw.Count(x => x != null);
+                result.Error = partial;
+                if (partial != null && !field.Metric.StartsWith("sdk.Marking.", StringComparison.Ordinal)) partial.view = raw.IndexOf(null) + 1;
+                if (result.Observations == 0) return result;
+                object value = raw.Count == 1 ? raw[0] : raw.ToArray();
+                try
+                {
+                    result.Value = value is string || value is bool || value is double || value is int ? value
+                        : new JavaScriptSerializer { MaxJsonLength = 524288 }.Serialize(value);
+                }
+                catch (Exception) { fail("SDK_SIZE", field.Metric + " 직렬화 실패 또는 크기 초과", null, null, null); }
+            }
+            else if (errors.Count == 0 && observed)
             {
                 Func<bool, List<double>> read = area =>
                 {

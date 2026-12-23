@@ -44,6 +44,8 @@ namespace VisionQC.LocalAgent.Services
                         graphics.DrawImage(source, new Rectangle(0, 0, width, height));
                         SaveJpeg(preview, stream, 90L);
                         response.ok = true;
+                        response.sourceWidth = source.Width;
+                        response.sourceHeight = source.Height;
                         response.width = width;
                         response.height = height;
                         response.resized = scale < 1d;

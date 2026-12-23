@@ -213,6 +213,17 @@ namespace VisionQC.LocalAgent
                     case "/api/history/export/start": result = _history.StartExport(request.Body); break;
                     case "/api/history/export/status": result = _history.ExportStatus(request.Body); break;
                     case "/api/history/export/cancel": result = _history.CancelExport(request.Body); break;
+                    case "/api/dashboard/originals":
+                        var dashBody = DeserializeDictionary(request.Body);
+                        var dashSource = GetString(dashBody, "source", "");
+                        if (dashSource == "history") result = OriginalDashboard.Query(_historyStore.DatabasePath, request.Body, _historyStore.DatabasePath);
+                        else if (dashSource == "neurocle")
+                        {
+                            var current = _neurocle.DashboardSource();
+                            result = OriginalDashboard.Query(current.Item1, request.Body, _historyStore.DatabasePath, current.Item2);
+                        }
+                        else result = new { ok=true, runs=new object[0] };
+                        break;
                     case "/api/history/search": result = _history.Search(request.Body); break;
                     case "/api/history/import-file/start": result = _history.StartFileImport(request.Body); break;
                     case "/api/history/import-file/status": result = _history.FileImportStatus(request.Body); break;

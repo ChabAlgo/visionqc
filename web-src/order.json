@@ -19,6 +19,8 @@
   "analysis/model.js",
   "app/router.js",
   "dashboard/reports.js",
+  "dashboard/original-data.js",
+  "dashboard/original-board.js",
   "dashboard/overview.js",
   "shared/csv.js",
   "classification/workbook.js",

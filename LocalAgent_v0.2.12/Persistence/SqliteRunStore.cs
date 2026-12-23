@@ -95,14 +95,15 @@ SELECT @new,t.image_id,t.tool_name,t.result,t.score,t.overlay_path FROM analysis
             return rows;
         }
 
-        internal string[] RuntimeRows(string runId, int offset)
+        internal string[] RuntimeRows(string runId, int offset, int limit = 100)
         {
             EnsureSchema();
             using (var connection = new SQLiteConnection("Data Source=" + _databasePath + ";Version=3;Read Only=True;"))
             using (var command = connection.CreateCommand())
             {
                 connection.Open();
-                command.CommandText = "SELECT payload FROM runtime_log WHERE run_id=@id AND row_no>@offset ORDER BY row_no LIMIT 100";
+                command.CommandText = "SELECT payload FROM runtime_log WHERE run_id=@id AND row_no>@offset ORDER BY row_no LIMIT @limit";
+                Add(command, "@limit", limit);
                 Add(command, "@id", runId);
                 Add(command, "@offset", Math.Max(0, offset));
                 var result = new List<string>();

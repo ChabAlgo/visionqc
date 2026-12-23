@@ -106,6 +106,17 @@ namespace VpdlGreenHeatmapOverlay
             ".png", ".bmp", ".jpg", ".jpeg", ".tif", ".tiff"
         };
 
+        internal static LiveAnalysisRecord Unjudged(BlueCropConfig config, BlueWorkspaceSlotConfig slot, string path, BlueImageProcessResult result)
+        {
+            return new LiveAnalysisRecord {
+                FileName=Path.GetFileName(path), FullPath=path, ProcessingPath=result.OutputPath,
+                CellId=GreenOverlayProcessor.ExtractCellIdForExternalUse(config.NamingProfile,path),
+                Position=slot.DisplayName, TotalResult="UNKNOWN",
+                Judgement=result.Error ? "BLUE_ERROR" : result.SkippedExisting ? "SKIPPED_EXISTING" :
+                    result.UsedFallback ? "FALLBACK" : result.Saved ? "CROP_SAVED" : "NO_CROP"
+            };
+        }
+
         public static BlueProcessSummary Run(BlueCropConfig config, IProgress<ProcessProgress> progress, CancellationToken token)
         {
             return Run(config, null, false, progress, token);
@@ -207,6 +218,7 @@ namespace VpdlGreenHeatmapOverlay
                         }
                         progress?.Report(new ProcessProgress
                         {
+                            LiveRecord = Unjudged(config, slot, imagePath, result),
                             Message = string.Format("[Blue] 진행 {0}/{1} | 저장 {2} | Fallback {3} | Error {4}", processed, total, summary.SavedImages, summary.FallbackCount, summary.ErrorCount),
                             Processed = processed, Total = total, CurrentFile = imagePath
                         });
@@ -719,6 +731,7 @@ namespace VpdlGreenHeatmapOverlay
 
                         progress?.Report(new ProcessProgress
                         {
+                            LiveRecord = greenRecorded ? null : BlueCropProcessor.Unjudged(blueConfig, slot, imagePath, result),
                             Message = string.Format("[Integrated] 진행 {0}/{1} | Green OK={2}, NG={3}", processed, total, greenSession.TotalOkCount, greenSession.TotalNgCount),
                             Processed = processed, Total = total, OkCount = greenSession.TotalOkCount, NgCount = greenSession.TotalNgCount, CurrentFile = imagePath
                         });

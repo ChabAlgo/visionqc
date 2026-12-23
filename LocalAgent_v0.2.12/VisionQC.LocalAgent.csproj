@@ -88,6 +88,7 @@
     <Compile Include="Services\WorkspaceIdentity.cs" />
     <Compile Include="Services\OverlayGeometry.cs" />
     <Compile Include="Persistence\SqliteRunStore.cs" />
+    <Compile Include="Persistence\OriginalDashboard.cs" />
     <Compile Include="Persistence\AnalysisProjection.cs" />
     <Compile Include="Engine\Models.cs" />
     <Compile Include="Services\RuntimeLog.cs" />

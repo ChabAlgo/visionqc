@@ -1,5 +1,5 @@
 import { renderRuntimeComparison, bindRuntimeComparison } from "./compare.js";
-import { bindRuntimeDesigner, runtimeMonitorPanel, bindRuntimeHistory } from "./runtime-log.js";
+import { roiPanel, bindRoi, bindRuntimeDesigner, runtimeMonitorPanel, bindRuntimeHistory } from "./runtime-log.js";
 import { $ } from "../shared/format.js";
 import { state } from "../app/state.js";
 import { renderNeurocleSimulation } from "../neurocle/runtime.js";
@@ -31,7 +31,7 @@ import { simulationWorkspaceInspectorPanel } from "../workspace/structure.js";
       <div class="vq43-topline"><div><div class="vq43-eyebrow">VPDL Local Simulation · Web v${VERSION} · Agent v${EXPECTED_AGENT_VERSION}</div><h1 class="vq43-title">VPDL 시뮬레이션</h1><p class="vq43-subtitle">DL_Simulation v1.13의 Runtime/Tool/Filter/Crop/Fallback 설정을 Web GUI에서 제어합니다.</p></div><div class="vq43-top-actions">${simulationTopActionsHtml()}</div></div>
       ${simulationAgentCardHtml()}
       ${simulationModeTabsHtml(mode)}
-      <div class="vq43-sim-layout"><main class="vq43-sim-maincol"><section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>${modeText}</strong><span>${modeDescription}</span></div><span class="vq43-sim-local-badge">LOCAL PC</span></div>${mode==='vpdl'?'':simulationPositionToolbar()}<div class="vq43-sim-position-list">${simulationPositionRows()}</div></section>${simulationOutputPanel()}${mode!=='green'?runtimeMonitorPanel(state.simulationProgress || {},state.simulationAgent):''}${simulationWorkspaceInspectorPanel()}${simulationStatusPanel()}${simulationExecutionLogPanel()}${mode!=='green'?renderRuntimeComparison():''}</main>${simulationOptionsPanel()}</div>
+      <div class="vq43-sim-layout"><main class="vq43-sim-maincol"><section class="vq43-sim-panel"><div class="vq43-sim-panel-head"><div><strong>${modeText}</strong><span>${modeDescription}</span></div><span class="vq43-sim-local-badge">LOCAL PC</span></div>${mode==='vpdl'?'':simulationPositionToolbar()}<div class="vq43-sim-position-list">${simulationPositionRows()}</div></section>${simulationOutputPanel()}${mode!=='green'?runtimeMonitorPanel(state.simulationProgress || {},state.simulationAgent):''}${simulationWorkspaceInspectorPanel()}${mode==='vpdl'?roiPanel():''}${simulationStatusPanel()}${simulationExecutionLogPanel()}${mode!=='green'?renderRuntimeComparison():''}</main>${simulationOptionsPanel()}</div>
       <div id="vq43-sim-preview-modal" class="vq43-sim-preview-modal"></div>
     </div>`;
     const position = page.querySelector('[data-vpdl-position]');
@@ -42,6 +42,7 @@ import { simulationWorkspaceInspectorPanel } from "../workspace/structure.js";
       renderSimulationPreserveScroll();
     };
     bindRuntimeDesigner(page);
+    bindRoi(page,()=>state.simulationProgress);
     if (mode !== 'green') {
       bindRuntimeHistory(page);
       bindRuntimeComparison(page);

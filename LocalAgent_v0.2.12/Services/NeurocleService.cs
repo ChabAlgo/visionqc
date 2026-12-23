@@ -174,6 +174,10 @@ namespace VisionQC.LocalAgent.Services
             if(string.IsNullOrEmpty(run)||request==null||!request.ContainsKey("runId")||request["runId"]!=run)return new {ok=false,error="현재 뉴로클 실행 결과가 아닙니다."};
             return analysis.BindSource(path,run);
         }
+        internal Tuple<string,string> DashboardSource()
+        {
+            lock (_sync) return Tuple.Create(_database, _runId);
+        }
         internal object SaveHistory(SqliteRunStore history,string body)
         {
             string database,run;

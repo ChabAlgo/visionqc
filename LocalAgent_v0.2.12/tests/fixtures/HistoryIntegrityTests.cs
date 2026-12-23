@@ -12,9 +12,77 @@ class HistoryIntegrityTests
     static string _runRoot;
     static void Check(bool value, string message) { if (!value) throw new Exception(message); }
     static void Main(string[] args) { try { _runRoot=args.Length>0?Path.GetFullPath(args[0]):null;Run(); } catch(Exception e) { Console.WriteLine(e.GetType().FullName + ": " + e.Message); Console.WriteLine(e.StackTrace); Environment.Exit(1); } }
+    static void DashboardKeys(string root)
+    {
+        var json=new JavaScriptSerializer();
+        using(var store=new SqliteRunStore(Path.Combine(root,"keys.sqlite")))
+        {
+            var run=store.Start(new SqliteRunStore.RunStoreStart {SourceType="simulation"});
+            for(int i=1;i<=101;i++)
+                store.AppendImportedRecord(run,new AgentHistoryRecordRequest {
+                    position="P",fullPath="C:/a"+i+".jpg",workspaceKey="W",totalResult="NG",
+                    tools=new System.Collections.Generic.List<AgentHistoryToolResultRequest>{
+                        new AgentHistoryToolResultRequest {tool="Inspect",result="NG",score=.4}}});
+            store.Complete(run,"completed","");
+            Action<string,string,bool> probe=(path,kind,allowed)=>{
+                var body=json.Serialize(new {runId=run.RunId,tool="Inspect",toolPath=path,toolKind=kind,cut="0.5",search="a1."});
+                try {
+                    var result=json.Serialize(OriginalDashboard.Query(store.DatabasePath,body,store.DatabasePath));
+                    Check(allowed&&result.Contains("\"good\":1"),"Unexpected binding "+path+" "+kind+" "+result);
+                } catch(InvalidDataException) { Check(!allowed,"Rejected valid "+path+" "+kind); }
+            };
+            probe("Inspect","",true);
+            using(var db=new System.Data.SQLite.SQLiteConnection("Data Source="+store.DatabasePath))
+            {
+                db.Open();
+                using(var cmd=db.CreateCommand())
+                {
+                    cmd.CommandText="INSERT OR REPLACE INTO runtime_log(run_id,row_no,payload) VALUES(@id,@n,@payload)";
+                    cmd.Parameters.AddWithValue("@id",run.RunId);
+                    cmd.Parameters.AddWithValue("@n",0);
+                    cmd.Parameters.AddWithValue("@payload","");
+                    Action<int,string[]> put=(n,keys)=>{
+                        cmd.Parameters["@n"].Value=n;
+                        cmd.Parameters["@payload"].Value=json.Serialize(new {position="P",sourcePath="C:/a"+n+".jpg",ordinal=n,values=keys.ToDictionary(k=>k,k=>1)});
+                        cmd.ExecuteNonQuery();
+                    };
+                    for(int i=1;i<=101;i++)put(i,new[]{"A/Inspect|count|green"});
+                    probe("A/Inspect","green",true);
+                    probe("A/Inspect","blue",false);
+                    probe("Inspect","",false);
+                    foreach(var key in new[]{"A/Inspect| ","A/Inspect|\t","A/InspectX","A/Inspect|","|count","A/Inspect","A/Inspect|count|red","B/Inspect|count|green","A/Inspect|count|blue"})
+                    {
+                        put(101,new[]{key});
+                        probe("A/Inspect","green",false);
+                        probe("Inspect","",false);
+                    }
+                    foreach(var damaged in new[]{"A/Inspect| ","A/Inspect|\t","A/\u0085/Inspect|count","A/\uFEFF/Inspect|count","A/Inspect||green"})
+                    {
+                        // Keep the valid path. Missing-row checks alone cannot reject this case.
+                        put(101,new[]{"A/Inspect|count|green",damaged});
+                        probe("A/Inspect","green",false);
+                    }
+                    put(101,new[]{"A/Inspect|count|green","A/Inspect|count|blue","A/Inspect|sdk.ROI"});
+                    probe("A/Inspect","",false);
+                    probe("A/Inspect","green",false);
+                    cmd.Parameters.Clear();
+                    cmd.CommandText="DELETE FROM runtime_log";
+                    cmd.ExecuteNonQuery();
+                    cmd.CommandText="INSERT INTO runtime_log(run_id,row_no,payload) VALUES(@id,@n,@payload)";
+                    cmd.Parameters.AddWithValue("@id",run.RunId);
+                    cmd.Parameters.AddWithValue("@n",1);
+                    cmd.Parameters.AddWithValue("@payload","");
+                    put(1,new[]{"Inspect| "});
+                    probe("Inspect","",false);
+                }
+            }
+        }
+        Console.WriteLine("DASHBOARD KEY PASS");
+    }
     static void Run()
     {
         string root = _runRoot??Path.Combine(Path.GetTempPath(), "VisionQC-history-integrity-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(root);
+        DashboardKeys(root);
         string path = Path.Combine(root,"input.csv");
         string header = "CaptureTimestamp,Cell ID,Position,Total_result,FullPath,WorkspaceType,WorkspaceName,WorkspaceKey,Crack_result,Crack_score\r\n";
         string row = "2026-02-03T08:00:00,P163GG22M2100001,AN(TOP),NG,C:\\original.jpg,green,Workspace A,green-a,NG,0.9000987654321\r\n";

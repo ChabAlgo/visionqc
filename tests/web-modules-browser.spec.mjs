@@ -151,3 +151,134 @@ test('VPDL isolates Green settings and displays the complete SDK tree', async ({
   await expect(first).toHaveValue('Crack');
   await expect(page.locator('#vq43-page [data-rl-field]')).toHaveCount(0);
 });
+
+test('ROI keeps healthy View polygons around a malformed View', async ({page}) => {
+  const good={pose:[1,0,0,1,10,5],size:[20,20]};
+  await page.route('http://127.0.0.1:*/api/**',async route=>{
+    const url=route.request().url();
+    if(url.endsWith('/api/simulation/runtime-log')) {
+      const {offset}=route.request().postDataJSON();
+      const bad=offset===0?{...good,size:[0,20]}:{...good,pose:[1,0,0,0,0,0]};
+      const row={status:'PARTIAL',sourcePath:'sample.jpg',values:{'Red|sdk.ROI':JSON.stringify([good,bad,good])}};
+      return route.fulfill({json:{ok:true,runId:'demo',total:2,row:JSON.stringify(row)}});
+    }
+    if(url.endsWith('/api/image/preview')) return route.fulfill({json:{ok:true,sourceWidth:80,sourceHeight:80,dataUrl:'data:image/jpeg;base64,/9j/2Q=='}});
+    return route.fulfill({json:{ok:false}});
+  });
+  await page.goto('/index.html?vqDebug=1&browserRegression=1');
+  await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());
+  await page.evaluate(async()=>{
+    const {bindRoi,roiPanel}=await import('/web-src/simulation/runtime-log.js');
+    const host=document.createElement('div');
+    document.body.append(host);
+    host.innerHTML=roiPanel();
+    bindRoi(host,()=>({simulationRunId:'demo'}));
+  });
+  for(const button of ['load','next']){
+    await page.locator('[data-roi-'+button+']').click();
+    await expect(page.locator('.vq-roi polygon')).toHaveCount(2);
+    await expect(page.locator('.vq-roi li').nth(1)).toContainText('View 2 · 추출 오류');
+    await expect(page.locator('.vq-roi li').last()).toContainText('View 3');
+  }
+});
+
+test('original dashboard holds analysis until completion and latest truth request wins', async ({page})=>{
+  let running=true, release, started;
+  const barrier=new Promise(r=>release=r), first=new Promise(r=>started=r);
+  await page.route('http://127.0.0.1:*/api/**',async route=>{
+    if(!route.request().url().endsWith('/api/dashboard/originals'))return route.fulfill({json:{ok:false}});
+    const body=route.request().postDataJSON();
+    const run={id:'test',mode:'vpdl',status:running?'running':'completed'};
+    if(body.labels){
+      const slow=body.labels[0][1]==='OK';
+      if(slow){started();await barrier;}
+      return route.fulfill({json:{ok:true,total:1,positive:0,negative:1,miss:0,falsePositive:slow?1:0}});
+    }
+    return route.fulfill({json:body.runId?{ok:true,run,positions:['A'],scope:1,stats:{total:1,ng:0,ok:1,unknown:0},
+      rows:[{seq:1,path:'C:/x.jpg',result:'OK',position:'A',tools:[{name:'Inspect',result:'OK',score:.4}]}]}:{ok:true,runs:[run]}});
+  });
+  await page.goto('/index.html?vqDebug=1&browserRegression=1');
+  await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());
+  await page.evaluate(()=>window.__VISIONQC_DEBUG__.setPage('main'));
+  const board=page.locator('.ob-board');
+  await expect(board.getByText(/진행 중에는 잠정 집계/)).toBeVisible();
+  await expect(board.locator('.ob-analysis')).toHaveCount(0);
+  running=false;
+  await board.locator('[data-reload]').click();
+  await board.locator('.ob-analysis summary').click();
+  const upload=label=>board.locator('.ob-truth').setInputFiles({name:label+'.csv',mimeType:'text/csv',buffer:Buffer.from('C:/x.jpg,'+label)});
+  await upload('OK');await first;await upload('NG');
+  await expect(board.locator('.ob-matrix')).toContainText('과검 0/1');
+  const done=page.waitForResponse(r=>r.url().endsWith('/api/dashboard/originals')&&r.request().postData()?.includes('labels'));
+  release();await (await done).finished();
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  await expect(board.locator('.ob-matrix')).toContainText('과검 0/1');
+});
+
+test('dashboard separates green and blue counts, details and legacy verdicts', async ({page})=>{
+  const run={id:'mixed',mode:'integrated',status:'completed'};
+  const path='C:/original.jpg';
+  const payload=JSON.stringify({sourcePath:path,position:'A',ordinal:1,status:'OK',
+    values:{'X|count|green':3,'X|count|blue':'0','X|sdk.ROI':'[1,2]'}});
+  await page.route('http://127.0.0.1:*/api/**',async route=>{
+    if(!route.request().url().endsWith('/api/dashboard/originals'))return route.fulfill({json:{ok:false}});
+    return route.fulfill({json:route.request().postDataJSON().runId?{ok:true,run,positions:['A'],scope:1,
+      stats:{total:1,ng:1,ok:0,unknown:0},rows:[{seq:1,path,result:'NG',position:'A',payload,
+      tools:[{name:'X',result:'NG',score:.9}]}]}:{ok:true,runs:[run]}});
+  });
+  await page.goto('/index.html?vqDebug=1&browserRegression=1');
+  await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());
+  await page.evaluate(()=>window.__VISIONQC_DEBUG__.setPage('main'));
+  const board=page.locator('.ob-board');
+  for(const [kind,n,other] of [['green',3,'blue'],['blue',0,'green']]){
+    await board.locator('[data-tool]').filter({hasText:'X · '+kind}).click();
+    await expect(board.locator('.ob-grid .ob-kpi')).toContainText(n+'개');
+    await expect(board.locator('.ob-detail pre')).toContainText('X|count|'+kind);
+    await expect(board.locator('.ob-detail pre')).not.toContainText('X|count|'+other);
+    await expect(board.locator('.ob-cut')).toHaveCount(0);
+    await expect(board.locator('.ob-stats')).toContainText('최종 NG1장');
+    await expect(board.locator('.ob-detail pre')).not.toContainText('X|sdk.ROI');
+  }
+  await board.locator('[data-tool]').filter({hasText:'X · 단계 미지정'}).click();
+  await expect(board.locator('.ob-detail pre')).toContainText('X|sdk.ROI');
+  await expect(board.locator('.ob-detail pre')).not.toContainText('X|count');
+  await expect(board.locator('.ob-cut')).toHaveCount(0);
+});
+
+test('101 originals require explicit Agent support before sending a full threshold request',async({page})=>{
+  const run={id:'stages',mode:'integrated',status:'completed'};
+  let supported=false;
+  const sent=[];
+  const rows=Array.from({length:100},(_,index)=>{
+    const seq=index+1,path='C:/'+seq+'.jpg';
+    const payload=JSON.stringify({ordinal:seq,sourcePath:path,position:'P',status:'OK',values:{'A/Inspect|count|green':1}});
+    return {seq,path,position:'P',result:'NG',workspace:'W',payload,tools:[{name:'Inspect',result:'NG',score:.9}]};
+  });
+  await page.route('http://127.0.0.1:*/api/**',async route=>{
+    if(!route.request().url().endsWith('/api/dashboard/originals'))return route.fulfill({json:{ok:false}});
+    const req=route.request().postDataJSON();
+    if(req.tool){
+      sent.push([req.tool,req.toolPath,req.toolKind]);
+      return route.fulfill({json:{ok:true,total:101,ng:101,good:0,unknown:0}});
+    }
+    return route.fulfill({json:req.runId?{ok:true,run,rows,positions:['P'],scope:101,
+      stats:{total:101,ng:101,ok:0,unknown:0},...(supported?{stageKeys:true}:{})}:{ok:true,runs:[run]}});
+  });
+  await page.goto('/index.html?vqDebug=1&browserRegression=1');
+  await page.waitForFunction(()=>window.__VISIONQC_DEBUG__?.analysisRestoreReady());
+  await page.evaluate(()=>window.__VISIONQC_DEBUG__.setPage('main'));
+  const board=page.locator('.ob-board');
+  await board.locator('.ob-analysis summary').click();
+  const old=board.getByRole('button',{name:/단계 구분을 지원하는 Agent/});
+  await expect(old).toBeDisabled();
+  await board.locator('.ob-cut').fill('0.7');
+  await old.evaluate(button=>button.click());
+  await expect(board.locator('.ob-what')).toContainText('현재 페이지 · 가상 NG 100장');
+  expect(sent).toEqual([]);
+  supported=true;
+  await board.locator('[data-reload]').click();
+  await board.locator('.ob-analysis summary').click();
+  await board.getByRole('button',{name:'필터 전체에 가상 기준 적용'}).click();
+  await expect(board.locator('.ob-what')).toContainText('전체 101장');
+  expect(sent).toEqual([['Inspect','A/Inspect','green']]);
+});
