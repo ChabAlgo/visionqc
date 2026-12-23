@@ -11,6 +11,7 @@ using ViDi2;
 using Runtime = ViDi2.Runtime;
 using LocalRuntime = ViDi2.Runtime.Local;
 using LocalImages = ViDi2.Local;
+using VisionQC.LocalAgent.Services;
 
 namespace VpdlGreenHeatmapOverlay
 {
@@ -32,6 +33,12 @@ namespace VpdlGreenHeatmapOverlay
         public int JpegQuality { get; set; } = 80;
         public bool SkipExisting { get; set; } = false;
         public int PrintEvery { get; set; } = 100;
+        // Selected runtime logging for Blue-only runs. Integrated runs use AppConfig.RuntimeLogJson.
+        public string RuntimeLogJson { get; set; }
+        public string ResultFileSuffix { get; set; }
+        public int CsvMaxRows { get; set; } = 1000000;
+        public bool CsvSplitByDate { get; set; }
+        public VisionQC.LocalAgent.Domain.NamingProfile NamingProfile { get; set; }
     }
 
     internal class BlueWorkspaceSlotConfig
@@ -71,6 +78,10 @@ namespace VpdlGreenHeatmapOverlay
         public int FallbackCount { get; set; }
         public int ErrorCount { get; set; }
         public string OutputRoot { get; set; }
+        public byte[] RuntimeLogDigest { get; set; }
+        public string RuntimeLogPath { get; set; }
+        public string RuntimeLogCsvPath { get; set; }
+        public string RuntimeLogError { get; set; }
         public TimeSpan Elapsed { get; set; }
         public List<string> FallbackImages { get; set; } = new List<string>();
         public List<string> ErrorImages { get; set; } = new List<string>();
@@ -109,6 +120,10 @@ namespace VpdlGreenHeatmapOverlay
             var sw = Stopwatch.StartNew();
             var summary = new BlueProcessSummary { OutputRoot = config.OutputRoot };
             var enabledSlots = config.Slots.Where(s => s.Enabled).ToList();
+            var runtimeBinding = RuntimeLogBinding.Create(config.RuntimeLogJson, enabledSlots.Select(RuntimeLogSlotOf), !string.IsNullOrWhiteSpace(config.ResultFileSuffix));
+            RuntimeLogSink runtimeLog = null;
+            var runtimeStreams = new Dictionary<string, Runtime.IStream>(StringComparer.OrdinalIgnoreCase);
+            var runtimePlans = new Dictionary<string, List<RuntimeLogToolPlan>>(StringComparer.OrdinalIgnoreCase);
 
             var slotImages = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             int total = 0;
@@ -134,13 +149,23 @@ namespace VpdlGreenHeatmapOverlay
             bool ownsControl = sharedControl == null;
             try
             {
+                if (runtimeBinding != null)
+                {
+                    ResolveRuntimeLog(runtimeBinding, enabledSlots, control, reusePreloadedWorkspaces, runtimeStreams, runtimePlans);
+                    string runStamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                    runtimeLog = new RuntimeLogSink(runtimeBinding, config.OutputRoot, runStamp, config.ResultFileSuffix, config.CsvMaxRows, config.CsvSplitByDate,
+                        GreenOverlayProcessor.BuildHeader(new List<string>()), message => progress?.Report(new ProcessProgress { Message = message }));
+                }
                 foreach (var slot in enabledSlots)
                 {
                     token.ThrowIfCancellationRequested();
                     var images = slotImages[slot.Key];
                     progress?.Report(new ProcessProgress { Message = "[Blue] " + slot.DisplayName + (reusePreloadedWorkspaces ? " 사전 로드 Runtime 연결 중..." : " 워크스페이스 로드 중...") });
-                    Runtime.IWorkspace workspace = ResolveWorkspace(control, "blue_" + slot.Key, slot.RuntimeWorkspacePath, reusePreloadedWorkspaces);
-                    Runtime.IStream stream = GetStream(workspace, slot.StreamName);
+                    Runtime.IStream stream;
+                    if (!runtimeStreams.TryGetValue(slot.Key, out stream))
+                        stream = GetStream(ResolveWorkspace(control, "blue_" + slot.Key, slot.RuntimeWorkspacePath, reusePreloadedWorkspaces), slot.StreamName);
+                    List<RuntimeLogToolPlan> plans;
+                    runtimePlans.TryGetValue(slot.Key, out plans);
                     Runtime.ITool blueTool = GetTool(stream, slot.BlueToolName);
                     progress?.Report(new ProcessProgress { Message = string.Format("[Blue] {0} Stream/Tool 확인 완료: {1} / {2} | 이미지 {3}개", slot.DisplayName, stream.Name, blueTool.Name, images.Count) });
 
@@ -149,7 +174,20 @@ namespace VpdlGreenHeatmapOverlay
                         token.ThrowIfCancellationRequested();
                         processed++;
                         summary.ProcessedImages = processed;
-                        var result = ProcessOneImage(config, slot, stream, blueTool, imagePath);
+                        var runtimeNodes = runtimeLog == null ? null : new Dictionary<string, RuntimeLogNode>(StringComparer.Ordinal);
+                        var result = ProcessOneImage(config, slot, stream, blueTool, imagePath, plans, runtimeNodes);
+                        if (runtimeLog != null)
+                        {
+                            var time = DateTime.Now;
+                            try
+                            {
+                                string cellId = GreenOverlayProcessor.ExtractCellIdForExternalUse(config.NamingProfile, imagePath);
+                                runtimeLog.Write(new RuntimeLogRow { SlotKey = slot.Key, Position = slot.DisplayName, SourcePath = imagePath, Ordinal = processed, CellId = cellId, Time = time, Nodes = runtimeNodes,
+                                    BaseValues = GreenOverlayProcessor.BuildUnjudgedRow(GreenOverlayProcessor.BuildHeader(new List<string>()).Count, config.NamingProfile, imagePath, result.OutputPath, cellId, slot.DisplayName, time, "blue", Path.GetFileName(slot.RuntimeWorkspacePath), ""),
+                                    RowErrorCode = result.Error ? "BLUE_ERROR" : result.SkippedExisting ? "SKIPPED_EXISTING" : null, RowErrorMessage = result.Error ? result.Message : result.SkippedExisting ? "기존 Crop을 유지해 Blue 검사를 실행하지 않았습니다." : null });
+                            }
+                            catch (System.Exception ex) { runtimeLog.Fail(ex); }
+                        }
                         if (result.Saved)
                         {
                             summary.SavedImages++;
@@ -179,14 +217,41 @@ namespace VpdlGreenHeatmapOverlay
                         }
                     }
                 }
+                if (runtimeLog != null) runtimeLog.Complete();
             }
             finally
             {
+                if (runtimeLog != null) runtimeLog.Dispose();
                 if (ownsControl) control.Dispose();
+            }
+            if (runtimeLog != null)
+            {
+                summary.RuntimeLogDigest = runtimeLog.Digest;
+                summary.RuntimeLogPath = runtimeLog.JsonlPath;
+                summary.RuntimeLogCsvPath = runtimeLog.CsvPath;
+                summary.RuntimeLogError = runtimeLog.Error;
             }
             sw.Stop();
             summary.Elapsed = sw.Elapsed;
             return summary;
+        }
+
+        internal static RuntimeLogSlot RuntimeLogSlotOf(BlueWorkspaceSlotConfig slot)
+        {
+            return new RuntimeLogSlot { Kind = "blue", Key = slot.Key, DisplayName = slot.DisplayName, WorkspacePath = slot.RuntimeWorkspacePath, Stream = slot.StreamName };
+        }
+
+        // Logging only: every selected path is verified before the first image is inspected.
+        internal static void ResolveRuntimeLog(RuntimeLogBinding binding, IEnumerable<BlueWorkspaceSlotConfig> slots, LocalRuntime.Control control, bool reusePreloadedWorkspaces, Dictionary<string, Runtime.IStream> streams, Dictionary<string, List<RuntimeLogToolPlan>> plans)
+        {
+            foreach (var slot in slots)
+            {
+                var fields = binding.Fields("blue", slot.Key);
+                if (fields.Count == 0) continue;
+                Runtime.IStream stream = GetStream(ResolveWorkspace(control, "blue_" + slot.Key, slot.RuntimeWorkspacePath, reusePreloadedWorkspaces), slot.StreamName);
+                streams.Add(slot.Key, stream);
+                plans.Add(slot.Key, RuntimeLogCapture.Resolve(slot.DisplayName, stream, new[] { slot.BlueToolName }, fields));
+            }
         }
 
         internal static Runtime.IWorkspace ResolveWorkspace(LocalRuntime.Control control, string workspaceName, string workspacePath, bool reusePreloaded)
@@ -246,7 +311,7 @@ namespace VpdlGreenHeatmapOverlay
             return paths;
         }
 
-        internal static BlueImageProcessResult ProcessOneImage(BlueCropConfig config, BlueWorkspaceSlotConfig slot, Runtime.IStream stream, Runtime.ITool blueTool, string imagePath)
+        internal static BlueImageProcessResult ProcessOneImage(BlueCropConfig config, BlueWorkspaceSlotConfig slot, Runtime.IStream stream, Runtime.ITool blueTool, string imagePath, List<RuntimeLogToolPlan> runtimePlans = null, Dictionary<string, RuntimeLogNode> runtimeNodes = null)
         {
             try
             {
@@ -259,6 +324,7 @@ namespace VpdlGreenHeatmapOverlay
                 {
                     sample.AddImage(vidiImage);
                     sample.Process(blueTool);
+                    RuntimeLogCapture.Capture(sample, blueTool.Name, runtimePlans, runtimeNodes, 1);
                     double centerX = 0, centerY = 0;
                     bool useFallback = false;
                     string fallbackReason = "";
@@ -583,16 +649,23 @@ namespace VpdlGreenHeatmapOverlay
             bool ownsControl = sharedControl == null;
             try
             {
-              using (var greenSession = GreenOverlayProcessor.BeginStreaming(greenConfig, blueControl, reusePreloadedWorkspaces, progress, token))
+              using (var greenSession = GreenOverlayProcessor.BeginStreaming(greenConfig, blueControl, reusePreloadedWorkspaces, progress, token, enabledSlots.Select(BlueCropProcessor.RuntimeLogSlotOf)))
               {
+                bool runtimeLogging = greenSession.RuntimeBinding != null;
+                var runtimeStreams = new Dictionary<string, Runtime.IStream>(StringComparer.OrdinalIgnoreCase);
+                var runtimePlans = new Dictionary<string, List<RuntimeLogToolPlan>>(StringComparer.OrdinalIgnoreCase);
+                if (runtimeLogging) BlueCropProcessor.ResolveRuntimeLog(greenSession.RuntimeBinding, enabledSlots, blueControl, reusePreloadedWorkspaces, runtimeStreams, runtimePlans);
                 progress?.Report(new ProcessProgress { Message = "[Integrated] VPDL Control 1개를 Blue/Green이 공유하여 사용합니다." });
                 foreach (var slot in enabledSlots)
                 {
                     token.ThrowIfCancellationRequested();
                     var images = slotImages[slot.Key];
                     progress?.Report(new ProcessProgress { Message = "[Blue] " + slot.DisplayName + (reusePreloadedWorkspaces ? " 사전 로드 Runtime 연결 중..." : " 워크스페이스 로드 중...") });
-                    Runtime.IWorkspace workspace = BlueCropProcessor.ResolveWorkspace(blueControl, "blue_" + slot.Key, slot.RuntimeWorkspacePath, reusePreloadedWorkspaces);
-                    Runtime.IStream stream = BlueCropProcessor.GetStream(workspace, slot.StreamName);
+                    Runtime.IStream stream;
+                    if (!runtimeStreams.TryGetValue(slot.Key, out stream))
+                        stream = BlueCropProcessor.GetStream(BlueCropProcessor.ResolveWorkspace(blueControl, "blue_" + slot.Key, slot.RuntimeWorkspacePath, reusePreloadedWorkspaces), slot.StreamName);
+                    List<RuntimeLogToolPlan> plans;
+                    runtimePlans.TryGetValue(slot.Key, out plans);
                     Runtime.ITool blueTool = BlueCropProcessor.GetTool(stream, slot.BlueToolName);
                     progress?.Report(new ProcessProgress { Message = string.Format("[Blue] {0} Stream/Tool 확인 완료: {1} / {2} | 이미지 {3}개", slot.DisplayName, stream.Name, blueTool.Name, images.Count) });
 
@@ -603,7 +676,9 @@ namespace VpdlGreenHeatmapOverlay
                         processed++;
                         blueSummary.ProcessedImages = processed;
 
-                        var result = BlueCropProcessor.ProcessOneImage(blueConfig, slot, stream, blueTool, imagePath);
+                        var runtimeNodes = runtimeLogging ? new Dictionary<string, RuntimeLogNode>(StringComparer.Ordinal) : null;
+                        var result = BlueCropProcessor.ProcessOneImage(blueConfig, slot, stream, blueTool, imagePath, plans, runtimeNodes);
+                        bool greenRecorded = false;
                         if (result.Saved)
                         {
                             blueSummary.SavedImages++;
@@ -625,13 +700,22 @@ namespace VpdlGreenHeatmapOverlay
                         if (!result.Error && !string.IsNullOrWhiteSpace(result.OutputPath) && File.Exists(result.OutputPath))
                         {
                             // Green Runtime에는 Crop을 입력하지만, 결과/이력에는 원본 Grab 경로도 함께 남긴다.
-                            greenSession.ProcessImage(slot.Key, result.OutputPath, imagePath, greenInputRoot, token);
+                            if (runtimeLogging && token.IsCancellationRequested)
+                            {
+                                greenSession.RecordWithoutGreen(slot.Key, imagePath, result.OutputPath, processed, runtimeNodes, "INCOMPLETE", "Green 검사 전에 중지되었습니다.", true);
+                                token.ThrowIfCancellationRequested();
+                            }
+                            greenRecorded = greenSession.ProcessImage(slot.Key, result.OutputPath, imagePath, greenInputRoot, token, processed, runtimeNodes);
                             if (!keepCropImages)
                             {
                                 try { File.Delete(result.OutputPath); }
                                 catch { }
                             }
                         }
+
+                        if (runtimeLogging && !greenRecorded)
+                            greenSession.RecordWithoutGreen(slot.Key, imagePath, result.OutputPath, processed, runtimeNodes, result.Error ? "BLUE_ERROR" : "GREEN_SKIPPED",
+                                result.Error ? result.Message : "Crop이 Green 검사 대상이 아니거나 생성되지 않았습니다.", false);
 
                         progress?.Report(new ProcessProgress
                         {

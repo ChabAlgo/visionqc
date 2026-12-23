@@ -354,6 +354,10 @@ namespace VisionQC.LocalAgent
                     case "/api/history/export/start": result = _history.StartExport(request.Body); break;
                     case "/api/history/export/status": result = _history.ExportStatus(request.Body); break;
                     case "/api/history/export/cancel": result = _history.CancelExport(request.Body); break;
+                    case "/api/history/runtime-log":
+                        var queryLog = DeserializeDictionary(request.Body);
+                        result = new { ok = true, rows = _historyStore.RuntimeRows(GetString(queryLog, "runId", ""), GetInt(queryLog, "offset", 0)) };
+                        break;
                     case "/api/history/search":
                         result = _history.Search(request.Body);
                         break;
@@ -636,6 +640,10 @@ namespace VisionQC.LocalAgent
                 agentVersion = Program.AgentVersion,
                 neurocle = _neurocle.Status(),
                 analysisApiVersion = 2,
+                runtimeLogVersion = 1,
+                runtimeToolTypes = Enum.GetNames(typeof(ViDi2.ToolType)).Where(x => x != "Unknown").ToArray(),
+                runtimeResults = new[] { typeof(ViDi2.IBlueView), typeof(ViDi2.IReadModelMatch), typeof(ViDi2.IRedView), typeof(ViDi2.IRegion), typeof(ViDi2.IGreenView) }
+                    .Select(t => new { name = t.Name, fields = t.GetInterfaces().Concat(new[] { t }).SelectMany(i => i.GetProperties()).Select(f => f.Name).Distinct().ToArray() }).ToArray(),
                 engineVersion = "DL_Simulation v1.13 + VisionQC Workspace Inspect",
                 installedVpdlVersion = _vpdlVersion,
                 activeVpdlApiVersion = Program.ActiveVpdlInstallation == null ? "-" : Program.ActiveVpdlInstallation.ApiVersion,
@@ -1455,6 +1463,7 @@ namespace VisionQC.LocalAgent
             return new WorkspaceInspectionResponse
             {
                 ok = true,
+                fingerprint = RuntimeFingerprint(path),
                 path = path,
                 workspaceName = Path.GetFileName(path),
                 loadMethod = loadMethod,
@@ -1463,6 +1472,12 @@ namespace VisionQC.LocalAgent
                 streams = streams,
                 warnings = warnings
             };
+        }
+
+        private static string RuntimeFingerprint(string path)
+        {
+            var value = WorkspaceFingerprint(path);
+            return value.EndsWith("#UNREADABLE", StringComparison.Ordinal) ? "" : value;
         }
 
         private static void CollectWorkspaceTool(ViDi2.ITool tool, string parentPath, List<WorkspaceInspectionTool> output, List<string> warnings)
@@ -1476,12 +1491,15 @@ namespace VisionQC.LocalAgent
             var info = new WorkspaceInspectionTool
             {
                 name = name,
+                parentPath = parentPath,
                 path = toolPath,
                 type = type,
                 tags = ReadKnownNames(tool, "KnownTags"),
                 classes = ReadKnownNames(tool, "KnownClasses"),
                 features = ReadKnownNames(tool, "KnownFeatures")
             };
+            try { info.uuid = Convert.ToString(((dynamic)tool).Uuid); } catch { }
+            try { info.mode = Convert.ToString(((dynamic)tool).Mode); } catch { }
             output.Add(info);
 
             // 일부 VPDL Tool은 Children 열거가 직접 interface 접근에서 예외를 낼 수 있어
@@ -1599,6 +1617,55 @@ namespace VisionQC.LocalAgent
             }
         }
 
+        private const int LogDisabled = -1, LogAwaitingStage = -2;
+        private int _runtimeLogRows = LogDisabled;
+        private void StageRuntimeLog(AgentStartRequest req, string path, string error, byte[] digest, int expected)
+        {
+            if (String.IsNullOrEmpty(req.runtimeLogJson)) return;
+            lock (_historyWriteSync)
+            {
+                try
+                {
+                    if (!String.IsNullOrEmpty(error) || String.IsNullOrEmpty(path))
+                        throw new InvalidDataException(error ?? "결과 파일 없음");
+                    int rows = SqliteRunStore.AppendRuntimeLog(_simulationHistorySession, path, digest, expected);
+                    lock (_sync) _state.runtimeLogStatus = "추가 기록 " + rows + "행 · " + path;
+                    _runtimeLogRows = rows;
+                }
+                catch (SysException ex)
+                {
+                    _simulationHistoryWriteFailed = true;
+                    lock (_sync) _state.runtimeLogStatus = "추가 기록 실패 · 이력 저장 보류 · " + ex.Message;
+                    AppendAgentLog("WARN", _state.runtimeLogStatus);
+                }
+            }
+        }
+
+        private void CheckRuntimePlan(AgentStartRequest req)
+        {
+            if (String.IsNullOrEmpty(req.runtimeLogJson)) return;
+            if (req.runtimeLogJson.Length > 65536) throw new InvalidDataException("기록 설정은 65,536자까지 허용됩니다.");
+            if (!String.IsNullOrEmpty(req.parallelPositionKey) || (req.mode == "green" && GetGreenOptions(req).originalProcess))
+                throw new InvalidDataException("선택 기록은 단일 VPDL 실행에서만 지원됩니다. 원본 프로세스 옵션을 끄세요.");
+            if (!RuntimeLogBinding.IsEnabled(req.runtimeLogJson)) { req.runtimeLogJson = null; return; }
+            var list = _json.Deserialize<List<Dictionary<string,object>>>(req.runtimeLogJson);
+            if (list == null || list.Count == 0 || list.Count > 100) throw new InvalidDataException("기록 설정 오류");
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var row in list)
+            {
+                var position = EnabledPositions(req).Single(p => p.key == GetString(row, "position", ""));
+                string kind = GetString(row,"kind","");
+                bool blue = kind == "blue";
+                string path = blue ? position.blueWorkspacePath : position.greenWorkspacePath;
+                string stream = FirstNonEmpty(blue ? position.blueStreamName : position.greenStreamName, position.streamName, "기본값");
+                string stamp = GetString(row, "fingerprint", "");
+                if (!seen.Add(kind + ":" + position.key) || (!blue && kind != "green") || (req.mode != "integrated" && req.mode != kind) || String.IsNullOrEmpty(path) ||
+                    RuntimeLogBinding.NormalizePath(path) != RuntimeLogBinding.NormalizePath(GetString(row,"workspacePath","")) || String.IsNullOrEmpty(stamp) || stamp != RuntimeFingerprint(path) ||
+                    (!String.IsNullOrEmpty(stream) && !string.Equals(stream, GetString(row,"stream",""), StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("Workspace 또는 Stream 변경. 기록 설정을 다시 확인하세요.");
+            }
+        }
+
         private object StartSimulation(string body)
         {
             AgentDiagnostics.SaveText("last-simulation-request.json", body);
@@ -1617,6 +1684,8 @@ namespace VisionQC.LocalAgent
             string validation = ValidateRequest(req);
             if (!string.IsNullOrEmpty(validation)) return new { ok = false, error = validation };
 
+            try { CheckRuntimePlan(req); }
+            catch (SysException ex) { return new { ok = false, error = ex.Message }; }
             LocalRuntime.Control simulationControl;
             string simulationSignature;
             Dictionary<string, PositionWorkerClient> positionWorkers = null;
@@ -1628,6 +1697,8 @@ namespace VisionQC.LocalAgent
                 string signature = BuildRuntimePreloadSignature(req);
                 if (!HasCompatiblePreloadedRuntime(req, signature))
                     return new { ok = false, error = "현재 설정에 맞는 Runtime 사전 로드가 없습니다. Workspace Runtime Structure의 Runtime File Load를 다시 실행하세요." };
+                if (!String.IsNullOrEmpty(req.runtimeLogJson) && _preloadedPositionWorkers.Count > 0)
+                    return new { ok = false, error = "선택 기록은 병렬 Position을 끄고 Runtime을 다시 로드하세요." };
                 simulationSignature = signature;
                 _vpdlReservedForSimulation = true;
                 simulationControl = _preloadedRuntimeControl;
@@ -1738,6 +1809,7 @@ namespace VisionQC.LocalAgent
                 if (mode == "blue")
                 {
                     var summary = BlueCropProcessor.Run(BuildBlueConfig(req, req.outputRoot, false), simulationControl, true, progress, token);
+                    StageRuntimeLog(req, summary.RuntimeLogPath, summary.RuntimeLogError, summary.RuntimeLogDigest, summary.ProcessedImages);
                     lock (_sync)
                     {
                         _state.processed = summary.ProcessedImages;
@@ -1753,6 +1825,7 @@ namespace VisionQC.LocalAgent
                     var blue = BuildBlueConfig(req, cropRoot, true);
                     var green = BuildGreenConfig(req, req.outputRoot, cropRoot, true);
                     var summary = IntegratedSimulationProcessor.RunStreaming(blue, green, keepCropImages, cropRoot, simulationControl, true, progress, token);
+                    StageRuntimeLog(req, summary.GreenSummary.RuntimeLogPath, summary.GreenSummary.RuntimeLogError, summary.GreenSummary.RuntimeLogDigest, summary.BlueSummary.ProcessedImages);
                     lock (_sync)
                     {
                         _state.processed = summary.BlueSummary.ProcessedImages;
@@ -1802,6 +1875,7 @@ namespace VisionQC.LocalAgent
                     }
                     summary = GreenOverlayProcessor.Run(greenConfig, simulationControl, !greenOptions.freshRuntime, progress, token);
                     }
+                    StageRuntimeLog(req, summary.RuntimeLogPath, summary.RuntimeLogError, summary.RuntimeLogDigest, summary.TotalImages);
                     lock (_sync)
                     {
                         _state.processed = summary.TotalImages;
@@ -2131,11 +2205,17 @@ namespace VisionQC.LocalAgent
             {
                 if (runId != _lastSimulationRunId || string.IsNullOrEmpty(runId) || _simulationHistorySession != null)
                     return new { ok = false, error = "완료된 현재 Simulation만 저장할 수 있습니다." };
+                if (decision == "save" && (_runtimeLogRows == LogAwaitingStage || _simulationHistoryWriteFailed))
+                    return new { ok = false, error = "이력 적재가 완료되지 않았습니다." };
                 if (decision != "save" && decision != "discard") return new { ok = false, error = "저장 선택을 확인하세요." };
+                if (_simulationHistoryDecision == "saved" && _runtimeLogRows >= 0 && decision == "save")
+                {
+                    _historyStore.CopyCompletedRunFrom(_simulationStore.DatabasePath, runId, null, _runtimeLogRows, true);
+                }
                 if (_simulationHistoryDecision == "saved" || (_simulationHistoryDecision == "declined" && decision == "discard"))
                     return new { ok = true, historyDecision = _simulationHistoryDecision };
                 if (_simulationHistoryDecision != "pending" && _simulationHistoryDecision != "declined") return new { ok = false, error = "저장 가능한 완료 결과가 없습니다." };
-                if (decision == "save") _historyStore.CopyCompletedRunFrom(_simulationStore.DatabasePath, runId);
+                if (decision == "save") _historyStore.CopyCompletedRunFrom(_simulationStore.DatabasePath, runId, null, _runtimeLogRows);
                 lock (_sync) _simulationHistoryDecision = decision == "save" ? "saved" : "declined";
                 return new { ok = true, historyDecision = _simulationHistoryDecision };
             }
@@ -2147,6 +2227,7 @@ namespace VisionQC.LocalAgent
             {
                 lock (_historyWriteSync)
                 {
+                    _runtimeLogRows = String.IsNullOrEmpty(request.runtimeLogJson) ? LogDisabled : LogAwaitingStage;
                     _lastSimulationRunId = "";
                     _simulationHistoryDecision = "";
                     lock (_sync) _state.simulationRunId = "";
@@ -2261,6 +2342,11 @@ namespace VisionQC.LocalAgent
                 lock (_historyWriteSync)
                 {
                     if (_simulationHistorySession == null) return;
+                    if (status == "completed" && _runtimeLogRows == LogAwaitingStage && !_simulationHistoryWriteFailed)
+                    {
+                        _simulationHistoryWriteFailed = true;
+                        lock (_sync) _state.runtimeLogStatus = "추가 기록 미적재 · 이력 저장 보류";
+                    }
                     _simulationStore.Complete(_simulationHistorySession, status, message ?? "");
                     lock (_sync) _simulationHistoryDecision = status == "completed" && !_simulationHistoryWriteFailed && _simulationNeedsHistoryChoice ? "pending" : "";
                     _simulationHistorySession = null;
@@ -2402,6 +2488,10 @@ namespace VisionQC.LocalAgent
             AgentIntegratedOptions iopt = GetIntegratedOptions(req);
             var cfg = new BlueCropConfig
             {
+                RuntimeLogJson = integrated ? null : req.runtimeLogJson,
+                NamingProfile = req.namingProfile,
+                CsvMaxRows = req.csvMaxRows > 0 ? req.csvMaxRows : 1000000,
+                CsvSplitByDate = req.csvSplitByDate,
                 OutputRoot = outputRoot,
                 ExclusionFolderNames = req.exclusionFolderNames,
                 UseGpu = opt.useGpu,
@@ -2474,6 +2564,7 @@ namespace VisionQC.LocalAgent
             }
             var cfg = new AppConfig
             {
+                RuntimeLogJson = req.runtimeLogJson,
                 WorkspaceType = workspaceType,
                 OutputRoot = outputRoot,
                 ExclusionFolderNames = req.exclusionFolderNames,
@@ -2770,7 +2861,7 @@ namespace VisionQC.LocalAgent
                     outputRoot = _state.outputRoot, resultCsv = _state.resultCsv, error = _state.error,
                     elapsedSeconds = elapsed, etaSeconds = eta, imagesPerSecond = ips, batchSize = _liveBatchSize,
                     activePositionWorkers = _state.activePositionWorkers, completedPositionWorkers = _state.completedPositionWorkers,
-                    simulationRunId = _state.simulationRunId, historyDecision = _simulationHistoryDecision
+                    managedBytes = GC.GetTotalMemory(false), runtimeLogStatus = _state.runtimeLogStatus, simulationRunId = _state.simulationRunId, historyDecision = _simulationHistoryDecision
                 };
             }
         }

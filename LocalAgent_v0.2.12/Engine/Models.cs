@@ -73,6 +73,8 @@ namespace VpdlGreenHeatmapOverlay
         public List<WorkspaceSlotConfig> WorkspaceSlots { get; set; } = new List<WorkspaceSlotConfig>();
         public string OutputRoot { get; set; }
         public string ResultFileSuffix { get; set; }
+        // Selected runtime logging (request runtimeLogJson). Empty keeps the legacy path unchanged.
+        public string RuntimeLogJson { get; set; }
         public int CsvMaxRows { get; set; } = 1000000;
         public bool CsvSplitByDate { get; set; }
         public string CellIdCsvPath { get; set; }
@@ -238,6 +240,10 @@ namespace VpdlGreenHeatmapOverlay
         public string CellPositionSummaryCsvPath { get; set; }
         public Dictionary<string, string> SlotCsvPaths { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public string OutputRoot { get; set; }
+        public byte[] RuntimeLogDigest { get; set; }
+        public string RuntimeLogPath { get; set; }
+        public string RuntimeLogCsvPath { get; set; }
+        public string RuntimeLogError { get; set; }
         public TimeSpan Elapsed { get; set; }
     }
 }

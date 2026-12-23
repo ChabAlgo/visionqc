@@ -53,7 +53,85 @@ SELECT @new,t.image_id,t.tool_name,t.result,t.score,t.overlay_path FROM analysis
 
         // Copy on explicit approval only. One transaction preserves row IDs, tools and timestamps;
         // the run ID makes retries idempotent even when the HTTP response was lost.
-        internal void CopyCompletedRunFrom(string sourcePath, string runId, string savedRunId = null)
+        internal static int AppendRuntimeLog(RunStoreSession session, string path, byte[] digest, int expected)
+        {
+            if (session == null || session.Closed) throw new InvalidOperationException("No current run");
+            int rows = 0;
+            using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+            using (var reader = new StreamReader(input, new System.Text.UTF8Encoding(false, true)))
+            using (var cmd = session.Connection.CreateCommand())
+            {
+                cmd.Transaction = session.Transaction;
+                Add(cmd, "@run", session.RunId);
+                Add(cmd, "@row", 0);
+                Add(cmd, "@data", "");
+                if (digest == null || !hash.ComputeHash(input).SequenceEqual(digest)) throw new InvalidDataException("Runtime log content changed");
+                input.Position = 0;
+                cmd.CommandText = "SAVEPOINT log_rows";
+                cmd.ExecuteNonQuery();
+                try
+                {
+                    cmd.CommandText = "INSERT INTO runtime_log(run_id,row_no,payload) VALUES(@run,@row,@data)";
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        if (String.IsNullOrWhiteSpace(line) || line.Length > 4194304) throw new InvalidDataException("Invalid runtime log row");
+                        cmd.Parameters["@row"].Value = ++rows;
+                        cmd.Parameters["@data"].Value = line;
+                        cmd.ExecuteNonQuery();
+                    }
+                    if (rows != expected) throw new InvalidDataException("Runtime log count mismatch");
+                    cmd.CommandText = "RELEASE log_rows";
+                    cmd.ExecuteNonQuery();
+                }
+                catch
+                {
+                    cmd.CommandText = "ROLLBACK TO log_rows; RELEASE log_rows";
+                    cmd.ExecuteNonQuery();
+                    throw;
+                }
+            }
+            return rows;
+        }
+
+        internal string[] RuntimeRows(string runId, int offset)
+        {
+            EnsureSchema();
+            using (var connection = new SQLiteConnection("Data Source=" + _databasePath + ";Version=3;Read Only=True;"))
+            using (var command = connection.CreateCommand())
+            {
+                connection.Open();
+                command.CommandText = "SELECT payload FROM runtime_log WHERE run_id=@id AND row_no>@offset ORDER BY row_no LIMIT 100";
+                Add(command, "@id", runId);
+                Add(command, "@offset", Math.Max(0, offset));
+                var result = new List<string>();
+                using (var reader = command.ExecuteReader())
+                    while (reader.Read()) result.Add(reader.GetString(0));
+                return result.ToArray();
+            }
+        }
+
+        private static void CheckRuntimeCopy(SQLiteCommand cmd)
+        {
+            // Compare both directions and multiplicities. Persisted image IDs are translated by one offset.
+            string[] projections = {
+                "SELECT config_json,record_count,status FROM {0}.runs WHERE run_id={1}",
+                "SELECT row_no,payload FROM {0}.runtime_log WHERE run_id={1}",
+                "SELECT image_id-(SELECT MIN(image_id) FROM {0}.images WHERE run_id={1}),sequence_no,source_file_name,source_row_number,full_path,processed_path,cell_id,position_key,total_result,judgement,capture_timestamp,inspected_at_utc,workspace_type,workspace_name,workspace_key FROM {0}.images WHERE run_id={1}",
+                "SELECT image_id-(SELECT MIN(image_id) FROM {0}.images WHERE run_id={1}),tool_name,result,score,overlay_path,COUNT(*) FROM {0}.tool_results WHERE run_id={1} GROUP BY image_id,tool_name,result,score,overlay_path"
+            };
+            foreach (var sql in projections)
+            {
+                string src = String.Format(sql, "pending", "@run"), dst = String.Format(sql, "main", "@saved");
+                cmd.CommandText = "SELECT EXISTS(" + src + " EXCEPT " + dst + ") OR EXISTS(" + dst + " EXCEPT " + src + ")";
+                if (Convert.ToInt64(cmd.ExecuteScalar()) != 0) throw new InvalidDataException("기존 이력과 실행 결과가 다릅니다.");
+            }
+            cmd.CommandText = "SELECT COUNT(*) FROM main.tool_results t LEFT JOIN main.images i ON i.image_id=t.image_id AND i.run_id=t.run_id WHERE t.run_id=@saved AND i.image_id IS NULL";
+            if (Convert.ToInt64(cmd.ExecuteScalar()) != 0) throw new InvalidDataException("이력 이미지 연결 오류");
+        }
+
+        internal void CopyCompletedRunFrom(string sourcePath, string runId, string savedRunId = null, int expectedLogRows = -1, bool verifyOnly = false)
         {
             EnsureSchema();
             using (var connection = new SQLiteConnection("Data Source=" + _databasePath + ";Version=3;Foreign Keys=True;"))
@@ -73,8 +151,18 @@ SELECT @new,t.image_id,t.tool_name,t.result,t.score,t.overlay_path FROM analysis
                     command.Transaction = tx;
                     Add(command, "@run", runId);
                     Add(command, "@saved", string.IsNullOrEmpty(savedRunId)?runId:savedRunId);
+                    command.CommandText = "SELECT COUNT(*) FROM pending.sqlite_master WHERE type='table' AND name='runtime_log'";
+                    bool extended = Convert.ToInt64(command.ExecuteScalar()) > 0;
+                    if (extended) {
+                        command.CommandText = "SELECT COUNT(*) FROM pending.runtime_log WHERE run_id=@run";
+                        long rows = Convert.ToInt64(command.ExecuteScalar());
+                        if (expectedLogRows >= 0 && rows != expectedLogRows) throw new InvalidDataException("추가 기록 원본의 행 수가 다릅니다.");
+                        extended = rows > 0 || expectedLogRows == 0;
+                    }
+                    if (expectedLogRows >= 0 && !extended) throw new InvalidDataException("추가 기록 원본을 찾지 못했습니다.");
                     command.CommandText = "SELECT COUNT(*) FROM main.runs WHERE run_id=@saved";
-                    if (Convert.ToInt64(command.ExecuteScalar()) > 0) { tx.Commit(); return; }
+                    if (Convert.ToInt64(command.ExecuteScalar()) > 0) { if (extended) CheckRuntimeCopy(command); tx.Commit(); return; }
+                    if (verifyOnly) throw new InvalidDataException("저장했던 이력이 없습니다. 삭제된 이력을 복원하지 않습니다.");
                     command.CommandText = "SELECT COUNT(*) FROM pending.runs WHERE run_id=@run AND status='completed' AND record_count=(SELECT COUNT(*) FROM pending.images WHERE run_id=@run)";
                     if (Convert.ToInt64(command.ExecuteScalar()) != 1) throw new InvalidDataException("완료된 전체 결과를 확인하지 못했습니다.");
                     command.CommandText = "SELECT COALESCE(MAX(image_id),0) FROM main.images";
@@ -84,7 +172,13 @@ INSERT INTO main.images (image_id,run_id,sequence_no,source_file_name,source_row
 SELECT image_id+@offset,@saved,sequence_no,source_file_name,source_row_number,full_path,processed_path,cell_id,position_key,total_result,judgement,capture_timestamp,inspected_at_utc,workspace_type,workspace_name,workspace_key FROM pending.images WHERE run_id=@run;
 INSERT INTO main.tool_results (run_id,image_id,tool_name,result,score,overlay_path)
 SELECT @saved,image_id+@offset,tool_name,result,score,overlay_path FROM pending.tool_results WHERE run_id=@run;";
-                    command.ExecuteNonQuery(); tx.Commit();
+                    command.ExecuteNonQuery();
+                    if (extended) {
+                        command.CommandText = "INSERT INTO main.runtime_log SELECT @saved,row_no,payload FROM pending.runtime_log WHERE run_id=@run";
+                        command.ExecuteNonQuery();
+                        CheckRuntimeCopy(command);
+                    }
+                    tx.Commit();
                 }
             }
         }
@@ -220,7 +314,8 @@ VALUES (@run_id, @source_type, @mode, @source_name, @started_at_utc, 'running', 
                 using (var command = connection.CreateCommand())
                 {
                     command.Transaction = transaction;
-                    command.CommandText = @"DELETE FROM tool_results;
+                    command.CommandText = @"DELETE FROM runtime_log;
+DELETE FROM tool_results;
 DELETE FROM images;
 DELETE FROM runs;
 DELETE FROM sqlite_sequence WHERE name IN ('images','tool_results');";
@@ -788,6 +883,10 @@ CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY, source_type TEXT NOT NULL, mode TEXT, source_name TEXT, started_at_utc TEXT NOT NULL, ended_at_utc TEXT,
   status TEXT NOT NULL, message TEXT, record_count INTEGER NOT NULL DEFAULT 0, agent_version TEXT, web_version TEXT,
   output_root TEXT, config_json TEXT, naming_profile_json TEXT
+);
+CREATE TABLE IF NOT EXISTS runtime_log (
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  row_no INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(run_id,row_no)
 );
 CREATE TABLE IF NOT EXISTS images (
   image_id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, sequence_no INTEGER NOT NULL, source_file_name TEXT,

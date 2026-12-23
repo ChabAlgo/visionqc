@@ -90,6 +90,8 @@
     <Compile Include="Persistence\SqliteRunStore.cs" />
     <Compile Include="Persistence\AnalysisProjection.cs" />
     <Compile Include="Engine\Models.cs" />
+    <Compile Include="Services\RuntimeLog.cs" />
+    <Compile Include="Services\RuntimeLogCapture.cs" />
     <Compile Include="Engine\GreenOverlayProcessor.cs" />
     <Compile Include="Engine\BlueCropCore.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

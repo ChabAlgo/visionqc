@@ -1,2 +1,6 @@
 # Preserve supplied engine files byte-for-byte, including BOM and CRLF.
 LocalAgent_v0.2.12/GreenBaseline/Original/*.cs -text
+
+# The Web linker emits a reproducible LF-only classic script.
+visionqc-extension.js text eol=lf
+web-src/** text eol=lf

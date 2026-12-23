@@ -1,19 +1,19 @@
 {
-  "releaseTag": "visionqc-v4.8.31-agent-v1.4.31",
-  "webVersion": "4.8.31",
-  "agentVersion": "1.4.31",
-  "minimumAgentVersion": "1.4.31",
+  "releaseTag": "visionqc-v4.8.32-agent-v1.4.32",
+  "webVersion": "4.8.32",
+  "agentVersion": "1.4.32",
+  "minimumAgentVersion": "1.4.32",
   "compatibility": {
-    "web": "4.8.31",
-    "agent": "1.4.31"
+    "web": "4.8.32",
+    "agent": "1.4.32"
   },
   "artifacts": {
-    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.31.exe",
-    "offlinePackage": "downloads/VisionQC_Offline_v4.8.31.zip",
+    "agentInstaller": "downloads/VisionQC_Agent_Installer_v1.4.32.exe",
+    "offlinePackage": "downloads/VisionQC_Offline_v4.8.32.zip",
     "sha256": {
-      "agentInstaller": "1bd27405b6815512a1db9663033ac8a98fa3f8d5180ba919afb1b4230013f946",
-      "offlinePackage": "7dbc886647ca357cd57f4d2b711e52bcc522dad6d376ac6dbbe60b2792da888a"
+      "agentInstaller": "7d35df6d0d7d013b6724ff35be4f3ab35881128a1f759b13cfb78d6a3d518156",
+      "offlinePackage": "f6eb8de54dbc589dcc763f2bdfba3258ad1c84c1e1d2465b053a6c331a6e6597"
     }
   },
-  "notes": "뉴로클 Stop은 진행 중인 이미지를 마치고 멈추며 로드한 모델을 유지합니다. 재로드 없이 다시 시작할 수 있습니다. Neuro-T 5.x .net·.nrpd 모델은 PredictorV2로 로드합니다."
+  "notes": "Cognex 하위 체인 실행과 툴별 기록 항목 선택, CSV·이력 저장 및 결과 비교를 지원합니다. Red 영역 목록이 누락되면 오류로 처리합니다."
 }

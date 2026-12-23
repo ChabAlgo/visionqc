@@ -9,6 +9,7 @@ namespace VisionQC.LocalAgent
         public string mode { get; set; }
         public bool agentAnalysis { get; set; }
         public string webVersion { get; set; }
+        public string runtimeLogJson { get; set; }
         public string outputRoot { get; set; }
         public List<string> exclusionFolderNames { get; set; } = new List<string> { "Delet" };
         public int csvMaxRows { get; set; } = 1000000;
@@ -344,6 +345,9 @@ namespace VisionQC.LocalAgent
 
     public sealed class WorkspaceInspectionTool
     {
+        public string mode { get; set; }
+        public string uuid { get; set; }
+        public string parentPath { get; set; }
         public string name { get; set; }
         public string path { get; set; }
         public string type { get; set; }
@@ -354,6 +358,7 @@ namespace VisionQC.LocalAgent
 
     public sealed class WorkspaceInspectionResponse
     {
+        public string fingerprint { get; set; }
         public bool ok { get; set; }
         public bool busy { get; set; }
         public string error { get; set; }
@@ -411,6 +416,8 @@ namespace VisionQC.LocalAgent
         public int batchSize { get; set; }
         public int activePositionWorkers { get; set; }
         public int completedPositionWorkers { get; set; }
+        public long managedBytes { get; set; }
+        public string runtimeLogStatus { get; set; }
         public string simulationRunId { get; set; }
         public string historyDecision { get; set; }
     }

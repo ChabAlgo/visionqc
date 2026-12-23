@@ -28,6 +28,9 @@ namespace VisionQC.LocalAgent.Services
         public string CsvPath { get; set; }
         public string CellPositionSummaryCsvPath { get; set; }
         public string OutputRoot { get; set; }
+        public string RuntimeLogPath { get; set; }
+        public string RuntimeLogCsvPath { get; set; }
+        public string RuntimeLogError { get; set; }
         public long ElapsedTicks { get; set; }
         public int FilterCellIdCount { get; set; }
         public int SkippedByCellIdCount { get; set; }
@@ -40,6 +43,7 @@ namespace VisionQC.LocalAgent.Services
             return new GreenProcessResult { TotalImages = summary.TotalImages, TotalOkCount = summary.TotalOkCount,
                 TotalNgCount = summary.TotalNgCount, CsvPath = summary.CsvPath,
                 CellPositionSummaryCsvPath = summary.CellPositionSummaryCsvPath, OutputRoot = summary.OutputRoot,
+                RuntimeLogPath = summary.RuntimeLogPath, RuntimeLogCsvPath = summary.RuntimeLogCsvPath, RuntimeLogError = summary.RuntimeLogError,
                 ElapsedTicks = summary.Elapsed.Ticks, FilterCellIdCount = summary.FilterCellIdCount,
                 SkippedByCellIdCount = summary.SkippedByCellIdCount, NgCountByTool = summary.NgCountByTool,
                 CountByJudgement = summary.CountByJudgement, SlotCsvPaths = summary.SlotCsvPaths };
@@ -49,6 +53,7 @@ namespace VisionQC.LocalAgent.Services
         {
             return new ProcessSummary { TotalImages = TotalImages, TotalOkCount = TotalOkCount,
                 TotalNgCount = TotalNgCount, CsvPath = CsvPath, CellPositionSummaryCsvPath = CellPositionSummaryCsvPath,
+                RuntimeLogPath = RuntimeLogPath, RuntimeLogCsvPath = RuntimeLogCsvPath, RuntimeLogError = RuntimeLogError,
                 OutputRoot = OutputRoot, Elapsed = TimeSpan.FromTicks(ElapsedTicks),
                 FilterCellIdCount = FilterCellIdCount, SkippedByCellIdCount = SkippedByCellIdCount,
                 NgCountByTool = Copy(NgCountByTool), CountByJudgement = Copy(CountByJudgement),

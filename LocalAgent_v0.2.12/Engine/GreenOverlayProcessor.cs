@@ -28,6 +28,9 @@ namespace VpdlGreenHeatmapOverlay
             public Dictionary<string, string> ToolDiagnostics { get; set; }
             public string RuntimeIdentity { get; set; }
             public bool GpuSnapshotCaptured { get; set; }
+            public List<Runtime.ITool> ExecutionTools, OptionalTools;
+            public Dictionary<string, string[]> Parents;
+            public List<RuntimeLogToolPlan> RuntimeLogPlans { get; set; }
         }
 
         private sealed class ImageJob
@@ -40,6 +43,7 @@ namespace VpdlGreenHeatmapOverlay
             public string InputRoot { get; set; }
             public string InputRootTag { get; set; }
             public string SlotDisplayName { get; set; }
+            public Dictionary<string, RuntimeLogNode> RuntimeNodes { get; set; }
         }
 
         private sealed class ToolResult
@@ -85,6 +89,9 @@ namespace VpdlGreenHeatmapOverlay
             Directory.CreateDirectory(config.OutputRoot);
 
             string runStamp = DateTime.Now.ToString("yyyyMMdd_HHmmss") + SafeResultSuffix(config.ResultFileSuffix);
+            // Invalid selections stop the run here, before any Runtime is created or image inspected.
+            var runtimeBinding = RuntimeLogBinding.Create(config.RuntimeLogJson, config.WorkspaceSlots.Where(s => s.Enabled).Select(RuntimeLogSlotOf), !string.IsNullOrWhiteSpace(config.ResultFileSuffix));
+            RuntimeLogSink runtimeLog = null;
 
             Report(progress, "Cell ID 필터 로드 중...");
             HashSet<string> cellIdFilter = LoadCellIdFilter(config.CellIdCsvPath);
@@ -135,7 +142,7 @@ namespace VpdlGreenHeatmapOverlay
             bool ownsControl = sharedControl == null;
             try
             {
-                var contexts = LoadWorkspaceContexts(config, control, progress, reusePreloadedWorkspaces);
+                var contexts = LoadWorkspaceContexts(config, control, progress, reusePreloadedWorkspaces, runtimeBinding);
                 var activeSlotToolNames = contexts.ToDictionary(
                     kv => kv.Key,
                     kv => GetDistinctToolNames(kv.Value.Tools),
@@ -145,6 +152,7 @@ namespace VpdlGreenHeatmapOverlay
                 var slotWriters = new Dictionary<string, PartitionedCsvWriter>(StringComparer.OrdinalIgnoreCase);
                 try
                 {
+                    runtimeLog = OpenRuntimeLog(config, runStamp, runtimeBinding, contexts, integratedToolNames, progress);
                     foreach (var slot in enabledSlots)
                     {
                         string slotCsv = Path.Combine(GetSlotOutputDir(config, slot), string.Format("results_{0}_{1}.csv", SafeFileName(slot.Key), runStamp));
@@ -166,7 +174,7 @@ namespace VpdlGreenHeatmapOverlay
                             if (!contexts.TryGetValue(job.WorkspaceKey, out context))
                                 throw new System.InvalidOperationException("워크스페이스 Context를 찾을 수 없습니다: " + job.WorkspaceKey);
 
-                            var one = ProcessOneImage(config, context, job, ngCountByTool, judgementPriority, token);
+                            var one = ProcessLoggedImage(config, context, job, ngCountByTool, judgementPriority, runtimeLog, idx, integratedToolNames, token);
                             if (one.IsTotalOk) totalOkCount++; else totalNgCount++;
                             if (!countByJudgement.ContainsKey(one.Judgement)) countByJudgement[one.Judgement] = 0;
                             countByJudgement[one.Judgement]++;
@@ -191,12 +199,14 @@ namespace VpdlGreenHeatmapOverlay
                             }
                         }
                         integratedCsv.Flush();
+                        if (runtimeLog != null) runtimeLog.Complete();
                         integratedCsvPath = integratedCsv.PrimaryPath;
                         foreach (var slot in enabledSlots) slotCsvPaths[slot.DisplayName] = slotWriters[slot.Key].PrimaryPath;
                     }
                 }
                 finally
                 {
+                    if (runtimeLog != null) runtimeLog.Dispose();
                     foreach (var w in slotWriters.Values) w.Dispose();
                 }
             }
@@ -220,11 +230,15 @@ namespace VpdlGreenHeatmapOverlay
                 CellPositionSummaryCsvPath = cellPositionSummaryCsvPath,
                 SlotCsvPaths = slotCsvPaths,
                 OutputRoot = config.OutputRoot,
+                RuntimeLogDigest = runtimeLog == null ? null : runtimeLog.Digest,
+                RuntimeLogPath = runtimeLog == null ? null : runtimeLog.JsonlPath,
+                RuntimeLogCsvPath = runtimeLog == null ? null : runtimeLog.CsvPath,
+                RuntimeLogError = runtimeLog == null ? null : runtimeLog.Error,
                 Elapsed = sw.Elapsed
             };
         }
 
-        private static Dictionary<string, WorkspaceContext> LoadWorkspaceContexts(AppConfig config, LocalRuntime.Control control, IProgress<ProcessProgress> progress, bool reusePreloadedWorkspaces = false)
+        private static Dictionary<string, WorkspaceContext> LoadWorkspaceContexts(AppConfig config, LocalRuntime.Control control, IProgress<ProcessProgress> progress, bool reusePreloadedWorkspaces = false, RuntimeLogBinding binding = null)
         {
             var contexts = new Dictionary<string, WorkspaceContext>(StringComparer.OrdinalIgnoreCase);
             foreach (var slot in config.WorkspaceSlots.Where(s => s.Enabled))
@@ -241,16 +255,34 @@ namespace VpdlGreenHeatmapOverlay
 
                 var applicableTools = config.Tools.Where(t => t.AppliesTo(slot.Key)).ToList();
                 var activeTools = new List<ToolRoiConfig>();
+                var optional = new List<Runtime.ITool>();
+                var parents = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+                Dictionary<string, Runtime.ITool> resolved = null;
+                List<Runtime.ITool> execution = null;
+                if (!config.OriginalExecution)
+                {
+                    var fields = binding == null ? new List<RuntimeLogField>() : binding.Fields("green", slot.Key);
+                    execution = RuntimeLogCapture.ExecutionTools(stream, slot.DisplayName, GetDistinctToolNames(applicableTools), fields, out resolved, parents, optional,
+                        target =>
+                        {
+                            if (!config.DisableTensorRt) return;
+                            var policy = GreenRuntimePolicy.DisableTensorRt(target.ParametersBase);
+                            Report(progress, "[COMPAT] " + slot.DisplayName + " / " + target.Name + " | " + policy + " (메모리에만 적용)");
+                        });
+                    if (execution.Count == applicableTools.Count && execution.All(t => resolved.ContainsKey(t.Name)) && resolved.Count == execution.Count)
+                        execution = null; // Keep the original per-tool processing path for flat configurations.
+                    else Report(progress, "[Chain] " + slot.DisplayName + " : " + string.Join(", ", execution.Select(t => t.Name)));
+                }
                 var toolMap = new Dictionary<string, Runtime.ITool>(StringComparer.OrdinalIgnoreCase);
                 var missing = new List<string>();
                 foreach (var cfg in applicableTools)
                 {
                     Runtime.ITool tool;
-                    if (TryGetTool(stream, cfg.ToolName, out tool))
+                    if (resolved != null ? resolved.TryGetValue(cfg.ToolName, out tool) : TryGetTool(stream, cfg.ToolName, out tool))
                     {
                         if (!config.OriginalExecution)
                             AgentDiagnostics.Write("GREEN_TOOL", "Position=" + slot.DisplayName + " | Tool=" + cfg.ToolName + " | " + GreenRuntimePolicy.Describe(tool.ParametersBase));
-                        if (config.DisableTensorRt)
+                        if (resolved == null && config.DisableTensorRt)
                         {
                             string policy = GreenRuntimePolicy.DisableTensorRt(tool.ParametersBase);
                             Report(progress, "[COMPAT] " + slot.DisplayName + " / " + cfg.ToolName + " | " + policy + " (메모리에만 적용)");
@@ -272,7 +304,7 @@ namespace VpdlGreenHeatmapOverlay
                 if (activeTools.Count == 0)
                     throw new System.InvalidOperationException(slot.DisplayName + "에서 실행 가능한 Tool이 없습니다. Option의 Tool 위치 체크와 Workspace 내 ToolName을 확인하세요.");
 
-                contexts[slot.Key] = new WorkspaceContext { Slot = slot, Workspace = workspace, Stream = stream, ToolMap = toolMap, Tools = activeTools, RuntimeIdentity = GreenRuntimeFactory.Describe(control),
+                contexts[slot.Key] = new WorkspaceContext { Slot = slot, Workspace = workspace, Stream = stream, ToolMap = toolMap, Parents = parents, OptionalTools = optional, ExecutionTools = execution, Tools = activeTools, RuntimeIdentity = GreenRuntimeFactory.Describe(control),
                     ToolDiagnostics = toolMap.ToDictionary(kv => kv.Key, kv => config.OriginalExecution ? "Original Workspace settings unchanged" : GreenRuntimePolicy.Describe(kv.Value.ParametersBase), StringComparer.OrdinalIgnoreCase) };
                 Report(progress, string.Format("{0} 워크스페이스 로드 완료 - 실행 Tool {1}/{2}개", slot.DisplayName, activeTools.Count, applicableTools.Count));
             }
@@ -299,7 +331,52 @@ namespace VpdlGreenHeatmapOverlay
             return list;
         }
 
-        private static void WriteHeader(List<string> toolNames, TextWriter csv)
+        private static RuntimeLogSlot RuntimeLogSlotOf(WorkspaceSlotConfig slot)
+        {
+            return new RuntimeLogSlot { Kind = "green", Key = slot.Key, DisplayName = slot.DisplayName, WorkspacePath = slot.WorkspacePath, Stream = slot.StreamName };
+        }
+
+        private static RuntimeLogSink OpenRuntimeLog(AppConfig config, string runStamp, RuntimeLogBinding binding, Dictionary<string, WorkspaceContext> contexts, List<string> toolNames, IProgress<ProcessProgress> progress)
+        {
+            if (binding == null) return null;
+            foreach (var pair in contexts)
+                pair.Value.RuntimeLogPlans = RuntimeLogCapture.Resolve(pair.Value.Slot.DisplayName, pair.Value.Stream, (pair.Value.ExecutionTools == null ? (IEnumerable<string>)GetDistinctToolNames(pair.Value.Tools) : pair.Value.ExecutionTools.Select(t => t.Name)).Concat(pair.Value.OptionalTools.Select(t => t.Name)), binding.Fields("green", pair.Key));
+            var sink = new RuntimeLogSink(binding, config.OutputRoot, runStamp, config.ResultFileSuffix, config.CsvMaxRows, config.CsvSplitByDate, BuildHeader(toolNames), message => Report(progress, message));
+            Report(progress, "[확장 기록] 선택한 결과 열 " + binding.Labels.Count + "개를 원본당 한 행으로 기록합니다. 판정과 기존 CSV는 변경하지 않습니다.");
+            return sink;
+        }
+
+        // Same call and result as ProcessOneImage; only a finished result is copied into the optional log.
+        private static ProcessOneResult ProcessLoggedImage(AppConfig config, WorkspaceContext context, ImageJob job, Dictionary<string, int> ngCountByTool, Dictionary<string, int> judgementPriority, RuntimeLogSink log, int ordinal, List<string> toolNames, CancellationToken token)
+        {
+            if (log == null) return ProcessOneImage(config, context, job, ngCountByTool, judgementPriority, token);
+            if (job.RuntimeNodes == null) job.RuntimeNodes = new Dictionary<string, RuntimeLogNode>(StringComparer.Ordinal);
+            var started = DateTime.Now;
+            ProcessOneResult one = null;
+            try { return one = ProcessOneImage(config, context, job, ngCountByTool, judgementPriority, token); }
+            finally
+            {
+                string source = string.IsNullOrWhiteSpace(job.SourceFullPath) ? job.ImagePath : job.SourceFullPath;
+                WriteRuntimeLog(log, config, context.Slot, source, job.ImagePath, ordinal, job.RuntimeNodes, started, toolNames, one, one == null ? "INCOMPLETE" : null, one == null ? "검사 중지 또는 추론 오류로 완료되지 않은 원본입니다." : null, one == null);
+            }
+        }
+
+        private static void WriteRuntimeLog(RuntimeLogSink log, AppConfig config, WorkspaceSlotConfig slot, string source, string processed, int ordinal, Dictionary<string, RuntimeLogNode> nodes, DateTime time, List<string> toolNames, ProcessOneResult one, string code, string message, bool incomplete)
+        {
+            try
+            {
+                List<string> values;
+                string cellId = one == null ? ExtractCellIdForExternalUse(config.NamingProfile, source) : one.CellId;
+                if (one != null) values = BuildRow(toolNames, one);
+                else
+                    values = BuildUnjudgedRow(BuildHeader(toolNames).Count, config.NamingProfile, source, processed, cellId, slot.DisplayName, time, config.WorkspaceType, slot.HistoryWorkspaceName, slot.HistoryWorkspaceKey);
+                log.Write(new RuntimeLogRow { SlotKey = slot.Key, Position = slot.DisplayName, SourcePath = source, Ordinal = ordinal, CellId = cellId, Time = time,
+                    BaseValues = values, Nodes = nodes, RowErrorCode = code, RowErrorMessage = message, Incomplete = incomplete });
+            }
+            catch (System.Exception ex) { log.Fail(ex); }
+        }
+
+        internal static List<string> BuildHeader(List<string> toolNames)
         {
             var header = new List<string> { "Date", "Time", "InspectionDate", "InspectionTime", "FileName", "FullPath", "ProcessedPath", "Cell ID", "Position", "WorkspaceType", "WorkspaceName", "WorkspaceKey" };
             foreach (var toolName in toolNames)
@@ -309,10 +386,33 @@ namespace VpdlGreenHeatmapOverlay
             }
             header.Add("total_result");
             header.Add("Judgement");
-            csv.WriteLine(string.Join(",", header.Select(EscapeCsv)));
+            return header;
+        }
+
+        // Base columns without any decision: no OK/NG is invented for an uninspected original.
+        internal static List<string> BuildUnjudgedRow(int columns, VisionQC.LocalAgent.Domain.NamingProfile profile, string source, string processed, string cellId, string position, DateTime time, string workspaceType, string workspaceName, string workspaceKey)
+        {
+            string captureTimestamp = null;
+            try { if (profile != null) captureTimestamp = NamingProfileParser.Parse(profile, source).captureTimestamp; } catch (System.Exception) { }
+            string[] capture = ResultCsv.SplitCaptureTimestamp(captureTimestamp);
+            var row = new List<string> { capture[0], capture[1], time.ToString("yyyy-MM-dd"), time.ToString("HH:mm:ss"), Path.GetFileName(source), source, processed, cellId, position, workspaceType, workspaceName, workspaceKey };
+            while (row.Count < columns) row.Add("");
+            return row;
+        }
+
+        internal static string ExtractCellIdForExternalUse(VisionQC.LocalAgent.Domain.NamingProfile profile, string path) { return ExtractCellId(profile, path); }
+
+        private static void WriteHeader(List<string> toolNames, TextWriter csv)
+        {
+            csv.WriteLine(string.Join(",", BuildHeader(toolNames).Select(EscapeCsv)));
         }
 
         private static void WriteRow(List<string> toolNames, TextWriter csv, ProcessOneResult result)
+        {
+            csv.WriteLine(string.Join(",", BuildRow(toolNames, result).Select(EscapeCsv)));
+        }
+
+        private static List<string> BuildRow(List<string> toolNames, ProcessOneResult result)
         {
             string[] capture = ResultCsv.SplitCaptureTimestamp(result.CaptureTimestamp);
             DateTime inspectionDate, inspectionTime;
@@ -335,7 +435,7 @@ namespace VpdlGreenHeatmapOverlay
             }
             row.Add(result.IsTotalOk ? "OK" : "NG");
             row.Add(result.Judgement);
-            csv.WriteLine(string.Join(",", row.Select(EscapeCsv)));
+            return row;
         }
 
         private static LiveAnalysisRecord ToLiveRecord(ProcessOneResult result)
@@ -571,6 +671,36 @@ namespace VpdlGreenHeatmapOverlay
             return (fileName ?? string.Empty).IndexOf(keyword.Trim(), StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        private static void ProcessTarget(AppConfig config, WorkspaceContext context, ISample sample, Runtime.ITool tool, string imageSize, string path, string inferenceContext)
+        {
+            AgentDiagnostics.Operation("Green process | Position=" + context.Slot.DisplayName + " | Tool=" + tool.Name + " | Image=" + path);
+            inferenceContext += " | ImagePath=" + path;
+            if (config.DetailedDiagnostics && !config.OriginalExecution && !context.GpuSnapshotCaptured)
+            {
+                context.GpuSnapshotCaptured = true;
+                AgentDiagnostics.CaptureEnvironment("before-first-inference");
+            }
+            // Persist before native entry: fatal native errors may bypass catch/finally.
+            if (config.DetailedDiagnostics) AgentDiagnostics.SaveText("last-green-inference.txt", DateTime.Now.ToString("O") + " | " + inferenceContext);
+            try { AgentDiagnostics.Measure("Sample.Process", inferenceContext, config.DetailedDiagnostics, () => sample.Process(tool)); }
+            catch (OperationCanceledException) { throw; }
+            catch (System.Exception ex)
+            {
+                string failure = "SDK inference exception; no completed marking/result was returned." + Environment.NewLine
+                    + inferenceContext + Environment.NewLine + AgentDiagnostics.ExceptionDetails(ex);
+                AgentDiagnostics.SaveText("last-green-failure.txt", DateTime.Now.ToString("O") + " | " + failure);
+                AgentDiagnostics.Write("GREEN_INFERENCE_ERROR", failure);
+                // Record the boundary before diagnostics too: a native crash may
+                // occur on another SDK thread while the caught error is reported.
+                AgentDiagnostics.SaveText("last-error-handler-stage.txt", "BEGIN | CaptureEnvironment | " + DateTime.Now.ToString("O"));
+                AgentDiagnostics.CaptureEnvironment("inference-failure");
+                AgentDiagnostics.SaveText("last-error-handler-stage.txt", "OK | CaptureEnvironment | " + DateTime.Now.ToString("O"));
+                throw new System.InvalidOperationException("Green 추론 실패 (" + context.Slot.DisplayName + " / " + tool.Name
+                    + ", " + imageSize + "): " + ex.Message
+                    + " | 검사 출력 ERROR가 아니라 SDK 추론 중단입니다. logs/last-sdk-failure.txt, last-green-failure.txt, cognex-sdk-log-locations.txt 확인", ex);
+            }
+        }
+
         private static ProcessOneResult ProcessOneImage(AppConfig config, WorkspaceContext context, ImageJob job, Dictionary<string, int> ngCountByTool, Dictionary<string, int> judgementPriority, CancellationToken token)
         {
             string sourceFullPath = string.IsNullOrWhiteSpace(job.SourceFullPath) ? job.ImagePath : job.SourceFullPath;
@@ -610,46 +740,35 @@ namespace VpdlGreenHeatmapOverlay
                 SD.Bitmap sourceBitmap = null;
                 try
                 {
+                    if (context.ExecutionTools != null)
+                    {
+                        foreach (var target in context.ExecutionTools)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            ProcessTarget(config, context, sample, target, imageSize, job.ImagePath,
+                                context.Slot.DisplayName + " | Chain=" + target.Name + " | " + context.RuntimeIdentity);
+                            if (job.RuntimeNodes != null)
+                                RuntimeLogCapture.Capture(sample, target.Name, context.RuntimeLogPlans, job.RuntimeNodes, 1);
+                        }
+                    }
                     foreach (var cfg in context.Tools)
                     {
                         token.ThrowIfCancellationRequested();
                         Runtime.ITool tool = context.ToolMap[cfg.ToolName];
-                        AgentDiagnostics.Operation("Green process | Position=" + context.Slot.DisplayName + " | Tool=" + cfg.ToolName + " | Image=" + job.ImagePath);
                         string inferenceContext = "Position=" + context.Slot.DisplayName + " | Tool=" + cfg.ToolName
                             + " | Image=" + imageSize
                             + " | GPU=" + config.UseGpu + " | Devices=" + string.Join(",", config.GpuDevices)
                             + " | " + context.ToolDiagnostics[cfg.ToolName] + " | " + context.RuntimeIdentity
                             + " | Sample=" + AgentDiagnostics.Identity(sample) + " | ToolObject=" + AgentDiagnostics.Identity(tool);
-                        if (config.DetailedDiagnostics && !config.OriginalExecution && !context.GpuSnapshotCaptured)
-                        {
-                            context.GpuSnapshotCaptured = true;
-                            AgentDiagnostics.CaptureEnvironment("before-first-inference");
-                        }
-                        // Persist before native entry: fatal native errors may bypass catch/finally.
-                        if (config.DetailedDiagnostics) AgentDiagnostics.SaveText("last-green-inference.txt", DateTime.Now.ToString("O") + " | " + inferenceContext);
-                        try { AgentDiagnostics.Measure("Sample.Process", inferenceContext, config.DetailedDiagnostics, () => sample.Process(tool)); }
-                        catch (System.Exception ex)
-                        {
-                            string failure = "SDK inference exception; no completed marking/result was returned." + Environment.NewLine
-                                + inferenceContext + Environment.NewLine + AgentDiagnostics.ExceptionDetails(ex);
-                            AgentDiagnostics.SaveText("last-green-failure.txt", DateTime.Now.ToString("O") + " | " + failure);
-                            AgentDiagnostics.Write("GREEN_INFERENCE_ERROR", failure);
-                            // Record the boundary before diagnostics too: a native crash may
-                            // occur on another SDK thread while the caught error is reported.
-                            AgentDiagnostics.SaveText("last-error-handler-stage.txt", "BEGIN | CaptureEnvironment | " + DateTime.Now.ToString("O"));
-                            AgentDiagnostics.CaptureEnvironment("inference-failure");
-                            AgentDiagnostics.SaveText("last-error-handler-stage.txt", "OK | CaptureEnvironment | " + DateTime.Now.ToString("O"));
-                            throw new System.InvalidOperationException("Green 추론 실패 (" + context.Slot.DisplayName + " / " + cfg.ToolName
-                                + ", " + imageSize + "): " + ex.Message
-                                + " | 검사 출력 ERROR가 아니라 SDK 추론 중단입니다. logs/last-sdk-failure.txt, last-green-failure.txt, cognex-sdk-log-locations.txt 확인", ex);
-                        }
+                        if (context.ExecutionTools == null)
+                            ProcessTarget(config, context, sample, tool, imageSize, job.ImagePath, inferenceContext);
                         string decision = "ERR";
                         double score = double.NaN;
                         SD.Bitmap heatmapBmp = null;
                         IGreenView view = null;
                         IView overlayView = null;
                         var marking = AgentDiagnostics.Measure("Result.ReadMarking", inferenceContext, config.DetailedDiagnostics,
-                            () => sample.Markings[tool.Name]);
+                            () => RuntimeLogCapture.DecisionMarking(sample.Markings, tool.Name));
                         var greenMarking = marking as IGreenMarking;
                         var redMarking = marking as IRedMarking;
                         if (greenMarking != null && greenMarking.Views != null && greenMarking.Views.Count > 0)
@@ -685,24 +804,25 @@ namespace VpdlGreenHeatmapOverlay
                         {
                             // Red has regions/score maps, not Green BestTag/confidence.
                             // Use the SDK's post-filtered regions; never overwrite Workspace thresholds.
-                            if (redMarking.Views.Any(v => v == null || v.ProcessingError != ViewError.None))
-                                decision = "ERR_RED_PROCESSING";
-                            else
+                            IRedView redView;
+                            decision = RedJudgement.Evaluate(redMarking, out redView, out score);
+                            overlayView = redView;
+                            if (decision == "NG" && config.HeatmapImageSave && redView.HasHeatMap)
                             {
-                                var redView = redMarking.Views.OrderByDescending(v => v.Regions != null && v.Regions.Count > 0)
-                                    .ThenByDescending(v => v.Score).First();
-                                score = redView.Score;
-                                decision = redMarking.Views.Any(v => v.Regions != null && v.Regions.Count > 0) ? "NG" : "OK";
-                                if (double.IsNaN(score) || double.IsInfinity(score)) decision = "ERR_RED_SCORE";
-                                overlayView = redView;
-                                if (decision == "NG" && config.HeatmapImageSave && redView.HasHeatMap)
-                                {
-                                    try { heatmapBmp = CloneBitmapFromUnknown(GetPropertyValue(redView.HeatMap, "Bitmap")); }
-                                    catch (System.Exception ex) { AgentDiagnostics.Write("HEATMAP_ERROR", inferenceContext + " | " + ex); }
-                                }
+                                try { heatmapBmp = CloneBitmapFromUnknown(GetPropertyValue(redView.HeatMap, "Bitmap")); }
+                                catch (System.Exception ex) { AgentDiagnostics.Write("HEATMAP_ERROR", inferenceContext + " | " + ex); }
                             }
                         }
-                        else decision = "ERR_NO_MARKING";
+                        else
+                        {
+                            // A required judgement without a view must never turn into an OK.
+                            string[] ancestors;
+                            bool emptyView = (greenMarking != null && greenMarking.Views != null && greenMarking.Views.Count == 0)
+                                || (redMarking != null && redMarking.Views != null && redMarking.Views.Count == 0);
+                            decision = emptyView && context.Parents.TryGetValue(cfg.ToolName, out ancestors)
+                                && RuntimeLogCapture.ParentFoundNothing(sample.Markings, ancestors)
+                                ? "ERR_PARENT_EMPTY" : "ERR_NO_MARKING";
+                        }
 
                         if (!decision.Equals("OK", StringComparison.OrdinalIgnoreCase)) allOk = false;
                         if (decision == "NG")
@@ -734,7 +854,18 @@ namespace VpdlGreenHeatmapOverlay
                         if (heatmapBmp != null) heatmapBmp.Dispose();
                         if (config.DetailedDiagnostics) AgentDiagnostics.Write("TOOL_RESULT", inferenceContext + " | Decision=" + decision + " | Score=" + score);
                         result.ToolResults[cfg.ToolName] = new ToolResult { Decision = decision, Score = score, OverlayPath = overlayPath };
+                        // Read-only, after this tool's decision is final; never throws and never calls Process.
+                        if (context.ExecutionTools == null && job.RuntimeNodes != null) RuntimeLogCapture.Capture(sample, cfg.ToolName, context.RuntimeLogPlans, job.RuntimeNodes, 1);
                     }
+                    // Decision values are fixed. Optional failures invalidate only the requested log fields.
+                    if (job.RuntimeNodes != null && context.RuntimeLogPlans != null)
+                        foreach (var target in context.OptionalTools)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            RuntimeLogCapture.CaptureOptional(() => ProcessTarget(config, context, sample, target, imageSize, job.ImagePath,
+                                context.Slot.DisplayName + " | LogOnly=" + target.Name + " | " + context.RuntimeIdentity),
+                                sample, target.Name, context.RuntimeLogPlans, job.RuntimeNodes);
+                        }
                 }
                 finally
                 {
@@ -776,9 +907,9 @@ namespace VpdlGreenHeatmapOverlay
             return new StreamingSession(config, sharedControl, false, progress, token);
         }
 
-        internal static StreamingSession BeginStreaming(AppConfig config, LocalRuntime.Control sharedControl, bool reusePreloadedWorkspaces, IProgress<ProcessProgress> progress, CancellationToken token)
+        internal static StreamingSession BeginStreaming(AppConfig config, LocalRuntime.Control sharedControl, bool reusePreloadedWorkspaces, IProgress<ProcessProgress> progress, CancellationToken token, IEnumerable<RuntimeLogSlot> blueSlots = null)
         {
-            return new StreamingSession(config, sharedControl, reusePreloadedWorkspaces, progress, token);
+            return new StreamingSession(config, sharedControl, reusePreloadedWorkspaces, progress, token, blueSlots);
         }
 
         internal sealed class StreamingSession : IDisposable
@@ -806,6 +937,9 @@ namespace VpdlGreenHeatmapOverlay
             private int _totalNgCount;
             private int _skippedByCellIdCount;
             private bool _finished;
+            private readonly RuntimeLogBinding _runtimeBinding;
+            private readonly RuntimeLogSink _runtimeLog;
+            private int _runtimeOrdinal;
 
             internal int TotalOkCount { get { return _totalOkCount; } }
             internal int TotalNgCount { get { return _totalNgCount; } }
@@ -820,13 +954,25 @@ namespace VpdlGreenHeatmapOverlay
             {
             }
 
-            internal StreamingSession(AppConfig config, LocalRuntime.Control sharedControl, bool reusePreloadedWorkspaces, IProgress<ProcessProgress> progress, CancellationToken token)
+            // Null when logging is off.
+            internal RuntimeLogBinding RuntimeBinding { get { return _runtimeBinding; } }
+
+            // An accepted original that never reached Green still gets exactly one log row.
+            internal void RecordWithoutGreen(string slotKey, string sourcePath, string processedPath, int ordinal, Dictionary<string, RuntimeLogNode> nodes, string code, string message, bool incomplete)
+            {
+                if (_runtimeLog == null) return;
+                var slot = _config.WorkspaceSlots.First(x => string.Equals(x.Key, slotKey, StringComparison.OrdinalIgnoreCase));
+                WriteRuntimeLog(_runtimeLog, _config, slot, sourcePath, processedPath, ordinal, nodes, DateTime.Now, _integratedToolNames, null, code, message, incomplete);
+            }
+
+            internal StreamingSession(AppConfig config, LocalRuntime.Control sharedControl, bool reusePreloadedWorkspaces, IProgress<ProcessProgress> progress, CancellationToken token, IEnumerable<RuntimeLogSlot> blueSlots = null)
             {
                 if (config == null) throw new ArgumentNullException(nameof(config));
                 if (string.IsNullOrWhiteSpace(config.OutputRoot)) throw new DirectoryNotFoundException("출력 폴더가 지정되지 않았습니다.");
                 _config = config;
                 _progress = progress;
                 _runStamp = DateTime.Now.ToString("yyyyMMdd_HHmmss") + SafeResultSuffix(config.ResultFileSuffix);
+                _runtimeBinding = RuntimeLogBinding.Create(config.RuntimeLogJson, config.WorkspaceSlots.Where(s => s.Enabled).Select(RuntimeLogSlotOf).Concat(blueSlots ?? Enumerable.Empty<RuntimeLogSlot>()), !string.IsNullOrWhiteSpace(config.ResultFileSuffix));
                 Directory.CreateDirectory(_config.OutputRoot);
 
                 Report(progress, "Cell ID 필터 로드 중...");
@@ -853,7 +999,7 @@ namespace VpdlGreenHeatmapOverlay
                     _ownsControl = true;
                 }
 
-                _contexts = LoadWorkspaceContexts(_config, _control, progress, reusePreloadedWorkspaces);
+                _contexts = LoadWorkspaceContexts(_config, _control, progress, reusePreloadedWorkspaces, _runtimeBinding);
                 _activeSlotToolNames = _contexts.ToDictionary(
                     kv => kv.Key,
                     kv => GetDistinctToolNames(kv.Value.Tools),
@@ -887,9 +1033,11 @@ namespace VpdlGreenHeatmapOverlay
 
                 _integratedCsv = new PartitionedCsvWriter(Path.Combine(_config.OutputRoot, string.Format("results_{0}.csv", _runStamp)), _config.CsvMaxRows, _config.CsvSplitByDate, writeManifest: true);
                 WriteIntegratedSummaryHeader(_integratedToolNames, _integratedCsv);
+                try { _runtimeLog = OpenRuntimeLog(_config, _runStamp, _runtimeBinding, _contexts, _integratedToolNames, progress); }
+                catch { Dispose(); throw; }
             }
 
-            internal bool ProcessImage(string slotKey, string imagePath, string sourceFullPath, string inputRoot, CancellationToken token)
+            internal bool ProcessImage(string slotKey, string imagePath, string sourceFullPath, string inputRoot, CancellationToken token, int ordinal = 0, Dictionary<string, RuntimeLogNode> runtimeNodes = null)
             {
                 token.ThrowIfCancellationRequested();
                 string sourcePath = string.IsNullOrWhiteSpace(sourceFullPath) ? imagePath : sourceFullPath;
@@ -915,10 +1063,12 @@ namespace VpdlGreenHeatmapOverlay
                     SourceFullPath = sourcePath,
                     WorkspaceKey = slotKey,
                     InputRoot = inputRoot,
-                    SlotDisplayName = context.Slot.DisplayName
+                    SlotDisplayName = context.Slot.DisplayName,
+                    RuntimeNodes = runtimeNodes
                 };
 
-                var one = ProcessOneImage(_config, context, job, _ngCountByTool, _judgementPriority, token);
+                _runtimeOrdinal = ordinal > 0 ? ordinal : _runtimeOrdinal + 1;
+                var one = ProcessLoggedImage(_config, context, job, _ngCountByTool, _judgementPriority, _runtimeLog, _runtimeOrdinal, _integratedToolNames, token);
                 _totalImages++;
                 if (one.IsTotalOk) _totalOkCount++; else _totalNgCount++;
                 if (!_countByJudgement.ContainsKey(one.Judgement)) _countByJudgement[one.Judgement] = 0;
@@ -947,6 +1097,7 @@ namespace VpdlGreenHeatmapOverlay
                 _finished = true;
                 foreach (var w in _slotWriters.Values) w.Flush();
                 _integratedCsv.Flush();
+                if (_runtimeLog != null) _runtimeLog.Complete();
                 WriteCellPositionSummaryCsv(_config.OutputRoot, _runStamp, _cellPositionSummary, _cellPositionOrder, _config.WorkspaceSlots.Where(x => x != null && x.Enabled).Select(x => x.DisplayName));
                 _sw.Stop();
                 return BuildSummary();
@@ -967,12 +1118,17 @@ namespace VpdlGreenHeatmapOverlay
                     CellPositionSummaryCsvPath = Path.Combine(_config.OutputRoot, string.Format("cell_position_summary_{0}.csv", _runStamp)),
                     SlotCsvPaths = _config.WorkspaceSlots.Where(slot => slot.Enabled).ToDictionary(slot => slot.DisplayName, slot => _slotWriters[slot.Key].PrimaryPath),
                     OutputRoot = _config.OutputRoot,
+                    RuntimeLogDigest = _runtimeLog == null ? null : _runtimeLog.Digest,
+                    RuntimeLogPath = _runtimeLog == null ? null : _runtimeLog.JsonlPath,
+                    RuntimeLogCsvPath = _runtimeLog == null ? null : _runtimeLog.CsvPath,
+                    RuntimeLogError = _runtimeLog == null ? null : _runtimeLog.Error,
                     Elapsed = _sw.Elapsed
                 };
             }
 
             public void Dispose()
             {
+                if (_runtimeLog != null) _runtimeLog.Dispose();
                 foreach (var w in _slotWriters.Values) w.Dispose();
                 if (_integratedCsv != null) _integratedCsv.Dispose();
                 if (_ownsControl && _control != null) _control.Dispose();
